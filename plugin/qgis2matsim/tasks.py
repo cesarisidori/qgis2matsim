@@ -11,6 +11,7 @@ from qgis.core import Qgis, QgsMessageLog, QgsTask
 
 from .export_logic import do_export
 from .import_logic import _do_import
+from .validate_logic import revalidate
 
 LOG_TAG = "QGIS2MATSim"
 
@@ -116,5 +117,54 @@ class ExportScenarioTask(QgsTask):
         except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
             self.finished_ok = False
             self.error_msg = f"Error inesperado en la exportación: {exc}"
+            QgsMessageLog.logMessage(self.error_msg, LOG_TAG, Qgis.Critical)
+            return False
+
+
+class ValidationTask(QgsTask):
+    """Revalida el escenario del GPKG y persiste los findings (F2.3).
+
+    `run()` solo llama a `validate_logic.revalidate` (E/S + reglas, sin GUI) y
+    actualiza el progreso de la propia tarea; el panel pinta la tabla y los
+    mensajes al recibir `taskCompleted`/`taskTerminated`. matsimkit se importa
+    de forma perezosa dentro de `revalidate`, así que el panel arranca aunque
+    falte la dependencia.
+
+    Cancelación: `Scenario.load`/`run_rules` no ofrecen puntos de interrupción,
+    así que solo se atiende antes de arrancar; nunca se mata el hilo a mitad de
+    la escritura de `mk_findings`.
+    """
+
+    def __init__(self, gpkg_path, overrides=None, feedback=None):
+        super().__init__("Validar escenario MATSim", QgsTask.CanCancel)
+        self.gpkg_path = gpkg_path
+        self.overrides = overrides
+        self.feedback = feedback  # QgsFeedback opcional del panel
+        self.findings = []
+        self.summary = None
+        self.result_msg = ""
+        self.error_msg = ""
+        self.finished_ok = None  # None: no llegó a ejecutarse (cancelada antes)
+
+    def run(self):  # noqa: D401 - contrato de QgsTask
+        """Trabajo de matsimkit; hilo de trabajo, sin GUI. Nunca lanza."""
+        try:
+            if _cancel_requested(self, self.feedback):
+                return False
+            self.setProgress(0)
+            ok, msg, summary = revalidate(
+                self.gpkg_path, overrides=self.overrides,
+                progress=self.setProgress)
+            self.finished_ok = bool(ok)
+            if ok:
+                self.summary = summary
+                self.findings = list((summary or {}).get("findings") or [])
+                self.result_msg = msg
+            else:
+                self.error_msg = msg
+            return bool(ok)
+        except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
+            self.finished_ok = False
+            self.error_msg = f"Error inesperado en la validación: {exc}"
             QgsMessageLog.logMessage(self.error_msg, LOG_TAG, Qgis.Critical)
             return False

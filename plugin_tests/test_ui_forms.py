@@ -8,9 +8,9 @@ modo que `setupUi` lanzaba `AttributeError` al abrir el diálogo.
 
 Los tests de Qt requieren QGIS/PyQGIS: sin él se saltan (`importorskip`) para
 que `python -m pytest -q plugin_tests` siga verde en CI. Con QGIS (headless,
-`QT_QPA_PLATFORM=offscreen`) instancian los diálogos reales, comprueban que
-`setupUi` no falla y que el estiramiento de la última columna se aplica desde
-Python con `horizontalHeader().setStretchLastSection(True)`.
+`QT_QPA_PLATFORM=offscreen`) instancian los diálogos y el dock reales,
+comprueban que `setupUi` no falla y que el estiramiento de la última columna se
+aplica desde Python con `horizontalHeader().setStretchLastSection(True)`.
 """
 
 import os
@@ -23,7 +23,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = REPO / "plugin"
 PLUGIN_DIR = PLUGIN_ROOT / "qgis2matsim"
-FORMS = ("dialog_import.ui", "dialog_export.ui")
+FORMS = ("dialog_import.ui", "dialog_export.ui", "panel_validation.ui")
 
 for _path in (REPO / "src", PLUGIN_ROOT):
     if str(_path) not in sys.path:
@@ -81,7 +81,7 @@ def test_forms_do_not_declare_table_stretch_property():
 
 @pytest.mark.parametrize("form", FORMS)
 def test_ui_form_loads_with_uic(qgis_app, form):
-    """Ambos .ui se dejan cargar por `uic.loadUiType` sin tocar `setupUi`."""
+    """Los tres .ui se dejan cargar por `uic.loadUiType` sin tocar `setupUi`."""
     from qgis.PyQt import uic
 
     form_class, base_class = uic.loadUiType(str(PLUGIN_DIR / form))
@@ -111,3 +111,23 @@ def test_export_dialog_setup_ui_and_stretch_last_section(qgis_app):
         assert header.stretchLastSection() is True
     finally:
         dialog.close()
+
+
+def test_validation_panel_setup_ui_and_stretch_last_section(qgis_app, monkeypatch):
+    """El dock F2.3 carga y aplica el stretch de la última columna en código."""
+    from qgis2matsim import panel as panel_module
+
+    # Sin `_restore_settings` no se precarga el GPKG del perfil real (ni se
+    # lanza un auto-revalidado desde el test): el test solo valida el setupUi.
+    monkeypatch.setattr(
+        panel_module.ValidationPanel, "_restore_settings", lambda self: None)
+    dock = panel_module.ValidationPanel(None)
+    try:
+        header = dock.findingsTable.horizontalHeader()
+        assert header.stretchLastSection() is True
+        assert dock.findingsTable.columnCount() == 4
+        assert dock.severityCombo.count() == 4
+        assert dock.autoRevalidateCheck is not None
+    finally:
+        dock.shutdown()
+        dock.deleteLater()

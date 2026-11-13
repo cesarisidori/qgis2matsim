@@ -1,4 +1,4 @@
-# Notas F2 — plugin QGIS (F2.0–F2.2)
+# Notas F2 — plugin QGIS (F2.0–F2.3)
 
 - **Esqueleto**: `plugin/qgis2matsim/` con `__init__.py` (`classFactory`),
   `metadata.txt`, `mainPlugin.py` (`MatsimPlugin.initGui`/`unload`),
@@ -171,4 +171,136 @@
   `filesTable.horizontalHeader().stretchLastSection()` es `True`; sin QGIS se
   salta con `importorskip` y la suite sigue verde (18 passed, 4 skipped).
 
+## F2.3 — panel de validación, SARIF y waivers
 
+- **UI y dock**: `panel_validation.ui` (raíz `QDockWidget`) cargado con
+  `uic.loadUiType` en `panel.py`; `ValidationPanel(QDockWidget)` con
+  `QTableWidget` de 4 columnas (Regla / Severidad / Entidad / Mensaje) y
+  `horizontalHeader().setStretchLastSection(True)` en código — ninguna propiedad
+  de header en el `.ui` (lección F2.2). Fondo por severidad con `QColor`
+  literales (rojo suave/ámbar/gris), filas waived tachadas y atenuadas con la
+  justificación real en el tooltip. El dock se crea la primera vez que se pulsa
+  la tercera acción (`qgis2matsimValidate`, checkable) y se añade con
+  `iface.addDockWidget(RightDockWidgetArea, dock)`; `unload()` lo retira con
+  `removeDockWidget` + `shutdown()` + `deleteLater`, y `initGui` sigue siendo
+  idempotente (3 acciones). `visibilityChanged` sincroniza el check de la acción
+  cuando el usuario cierra el dock con la X.
+- **Findings persistidos (verificado)**: `Scenario.load` y la validación de
+  matsimkit NO escriben `mk_findings` (en F1 `storage.upsert_finding` solo se usa
+  en tests y para una fila temporal de `init_gpkg`). `validate_logic.revalidate`
+  replica `validate --gpkg` (`scenario:src`/CRS de `mk_scenario_meta`,
+  `Scenario.load(src, journal=gpkg)`, `run_rules`, `exit_code`) y guarda la foto
+  en `mk_findings` con la API real (`storage.upsert_finding` dentro de
+  `storage.transactional`). `load_findings` la relee por SQLite en modo lectura
+  (rápido, sin cargar el escenario); si está vacía y el auto-revalidado está
+  activo, el panel la rellena en background (ver viñeta siguiente), sin inventar
+  findings ni tocar F2.1.
+- **Threading**: `ValidationTask` (`tasks.py`) llama a `revalidate` en `run()`
+  (sin `iface`/`QgsProject`/widgets), progreso 0/10/30/70/90/100 por
+  `setProgress` y resultado por señales al hilo GUI. Revalidar se deshabilita
+  mientras la tarea está en curso; `shutdown()` reutiliza `_detach_task`
+  (señales desconectadas, `cancel()`, referencia en `_ORPHAN_TASKS` hasta
+  `deleteLater`): nunca se mata el hilo a mitad de escritura.
+- **SARIF**: `write_sarif` usa `matsimkit.validation.findings_to_sarif` — el
+  mismo formateador que imprime `matsimkit validate --format sarif` — y escribe
+  JSON 2.1.0 (tool `matsimkit`, levels error/warning/note, `fingerprints`
+  `matsimkit/v1` y `properties.matsimkit`). La CLI solo imprime por stdout, así
+  que el archivo lo escribe el plugin; al ser un JSON pequeño la escritura se
+  hace en el hilo GUI inmediatamente después del `QFileDialog`. `mk_findings` no
+  almacena `geometry_hint`: el SARIF de una revalidación fresca lo incluye y el
+  de findings persistidos lo deja en `null`.
+- **Waivers**: menú contextual por fila («Waive regla <ID>…» con
+  `QInputDialog` de justificación obligatoria, «Quitar waiver de <ID>»).
+  `set_waiver` escribe de forma atómica `matsimkit.rules.json` en el directorio
+  del escenario (la ruta que la CLI acepta con `--rules-file`, misma estructura
+  que `load_overrides`: `{"RULE-ID": {"waived": true, "justification": ...}}`),
+  con confirmación previa del usuario. Al aplicar se relanza la revalidación en
+  background; el JSON manda cuando existe (así quitar un waiver no resucita el
+  espejo de `mk_findings`), y sin JSON se respetan los waived por fingerprint
+  que aplica `validate --gpkg`.
+- **Auto-revalidado al ligar el GPKG**: como el import no persiste findings, el
+  panel aplica `should_auto_revalidate` (auto activo + `mk_findings` vacío +
+  `scenario:src` presente) y lanza la misma `ValidationTask` en background al
+  abrir un GPKG recién importado, mostrando «Sin findings persistidos: validando
+  en segundo plano…» y poblando la tabla al terminar. Se desactiva con la
+  casilla «Revalidar automáticamente si el GPKG no tiene findings»
+  (`QGIS2MATSim/validate/auto_revalidate`, default on). No toca F2.1.
+- **Settings y precarga**: `QGIS2MATSim/validate/{gpkg_path,severity_filter,auto_revalidate}`;
+  si no hay GPKG propio se precarga `QGIS2MATSim/import/gpkg_path` (el que dejó
+  la última importación) y se leen sus findings persistidos al abrir el dock.
+  El filtro (Todas/Error/Warn/Info) y el resumen (`N error · M warn · K info ·
+  exit_code=E`, con waived aparte) se recalculan sobre el estado mostrado.
+- **Errores**: `MISSING_DEPENDENCY_MSG` reutilizada; GPKG ausente, extensión no
+  `.gpkg`, ajeno/incompleto («impórtalo primero»), bloqueado o corrupto se
+  distinguen con mensajes accionables; overrides JSON inválido devuelve error
+  sin tocar el GPKG. `findings`/`summary` son dicts serializables (sin objetos
+  de Qt ni de matsimkit) para poder probarlos con pytest estándar.
+- **Pruebas**: `plugin_tests/test_validate_logic.py` (16 tests) cubre lectura
+  persistida contra `run_rules`, revalidación de `corrupt` (exit_code=1 y
+  conteos), auto-revalidado del GPKG recién importado
+  (`should_auto_revalidate` + revalidación), waiver de NET-005 con JSON + espejo
+  y su retirada, waivers por fingerprint sin JSON, SARIF idéntico a
+  `findings_to_sarif`, errores de GPKG ajeno/corrupto/ausente y validaciones de
+  waiver/filtro. `test_ui_forms.py` añade `panel_validation.ui` y el `setupUi`
+  del dock (skipped sin QGIS). `metadata.txt` sube a `0.4.0` con changelog F2.3.
+
+
+
+
+### F2.3 cierre (review)
+
+- **M1 — persistencia visible**: `revalidate` añade `summary["persisted"]`.
+  Cuando `_persist_findings` falla, `ok` sigue siendo `True` **a propósito**
+  porque la corrida se devuelve en memoria (`summary["findings"]`), pero el
+  panel muestra `pushWarning` + log `Warning` y añade «no persistido en el
+  GPKG» al resumen, en vez de reportar éxito. Test:
+  `test_revalidate_reporta_persisted_y_avisa_si_falla` (fallo simulado con
+  `storage.transactional` bloqueado).
+- **M2 — `validate:last_run`**: al persistir la foto se escribe
+  `storage.set_meta(conn, "validate:last_run", <ISO UTC>)` en
+  `mk_scenario_meta`; `should_auto_revalidate` exige que esa clave **no**
+  exista. Un escenario limpio (0 findings) ya no se revalida en cada apertura
+  del panel. Test: `test_escenario_limpio_no_auto_revalida`.
+- **M3 — carrera de waivers**: `_update_controls` hace
+  `findingsTable.setEnabled(not running)` (el menú contextual incluido) y
+  `_apply_waiver` sale con `pushWarning` + estado si `self._task is not None`,
+  sin retorno silencioso.
+- **M4 — SARIF de la vista filtrada**: `_export_sarif` aplica
+  `filter_findings(self._findings, self._severity)`, así que el archivo
+  coincide con los «findings mostrados» del tooltip; sin filas visibles avisa
+  en vez de exportar todo. Test: `test_write_sarif_respeta_la_vista_filtrada`.
+- **M5 — cap de tabla**: máximo `MAX_TABLE_ROWS = 500` filas pintadas y
+  `tableInfoLabel` en `panel_validation.ui` («Mostrando N de M findings»).
+  El filtro, el resumen y el SARIF siguen usando la lista completa; no se
+  reescribe a model/view en F2.3.
+- **B3**: `_persist_findings` asegura `mk_findings` antes del `DELETE` (schema
+  real vía `storage.upsert_finding` con una fila centinela que borra el propio
+  `DELETE`) y `load_findings` trata «no such table» como lista vacía. Test:
+  `test_persistencia_recrea_mk_findings_ausente`.
+- **B5/B6**: `set_waiver` valida `rule_id` contra
+  `matsimkit.validation.rules.REGISTRY`, escribe con
+  `tempfile.mkstemp(dir=...)` + `fsync` + `os.replace` (helper
+  `_atomic_write_json`, compartido con `write_sarif`) y `waive=False` sin JSON
+  previo es un no-op con mensaje (nunca crea `{}`). Tests:
+  `test_set_waiver_valida_regla_y_no_crea_json_vacio` y el de SARIF filtrado
+  (sin `.tmp` huérfanos).
+- **B8**: `should_auto_revalidate` comprueba `os.path.exists(src)` además de
+  `scenario:src`. Test: `test_scenario_ausente_no_auto_revalida`.
+- **B10**: `_on_auto_toggled` lanza el auto-revalidado inmediatamente si se
+  activa la casilla con un GPKG cargado sin findings (y escenario válido).
+- **B1/B2/B7/B9** (incluidos): B1 `waiver_rules_path` propaga `GpkgReadError`
+  y el panel distingue GPKG bloqueado/corrupto de «no registra escenario»;
+  B2 `_sqlite_message` separa «GPKG sin permisos de escritura» de «bloqueado
+  por otro proceso»; B7 docstring de `_exit_code` alineado (0 sin findings,
+  `None` sin matsimkit); B9 los docstrings de `test_ui_forms.py` hablan de los
+  tres `.ui`.
+- **B4 (documentado, sin cambio de código)**: borrar `matsimkit.rules.json`
+  reactiva los waivers del espejo `mk_findings` (el panel ignora el espejo
+  cuando el JSON existe y lo aplica cuando no), mientras el CLI
+  `validate --gpkg` siempre mezcla los waived persistidos por fingerprint.
+  Divergencia conocida del espejo: el JSON es la fuente de verdad mientras
+  exista.
+- **Pruebas**: `python -m pytest -q` 85 passed (F1); `python -m pytest -q
+  plugin_tests` 34 passed + 6 skipped; `compileall` OK; `.ui` bien formados;
+  sin marcadores pendientes en el plugin. `metadata.txt` sin bump (0.4.0 aún
+  sin publicar).
