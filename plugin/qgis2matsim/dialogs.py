@@ -13,10 +13,16 @@ from qgis.PyQt import uic
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import QDialog, QDialogButtonBox, QVBoxLayout
 
-from .layers import add_gpkg_layers
+from .import_logic import validate_gpkg_target
+from .layers import add_gpkg_layers, remove_gpkg_layers
 from .tasks import ImportScenarioTask
 
 LOG_TAG = "QGIS2MATSim"
+
+# Tareas huérfanas (plugin descargado con la tarea en curso): un `QgsTask` no
+# puede destruirse mientras `run()` sigue vivo, así que se retiene la
+# referencia hasta que el gestor emite su fin.
+_ORPHAN_TASKS = set()
 
 FORM_CLASS, _ = uic.loadUiType(
     os.path.join(os.path.dirname(__file__), "dialog_import.ui"))
@@ -87,13 +93,19 @@ class ImportDialog(QDialog, FORM_CLASS):
         self.statusLabel.setVisible(bool(text))
 
     def _inputs_valid(self):
-        """Dir existente y GPKG no vacío: únicos requisitos para habilitar OK."""
+        """Exige directorio existente y destino .gpkg libre (o con Reemplazar)."""
         scenario_dir = self.scenarioDirWidget.filePath().strip()
         gpkg_path = self.gpkgWidget.filePath().strip()
         if scenario_dir and not os.path.isdir(scenario_dir):
             self._show_status("El directorio del escenario no existe.")
             return False
         if not scenario_dir or not gpkg_path:
+            self._show_status("")
+            return False
+        # Falla en el diálogo, sin gastar el round-trip del QgsTask.
+        error = validate_gpkg_target(gpkg_path, self.overwriteCheck.isChecked())
+        if error:
+            self._show_status(error)
             return False
         self._show_status("")
         return True
@@ -118,6 +130,23 @@ class ImportDialog(QDialog, FORM_CLASS):
         crs = self.crsWidget.crs()
         crs_authid = crs.authid() if crs.isValid() else ""
         self._save_settings(scenario_dir, gpkg_path, crs_authid)
+
+        # P1: liberar el dataset OGR antes de que el hilo haga os.remove
+        # (Windows bloquea el archivo si sigue abierto) y avisar del refresco.
+        if self.overwriteCheck.isChecked():
+            removed = remove_gpkg_layers(gpkg_path)
+            if removed:
+                notice = (f"GPKG ya cargado: se quitaron {removed} capa(s) del "
+                          "proyecto para poder reemplazarlo; se recargarán al "
+                          "terminar.")
+                QgsMessageLog.logMessage(notice, LOG_TAG, Qgis.Info)
+                self.iface.messageBar().pushInfo(LOG_TAG, notice)
+        if crs.isValid() and not crs.authid():
+            warning = ("CRS sin identificador (authid): la importación seguirá "
+                       "sin CRS confirmado y el export quedará bloqueado hasta "
+                       "confirmarlo.")
+            QgsMessageLog.logMessage(warning, LOG_TAG, Qgis.Warning)
+            self.iface.messageBar().pushWarning(LOG_TAG, warning)
 
         self._feedback = QgsFeedback()  # sin parent: la tarea la mantiene viva
         task = ImportScenarioTask(scenario_dir, crs_authid or None, gpkg_path,
@@ -203,8 +232,7 @@ class ImportDialog(QDialog, FORM_CLASS):
 
     def shutdown(self):
         """Suelta la tarea en curso sin matar el hilo; el plugin se descarga."""
-        task = self._task
-        self._task = None
+        task, self._task = self._task, None
         if task is not None:
             try:
                 task.progressChanged.disconnect(self._on_progress)
@@ -213,8 +241,15 @@ class ImportDialog(QDialog, FORM_CLASS):
             except (TypeError, RuntimeError):
                 pass
             task.cancel()
-            if self._feedback is not None:
-                self._feedback.cancel()
+            # Retener la referencia hasta el fin real: `cancel()` no interrumpe
+            # `Scenario.load` y destruir el QgsTask en vuelo cae QGIS.
+            _ORPHAN_TASKS.add(task)
+            task.taskCompleted.connect(lambda t=task: _ORPHAN_TASKS.discard(t))
+            task.taskTerminated.connect(lambda t=task: _ORPHAN_TASKS.discard(t))
+            task.taskCompleted.connect(task.deleteLater)
+            task.taskTerminated.connect(task.deleteLater)
+        if self._feedback is not None:
+            self._feedback.cancel()
         self._feedback = None
         self.close()
 

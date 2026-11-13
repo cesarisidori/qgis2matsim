@@ -25,6 +25,7 @@ _SPEC.loader.exec_module(import_logic)
 
 _do_import = import_logic._do_import
 gpkg_spatial_layers = import_logic.gpkg_spatial_layers
+validate_gpkg_target = import_logic.validate_gpkg_target
 
 ESPATIALES = ("mk_facilities", "mk_links", "mk_nodes", "mk_stops")
 
@@ -119,3 +120,18 @@ def test_gpkg_spatial_layers_tolera_ausente(tmp_path):
     roto = tmp_path / "roto.gpkg"
     roto.write_bytes(b"no es un sqlite")
     assert gpkg_spatial_layers(str(roto)) == ()
+
+
+def test_validate_gpkg_target(tmp_path):
+    assert "Elige" in validate_gpkg_target("  ")
+
+    assert ".gpkg" in validate_gpkg_target(str(tmp_path / "x.sqlite"))
+
+    nuevo = tmp_path / "nuevo.gpkg"
+    assert validate_gpkg_target(str(nuevo)) is None
+
+    existente = tmp_path / "existente.gpkg"
+    existente.write_bytes(b"")
+    error = validate_gpkg_target(str(existente))
+    assert "ya existe" in error and "Reemplazar" in error
+    assert validate_gpkg_target(str(existente), overwrite=True) is None

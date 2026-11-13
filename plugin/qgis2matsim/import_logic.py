@@ -43,6 +43,25 @@ def gpkg_spatial_layers(gpkg_path: str) -> tuple[str, ...]:
     return tuple(row[0] for row in rows if row[0] in _SPATIAL_TABLES)
 
 
+def validate_gpkg_target(gpkg_path, overwrite=False):
+    """Valida el GeoPackage de destino sin QGIS ni escribir en disco.
+
+    Compartida por el diálogo (falla antes de lanzar el `QgsTask`) y por
+    `_do_import` (defensa en profundidad).
+
+    Returns:
+        El mensaje de error para el usuario, o ``None`` si el destino es válido.
+    """
+    gpkg_path = (gpkg_path or "").strip()
+    if not gpkg_path:
+        return "Elige el GeoPackage de destino."
+    if not gpkg_path.lower().endswith(".gpkg"):
+        return "El destino debe ser un archivo con extensión .gpkg."
+    if os.path.exists(gpkg_path) and not overwrite:
+        return "El GPKG ya existe: marca 'Reemplazar GPKG existente'."
+    return None
+
+
 def _notify(progress, value: int) -> None:
     if progress is not None:
         progress(value)
@@ -70,10 +89,9 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None):
         return False, "Elige el directorio del escenario MATSim.", ()
     if not os.path.isdir(scenario_dir):
         return False, f"El directorio '{scenario_dir}' no existe.", ()
-    if not gpkg_path:
-        return False, "Elige el GeoPackage de destino.", ()
-    if not gpkg_path.lower().endswith(".gpkg"):
-        return False, "El destino debe ser un archivo con extensión .gpkg.", ()
+    error = validate_gpkg_target(gpkg_path, overwrite)
+    if error:
+        return False, error, ()
 
     # Import perezoso: el plugin carga aunque matsimkit no esté instalado.
     try:

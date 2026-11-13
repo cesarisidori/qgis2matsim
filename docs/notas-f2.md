@@ -40,13 +40,40 @@
 - **Capas**: tras éxito se leen las tablas espaciales realmente registradas en
   `gpkg_contents` (`mk_facilities`, `mk_links`, `mk_nodes`, `mk_stops`) y se
   añaden con `QgsVectorLayer(f"{gpkg}|layername=…", title, "ogr")`, saltando
-  ausentes y duplicados. Sin CRS confirmado no hay capas espaciales →
-  `pushWarning` explicando que el export queda bloqueado hasta confirmarlo.
+  ausentes. Las capas ya cargadas con el mismo origen no se duplican: se
+  refresca su `setDataSource` para que un reemplazo muestre los datos nuevos.
+  Sin CRS confirmado no hay capas espaciales → `pushWarning` explicando que el
+  export queda bloqueado hasta confirmarlo.
 - **Ciclo de vida**: `unload()` cierra/libera `ImportDialog`; si hay tarea en
-  curso se desconectan sus señales y se pide cancelación sin matar el hilo (el
-  GPKG que llegue a escribirse queda en disco y el guard de F1 lo protege).
-- **Pruebas sin QGIS**: `plugin_tests/test_import_logic.py` (6 tests) ejercita
-  `import_logic._do_import` con los fixtures F1: éxito, sin CRS, overwrite,
-  parse errors y validaciones de entrada; job `plugin` en CI. La suite F1 sigue
-  en 85 passed.
+  curso se desconectan sus señales y se pide cancelación sin matar el hilo. La
+  referencia del `QgsTask` se retiene en `_ORPHAN_TASKS` (módulo `dialogs`) y
+  solo se suelta con `deleteLater` al llegar `taskCompleted`/`taskTerminated`:
+  destruir un task en vuelo cae QGIS. El GPKG que llegue a escribirse queda en
+  disco y el guard de F1 lo protege.
+- **Pruebas sin QGIS**: `plugin_tests/test_import_logic.py` (7 tests) ejercita
+  `import_logic._do_import` y `validate_gpkg_target` con los fixtures F1: éxito,
+  sin CRS, overwrite, parse errors y validaciones de entrada/destino; job
+  `plugin` en CI. La suite F1 sigue en 85 passed.
+
+## F2.1 — cierre (review condicionado)
+
+- **P1 (alta)**: antes de crear el `QgsTask` con *Reemplazar* se llama a
+  `layers.remove_gpkg_layers(gpkg_path)`, que quita del proyecto las capas OGR
+  cuyo dataset es el GPKG destino (comparación `normcase`/`abspath`). Sin ello,
+  el `os.remove` de `Scenario.load(overwrite=True)` falla en Windows con el
+  dataset abierto por OGR. Se avisa por la barra de mensajes de que se
+  recargarán al terminar.
+- **P2 (media)**: `ImportDialog.shutdown()` ya no suelta el `QgsTask` en vuelo:
+  desconecta sus señales, pide `cancel()`, retiene la referencia en el set de
+  módulo `_ORPHAN_TASKS` y solo la libera con `deleteLater` al recibir
+  `taskCompleted`/`taskTerminated`; también cancela el `QgsFeedback`.
+- **P4 (media-baja)**: `add_gpkg_layers` indexa las capas existentes por source
+  y, si la capa ya está cargada, refresca con `setDataSource(..., "ogr")` en
+  lugar de omitirla: el proyecto no muestra datos viejos tras un overwrite.
+- **P8 (baja)**: `validate_gpkg_target()` (lógica pura en `import_logic.py`,
+  compartida con `_do_import`) valida en el diálogo que el destino acabe en
+  `.gpkg` y que un GPKG existente exija *Reemplazar*; con CRS válido pero sin
+  `authid` se avisa de que la importación seguirá sin CRS confirmado.
+- **Limpieza**: eliminado el archivo `git` vacío de la raíz; `metadata.txt`
+  sube a `0.2.0` con changelog de F2.1.
 
