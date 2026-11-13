@@ -1,0 +1,96 @@
+"""Interfaz de CRS/transformación desacoplada de pyproj (K4).
+
+El core define `CrsBackend`; CLI usa el backend pyproj (opcional) y el
+qgis_adapter (F2) inyectará QgsCoordinateTransform. Sin backend disponible,
+`get_backend()` devuelve None y las operaciones que requieren CRS fallan con
+mensaje claro; `doctor` reporta el estado.
+"""
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class CrsError(RuntimeError):
+    pass
+
+
+class NoCrsBackendError(CrsError):
+    MSG = (
+        "No hay backend de CRS disponible: instala pyproj (matsimkit[fast]) o usa "
+        "el adaptador de QGIS (F2) para inyectar QgsCoordinateTransform."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.MSG)
+
+
+class CrsBackend(Protocol):
+    name: str
+
+    def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
+        """Transforma un punto de src a dst (EPSG:XXXX / WKT / PROJ strings)."""
+        ...
+
+    def epsg_of(self, crs: str) -> int | None:
+        """Devuelve el código EPSG de una definición de CRS, si es determinable."""
+        ...
+
+    def to_wkt(self, crs: str) -> str:
+        """WKT1_GDAL del CRS (para gpkg_spatial_ref_sys)."""
+        ...
+
+
+class PyprojBackend:
+    name = "pyproj"
+
+    def __init__(self) -> None:
+        import pyproj  # noqa: F401
+
+        self._pyproj = pyproj
+
+    def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
+        tr = self._pyproj.Transformer.from_crs(src, dst, always_xy=True)
+        tx, ty = tr.transform(x, y)
+        return float(tx), float(ty)
+
+    def epsg_of(self, crs: str) -> int | None:
+        from ..model import parse_epsg
+
+        direct = parse_epsg(crs)
+        if direct is not None:
+            return direct
+        try:
+            info = self._pyproj.CRS(crs).to_epsg()
+            return int(info) if info else None
+        except Exception:
+            return None
+
+    def to_wkt(self, crs: str) -> str:
+        return self._pyproj.CRS(crs).to_wkt(version="WKT1_GDAL")
+
+
+def get_backend() -> CrsBackend | None:
+    """Backend preferente: pyproj si está. None → sin CRS disponible (K4)."""
+    try:
+        return PyprojBackend()
+    except ImportError:
+        return None
+
+
+def require_backend() -> CrsBackend:
+    backend = get_backend()
+    if backend is None:
+        raise NoCrsBackendError()
+    return backend
+
+
+def transform_point(x: float, y: float, src: str, dst: str) -> tuple[float, float]:
+    backend = get_backend()
+    if backend is None:
+        raise NoCrsBackendError()
+    return backend.transform(x, y, src, dst)
+
+
+def plausible_wgs84(lon: float, lat: float) -> bool:
+    """Heurística CRS-002: ¿lon/lat dentro de rangos terrestres plausibles?"""
+    return -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0

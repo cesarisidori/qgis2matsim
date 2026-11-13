@@ -1,0 +1,73 @@
+# Notas F1 — matsimkit (2026-11-13)
+
+Decisiones, verificaciones y desvíos de la implementación de F1 respecto del
+diseño v0.2. Referencia: matsim-libs commit `c3c0db8f8a6725290c4d433ada231b0516eda326`
+(shallow, 2027.0-SNAPSHOT); target de compatibilidad **MATSim 2026.0** — el clone
+no tiene el tag `2026.0` localmente (shallow + fetch de tags sin red) →
+`[SUPUESTO]` verificar checkout 2026.0 antes de F4.
+
+## Fidelidad I/O (arquitectura)
+
+- **MiniTree (xmlmini.py)**: parser pyexpat incremental (stdlib; lxml queda como
+  acelerador opcional, no implementado en F1) que retiene DOCTYPE (nombre+SYSTEM),
+  declaración XML, orden de elementos/atributos, comentarios y whitespace original
+  vía text/tail. El writer re-serializa ese árbol: la parte no editada sale
+  byte-fiel en la práctica y R2 canónico se satisface por construcción.
+- CDATA se re-serializa escapado (semánticamente idéntico; R0 no aplica a archivos
+  editados porque son passthrough). Entidades se expanden y re-escapan en UTF-8.
+- DOCTYPE con internal subset no soportado (no aparece en MATSim).
+- **Desvío**: "descartar subtrees procesados" (streaming de poblaciones grandes)
+  queda pendiente F4; el parseo es incremental pero retiene el árbol. Los
+  fixtures son pequeños; populations reales ÎdF = memoria completa.
+- **Desvío**: overrides de reglas en JSON (`matsimkit.rules.json`), no YAML:
+  pyyaml no es stdlib ni está en extras.
+- **Desvío**: CLI con argparse (stdlib), no typer; typer queda en extras para F2.
+
+## Correcciones incorporadas
+
+- **K1**: versión por archivo en `FileInfo.schema_version` (del DOCTYPE); writer
+  reemite la versión declarada; default para nuevos = última soportada
+  (`model.LAST_VERSIONS`). Tests dedicados en test_schema_version.
+- **K2**: SRS registrado en gpkg_spatial_ref_sys + gpkg_contents/geometry_columns
+  solo con CRS confirmado; sin confirmación no hay capas espaciales y export
+  queda bloqueado (CRS-001). WKT del SRS = pyproj WKT1_GDAL si disponible, sino
+  `undefined` con org/EPSG correctos. Geometrías no reproyectadas (x/y originales).
+- **K3**: Tarjan SCC (iterativo) + Dijkstra one-to-many con cutoff en stdlib;
+  scipy opcional (determinado en runtime) y nunca requisito. test_graph_stdlib
+  fuerza ImportError de scipy/numpy/networkx.
+- **K4**: `crs.CrsBackend` (protocol) + `PyprojBackend`; el core no asume pyproj.
+  Sin backend: doctor lo reporta y CRS-002 informa "no verificable".
+
+## Catálogo de reglas
+
+Definiciones tomadas del diseño v0.2 y de fuentes verificadas; el catálogo completo
+del doc no estaba a mano en disco (v0.2 se entregó inline en chat), así que las
+semánticas específicas no cubiertas están marcadas `[SUPUESTO]` en la docstring:
+POP-006 (primera actividad sin endTime), límites de reporte de NET-004/PT-002,
+cutoff de PT-002 (3600 s), FAC-003 (bbox de red).
+
+Fuentes citadas:
+- `RoutingConfigGroup.java:51` (matsim/src/main/java/.../config/groups/): param
+  `networkModes` del módulo `routing`. POP-005 usa unión red + `routing` +
+  legacy `planscalcroute` `[SUPUESTO]` para 2026.0.
+- `eqasim-france/matsim/simulation/prepare.py:52-113`: layout de escenario
+  (network/facilities/households/transit_schedule/transit_vehicles/vehicles/
+  population .xml.gz + config.xml + generic_config.xml).
+- DTDs verificados en disco: `matsim/src/main/resources/dtd/` (network_v1/v2,
+  population_v5/v6 con root `population`, facilities_v1/v2, transitSchedule_v1/v2,
+  config_v1/v2) y XSD counts_v1/v2, households_v1.0, vehicleDefinitions_v1/v2.
+- `transitSchedule_v2.dtd`: departureTime requerido, vehicleRefId IMPLIED,
+  transportMode elemento obligatorio, routeProfile/route/departures orden fijo.
+
+## Verificación de parseo MATSim (DoD)
+
+Sin jar en CI/F1: la validación "MATSim parsea sin warnings nuevos" se aproxima
+con (a) reparseo con nuestro expat del export y (b) comparación canónica R2.
+`[SUPUESTO]` parseo con jar real pendiente F4 (doctor localiza `--matsim-jar`).
+
+## Pendientes F2/F4
+
+- F2: plugin QGIS (qgis_adapter inyecta QgsCoordinateTransform; undo/redo desde
+  mk_journal; edición population/PT completa).
+- F4: run real por subproceso, streaming de poblaciones grandes con descarte de
+  subtrees, verificación con jar MATSim 2026.0, checkout/tag de referencia.

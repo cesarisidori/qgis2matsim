@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<vehicleDefinitions>
+  <vehicleType id="bus">
+    <capacity seats="50"/>
+  </vehicleType>
+  <vehicle id="v1" type="bus"/>
+</vehicleDefinitions>

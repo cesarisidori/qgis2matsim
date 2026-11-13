@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v5.dtd">
+<population desc="fixture">
+  <person id="p1">
+    <attributes>
+      <attribute name="etnia" class="java.lang.String"><![CDATA[val & more]]></attribute>
+      <attribute name="edad" class="java.lang.Long">34</attribute>
+    </attributes>
+    <plan selected="yes">
+      <activity type="home" x="100.0" y="200.5" end_time="08:15:00" link="l1"/>
+      <leg mode="car" dep_time="08:15:00" trav_time="00:10:00"/>
+      <activity type="work" x="500.0" y="200.5" start_time="08:25:00" max_dur="undefined" link="l3"/>
+    </plan>
+  </person>
+  <person id="p2">
+    <plan selected="yes">
+      <activity type="home" x="100.0" y="200.5" end_time="undefined" link="l1"/>
+      <leg mode="car" dep_time="09:00:00"/>
+      <activity type="work" x="500.0" y="200.5" link="l3"/>
+    </plan>
+  </person>
+</population>

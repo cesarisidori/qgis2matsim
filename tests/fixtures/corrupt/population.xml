@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
+<population>
+  <person id="p1">
+    <plan selected="yes">
+      <activity type="home" link="l1"/>
+      <leg mode="bici"/>
+      <activity type="work" link="l3" end_time="18:00:00"/>
+    </plan>
+  </person>
+  <person id="p2"/>
+  <person id="p3">
+    <plan selected="yes"/>
+  </person>
+  <person id="p5">
+    <plan selected="yes">
+      <activity type="leisure" start_time="13:00:00"/>
+      <leg mode="car"/>
+      <activity type="home" link="l1" end_time="23:00:00"/>
+    </plan>
+  </person>
+  <person id="p4">
+    <plan selected="no">
+      <leg/>
+      <activity type="home" link="l1" end_time="07:00:00"/>
+    </plan>
+  </person>
+</population>

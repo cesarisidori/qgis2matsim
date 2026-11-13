@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">
+<config>
+  <module name="network">
+    <param name="inputNetworkFile" value="network.xml"/>
+  </module>
+  <module name="qsim">
+    <param name="endTime" value="30:00:00"/>
+  </module>
+</config>

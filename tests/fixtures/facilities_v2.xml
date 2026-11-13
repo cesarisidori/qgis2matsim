@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE facilities SYSTEM "http://www.matsim.org/files/dtd/facilities_v2.dtd">
+<facilities name="fixture" aggregation_layer="none" xml:lang="de-CH">
+  <facility id="f1" x="100.0" y="200.5">
+    <activity type="home">
+      <opentime day="wk" start_time="00:00" end_time="24:00"/>
+    </activity>
+    <link refId="l1"/>
+  </facility>
+  <facility id="f2" x="500.0" y="200.5" linkId="l3">
+    <activity type="work">
+      <capacity value="10"/>
+      <opentime day="wkday" start_time="08:00" end_time="18:00"/>
+    </activity>
+  </facility>
+</facilities>

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<households>
+  <!-- fixture passthrough -->
+  <household id="h1">
+    <member_ids><personId type="text">p1</personId></member_ids>
+  </household>
+</households>

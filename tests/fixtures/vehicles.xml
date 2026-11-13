@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<vehicleDefinitions xmlns="http://www.matsim.org/files/vehicleDefinitions" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <vehicleType id="car">
+    <capacity seats="0"/>
+  </vehicleType>
+  <vehicle id="v1" type="car"/>
+</vehicleDefinitions>

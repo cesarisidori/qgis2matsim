@@ -1,0 +1,17 @@
+# clones de referencia (solo lectura)
+refs/
+# entornos y artefactos
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+# escenarios y outputs
+*.gpkg
+output/
+# compilados de cobertura
+.coverage
+htmlcov/

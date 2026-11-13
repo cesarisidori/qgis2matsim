@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE transitSchedule SYSTEM "http://www.matsim.org/files/dtd/transitSchedule_v2.dtd">
+<transitSchedule>
+  <transitStops>
+    <stopFacility id="s1" x="100.0" y="200.5" linkRefId="l1"/>
+    <stopFacility id="s2" x="1000.0" y="200.5" linkRefId="l7"/>
+    <stopFacility id="s3" linkRefId="l3"/>
+  </transitStops>
+  <transitLines>
+    <transitLine id="L1" name="linea corrupta">
+      <transitRoute id="R1">
+        <transportMode>pt</transportMode>
+        <routeProfile>
+          <stop refId="s1" departureOffset="00:00:00"/>
+          <stop refId="s2" departureOffset="00:02:00"/>
+          <stop refId="s-noexiste" departureOffset="00:03:00"/>
+        </routeProfile>
+        <departures>
+          <departure id="d1" departureTime="06:00:00"/>
+        </departures>
+      </transitRoute>
+      <transitRoute id="R2">
+        <transportMode>pt</transportMode>
+        <routeProfile>
+          <stop refId="s1" departureOffset="00:00:00"/>
+          <stop refId="s2" departureOffset="00:02:00"/>
+        </routeProfile>
+      </transitRoute>
+    </transitLine>
+    <transitLine id="L2"/>
+  </transitLines>
+</transitSchedule>

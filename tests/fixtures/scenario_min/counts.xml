@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<counts desc="fixture" year="2026">
+  <count loc_id="l1" cs_id="c1">
+    <volume h="1" val="100"/>
+  </count>
+</counts>

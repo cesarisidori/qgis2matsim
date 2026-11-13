@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v1.dtd">
+<network name="fixture-min">
+  <!-- red lineal de 4 nodos -->
+  <attributes>
+    <attribute name="elemento-prueba" class="java.lang.String">texto</attribute>
+    <attribute name="capacidad" class="java.lang.Double">123.456</attribute>
+    <attribute name="carriles" class="java.lang.Long">2</attribute>
+    <attribute name="protegido" class="java.lang.Boolean">true</attribute>
+  </attributes>
+  <nodes>
+    <node id="n1" x="100.0" y="200.5"/>
+    <node id="n2" x="300.0" y="200.5"/>
+    <node id="n3" x="500.0" y="200.5"/>
+    <node id="n4" x="700.0" y="200.5"/>
+  </nodes>
+  <links capperiod="01:00:00">
+    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
+    <link id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
+    <link id="l3" from="n3" to="n4" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
+  </links>
+</network>

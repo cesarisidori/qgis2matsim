@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">
+<network name="corrupto">
+  <nodes>
+    <node id="n1" x="100.0" y="200.5"/>
+    <node id="n2" x="300.0" y="200.5"/>
+    <node id="n2" x="310.0" y="201.5"/>
+    <node id="n3" x="500.0" y="200.5"/>
+    <node id="n4" x="700.0" y="200.5"/>
+    <node id="n8" x="1000.0" y="200.5"/>
+    <node id="n9" x="1100.0" y="200.5"/>
+  </nodes>
+  <links>
+    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+    <link id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+    <link id="l3" from="n3" to="n4" length="-5" freespeed="0" capacity="0"/>
+    <link id="l7" from="n8" to="n9" length="100.0" freespeed="10" capacity="600"/>
+    <link id="l9" from="nXX" to="n2" length="10.0" freespeed="5" capacity="600"/>
+      <link id="l1r" from="n2" to="n1" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+    <link id="l2r" from="n3" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+    <link id="l3r" from="n4" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car"/>
+</links>
+</network>

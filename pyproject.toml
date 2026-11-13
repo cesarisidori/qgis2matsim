@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "matsimkit"
+version = "0.1.0"
+description = "Nucleo Python para editar y validar escenarios MATSim: I/O round-trip, validacion, GeoPackage (Fase F1)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "matsimkit contributors" }]
+keywords = ["matsim", "transport", "validation", "geopackage"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+]
+
+[project.optional-dependencies]
+fast = ["lxml>=4.9", "zstandard>=0.22", "pyproj>=3.6"]
+accel = ["scipy>=1.11", "networkx>=3.0"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+matsimkit = "matsimkit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
