@@ -99,3 +99,8 @@ con (a) reparseo con nuestro expat del export y (b) comparación canónica R2.
   `accel` (+scipy/pyproj/zstandard); `scripts/ci.sh` reproduce ambas en venvs
   temporales. `tests/test_graph_scipy.py` cubre la rama scipy y se salta cuando
   scipy no está instalado.
+- **EOL en R0**: `xmlmini` conserva el estilo de fin de línea del documento
+  (`lf`/`crlf`/`cr`) y el whitespace posterior a la raíz, ambos capturados de los
+  bytes crudos antes de que expat normalice CRLF/CR a LF: `serialize_doc` los
+  restituye, así que un documento CRLF (checkout Windows) round-trippea byte a
+  byte idéntico y `_same_document` sigue clasificando el export como `verbatim`.

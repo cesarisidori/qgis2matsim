@@ -7,6 +7,8 @@ Decisiones de fidelidad (R1/R2, K1):
 - CDATA se re-serializa escapado (semánticamente idéntico); entidades se expanden
   y re-escapan en la codificación declarada (o UTF-8 si el contenido no cabe).
   R0 nunca re-serializa: passthrough copia bytes verbatim.
+- Preserva el estilo EOL del documento (LF/CRLF/CR), detectado en los bytes
+  crudos antes de que expat normalice CRLF/CR a LF (R0 byte a byte).
 - Fallback SAX: pyexpat ES el parser stdlib; lxml queda como acelerador opcional
   (extra `fast`) y no es requisito.
 """
@@ -70,10 +72,20 @@ class ParseError(ValueError):
 
 
 class MiniTree:
-    """Documento parseado: declaración XML + DOCTYPE + raíz."""
+    """Documento parseado: declaración XML + DOCTYPE + raíz.
+
+    ``eol`` recuerda el estilo de fin de línea de los bytes originales
+    (``"lf"``, ``"crlf"`` o ``"cr"``): expat normaliza CRLF/CR a LF al parsear
+    (obligatorio por la spec), así que la serialización lo restituye para que la
+    fidelidad byte a byte incluya también el estilo EOL (R0).
+
+    ``trailing`` guarda el whitespace posterior al elemento raíz: expat no lo
+    entrega a ningún handler, así que se captura de los bytes crudos para que el
+    documento re-serializado termine igual que el original.
+    """
 
     __slots__ = ("xml_version", "encoding", "doctype_name", "doctype_sysid",
-                 "doctype_pubid", "root")
+                 "doctype_pubid", "root", "eol", "trailing")
 
     def __init__(self) -> None:
         self.xml_version = "1.0"
@@ -81,6 +93,8 @@ class MiniTree:
         self.doctype_name: str | None = None
         self.doctype_sysid: str | None = None
         self.doctype_pubid: str | None = None
+        self.eol = "lf"
+        self.trailing = ""
         self.root = MNode("#root")
 
     @property
@@ -107,14 +121,48 @@ class MiniTree:
 
 
 def parse_file(path: str) -> MiniTree:
+    """Parsea un archivo (admite .gz/.bz2/.zst) conservando su estilo EOL."""
     from ..compress import open_binary
 
     with open_binary(path) as fh:
         return parse_stream(fh)
 
 
+def _scan_eol(block: bytes, crlf: bool, lone_cr: bool,
+              pending_cr: bool) -> tuple[bool, bool, bool]:
+    """Acumula el estilo EOL de un bloque crudo.
+
+    Un CR en el último byte del bloque queda pendiente: su LF puede llegar en el
+    bloque siguiente (``pending_cr``).
+    """
+    pos = 0
+    if pending_cr:
+        if block.startswith(b"\n"):
+            crlf = True
+            pos = 1
+        else:
+            lone_cr = True
+    while True:
+        idx = block.find(b"\r", pos)
+        if idx < 0:
+            return crlf, lone_cr, False
+        if block.startswith(b"\n", idx + 1):
+            crlf = True
+            pos = idx + 2
+        elif idx + 1 == len(block):
+            return crlf, lone_cr, True
+        else:
+            lone_cr = True
+            pos = idx + 1
+
+
 def parse_stream(fh: BinaryIO) -> MiniTree:
-    """Parseo incremental (pyexpat) a MiniTree."""
+    """Parseo incremental (pyexpat) a MiniTree.
+
+    Detecta el estilo EOL y el whitespace posterior a la raíz en los bytes crudos
+    (antes de que expat normalice CRLF/CR a LF y descarte el Misc final) y los
+    guarda en ``tree.eol`` / ``tree.trailing``.
+    """
     tree = MiniTree()
     root = tree.root
     stack: list[MNode] = [root]
@@ -171,16 +219,45 @@ def parse_stream(fh: BinaryIO) -> MiniTree:
     p.CommentHandler = comment
     p.StartDoctypeDeclHandler = doctype
     p.XmlDeclHandler = _make_xmldecl(tree)
+    saw_crlf = saw_lone_cr = pending_cr = False
+    misc_carry = b""
     try:
         while True:
             block = fh.read(1 << 20)
             if not block:
                 break
+            saw_crlf, saw_lone_cr, pending_cr = _scan_eol(
+                block, saw_crlf, saw_lone_cr, pending_cr)
+            misc_carry = _scan_trailing(block, misc_carry)
             p.Parse(block, False)
         p.Parse(b"", True)
     except expat.ExpatError as exc:
         raise ParseError(f"XML malformado: {exc}") from exc
+    if pending_cr:  # CR al final del documento: expat también lo normaliza
+        saw_lone_cr = True
+    tree.eol = "crlf" if saw_crlf else ("cr" if saw_lone_cr else "lf")
+    tree.trailing = _decode_trailing(misc_carry, tree.encoding)
     return tree
+
+
+def _scan_trailing(block: bytes, carry: bytes) -> bytes:
+    """Bytes posteriores al último ``>`` del stream: Misc tras la raíz."""
+    idx = block.rfind(b">")
+    if idx < 0:
+        return carry + block
+    return block[idx + 1:]
+
+
+def _decode_trailing(raw: bytes, encoding: str) -> str:
+    """Whitespace tras la raíz, decodificado; cualquier otro contenido se descarta
+    (no soportado: solo se preserva el sufijo insignificante del documento)."""
+    if not raw:
+        return ""
+    try:
+        text = raw.decode(encoding)
+    except (LookupError, UnicodeDecodeError):
+        return ""
+    return text if not text.strip() else ""
 
 
 def _make_xmldecl(tree: MiniTree):
@@ -215,6 +292,12 @@ def serialize_doc(tree: MiniTree) -> bytes:
     no siempre UTF-8: de lo contrario el documento declara un encoding que sus
     bytes no respetan (K1). Si el codec no existe o no puede representar el
     contenido, la declaración pasa a UTF-8.
+
+    La fidelidad byte a byte incluye el estilo EOL del original (``tree.eol``) y
+    el whitespace posterior a la raíz (``tree.trailing``): expat normaliza
+    CRLF/CR a LF al leer y descarta el Misc final, así que aquí se restituyen
+    sobre la salida ya escapada. Las entidades ``&#10;``/``&#13;`` de los
+    atributos no se ven afectadas (son ASCII, no saltos literales).
     """
     body = _serialize_elem(tree.root_elem) + _serialize_tail(tree.root_elem.tail)
     encoding = tree.encoding or "UTF-8"
@@ -231,7 +314,14 @@ def serialize_doc(tree: MiniTree) -> bytes:
                      f' "{tree.doctype_sysid or ""}">\n')
         else:
             head += f"<!DOCTYPE {tree.doctype_name}>\n"
-    return (head + body).encode(encoding)
+    text = head + body
+    if tree.eol == "crlf":
+        text = text.replace("\n", "\r\n")
+    elif tree.eol == "cr":
+        text = text.replace("\n", "\r")
+    # el Misc final ya viene con sus bytes originales: no se normaliza
+    text += tree.trailing
+    return text.encode(encoding)
 
 
 def _serialize_tail(tail: str | None) -> str:

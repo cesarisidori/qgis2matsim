@@ -11,6 +11,17 @@ def sha(path):
 
 
 def test_r0_scenario_min(tmp_path, fx):
+    """R0: passthrough verbatim y serializador fiel, también con EOL CRLF.
+
+    expat normaliza CRLF/CR a LF al parsear (obligatorio por la spec XML), así
+    que xmlmini restituye el estilo EOL original: un documento CRLF (el del
+    checkout Windows) se vuelve a serializar byte a byte idéntico.
+    """
+    from io import BytesIO
+
+    from matsimkit.io.xmlmini import parse_file, parse_stream, serialize_doc
+    from matsimkit.session import _same_document
+
     src = fx / "scenario_min"
     sc = Scenario.load(str(src), crs="EPSG:2154")
     out = tmp_path / "export"
@@ -21,6 +32,29 @@ def test_r0_scenario_min(tmp_path, fx):
     for name in entry:
         assert entry[name]["status"] == "verbatim", name
     assert entry["counts.xml"]["format"] == "counts"
+
+    # el árbol del fixture reproduce sus bytes, sea cual sea su estilo EOL
+    raw = (src / "network.xml").read_bytes()
+    tree = parse_file(str(src / "network.xml"))
+    assert tree.eol == ("crlf" if b"\r\n" in raw else "lf")
+    assert serialize_doc(tree) == raw
+    assert _same_document(serialize_doc(tree), raw)
+
+    # documento CRLF sintético (permlanes + DTD v2): round-trip byte a byte
+    crlf_doc = (b'<?xml version="1.0" encoding="UTF-8"?>\r\n'
+                b'<!DOCTYPE network SYSTEM '
+                b'"http://www.matsim.org/files/dtd/network_v2.dtd">\r\n'
+                b'<network name="t">\r\n  <links>\r\n'
+                b'    <link id="l1" permlanes="1"/>\r\n  </links>\r\n</network>\r\n')
+    crlf_path = tmp_path / "crlf.xml"
+    crlf_path.write_bytes(crlf_doc)
+    assert serialize_doc(parse_file(str(crlf_path))) == crlf_doc
+
+    # CR aislado y LF: mismos bytes que el original
+    cr_doc = crlf_doc.replace(b"\r\n", b"\r")
+    assert serialize_doc(parse_stream(BytesIO(cr_doc))) == cr_doc
+    lf_doc = crlf_doc.replace(b"\r\n", b"\n")
+    assert serialize_doc(parse_stream(BytesIO(lf_doc))) == lf_doc
 
 
 def test_r0_comprimido_gz_zst(tmp_path, fx):

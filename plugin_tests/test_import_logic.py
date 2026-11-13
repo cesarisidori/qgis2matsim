@@ -1,0 +1,121 @@
+"""Pruebas de la lógica de importación del plugin, sin QGIS.
+
+Importa `plugin/qgis2matsim/import_logic.py` por ruta (no carga el paquete del
+plugin, que depende de `qgis.*`) y usa los fixtures de la suite F1. Vive fuera
+de `tests/` para no contaminar el núcleo: se ejecuta con
+`python -m pytest -q plugin_tests`.
+"""
+
+import importlib.util
+import sqlite3
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = REPO / "plugin" / "qgis2matsim"
+FIXTURES = REPO / "tests" / "fixtures"
+
+if str(REPO / "src") not in sys.path:
+    sys.path.insert(0, str(REPO / "src"))
+
+_SPEC = importlib.util.spec_from_file_location(
+    "qgis2matsim_import_logic", PLUGIN_DIR / "import_logic.py")
+import_logic = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(import_logic)
+
+_do_import = import_logic._do_import
+gpkg_spatial_layers = import_logic.gpkg_spatial_layers
+
+ESPATIALES = ("mk_facilities", "mk_links", "mk_nodes", "mk_stops")
+
+
+def test_import_ok_con_crs(tmp_path):
+    gpkg = tmp_path / "escenario.gpkg"
+    pasos = []
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                                 str(gpkg), progress=pasos.append)
+
+    assert ok is True, msg
+    assert gpkg.exists()
+    assert layers == ESPATIALES
+    assert pasos == [10, 90]
+    assert "importado" in msg
+    assert "CRS no confirmado" not in msg
+
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        confirmado = conn.execute(
+            "SELECT value FROM mk_scenario_meta WHERE key='scenario:crs_confirmed'"
+        ).fetchone()[0]
+        nodos = conn.execute("SELECT COUNT(*) FROM mk_nodes").fetchone()[0]
+    finally:
+        conn.close()
+    assert confirmado == "True"
+    assert nodos > 0
+
+
+def test_import_sin_crs_no_genera_capas(tmp_path):
+    gpkg = tmp_path / "sin_crs.gpkg"
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), None, str(gpkg))
+
+    assert ok is True, msg
+    assert layers == ()
+    assert "CRS no confirmado" in msg
+    assert gpkg_spatial_layers(str(gpkg)) == ()
+
+
+def test_import_gpkg_existente_respeta_overwrite(tmp_path):
+    gpkg = tmp_path / "existente.gpkg"
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                                 str(gpkg))
+    assert ok is True, msg
+    assert layers == ESPATIALES
+
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                                 str(gpkg))
+    assert ok is False
+    assert "ya existe" in msg
+    assert "Reemplazar" in msg
+    assert layers == ()
+
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                                 str(gpkg), overwrite=True)
+    assert ok is True, msg
+    assert layers == ESPATIALES
+
+
+def test_import_parse_error_no_se_reporta_como_exito(tmp_path):
+    gpkg = tmp_path / "corrupto.gpkg"
+    ok, msg, layers = _do_import(str(FIXTURES / "corrupt"), "EPSG:2154",
+                                 str(gpkg))
+
+    assert ok is False
+    assert "parseo" in msg
+    assert "broken.xml" in msg
+    assert layers == ()
+    # matsimkit materializa el GPKG antes de comprobar parse_errors: se avisa
+    # de que quedó incompleto en vez de borrarlo por nuestra cuenta.
+    assert gpkg.exists()
+
+
+def test_validaciones_de_entrada(tmp_path):
+    gpkg = tmp_path / "x.gpkg"
+    ok, msg, _ = _do_import(str(tmp_path / "no_existe"), "EPSG:2154", str(gpkg))
+    assert ok is False and "no existe" in msg
+
+    ok, msg, _ = _do_import("", "EPSG:2154", str(gpkg))
+    assert ok is False and "directorio" in msg.lower()
+
+    ok, msg, _ = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154", "")
+    assert ok is False and "GeoPackage" in msg
+
+    ok, msg, _ = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                            str(tmp_path / "x.sqlite"))
+    assert ok is False and ".gpkg" in msg
+
+
+def test_gpkg_spatial_layers_tolera_ausente(tmp_path):
+    assert gpkg_spatial_layers(str(tmp_path / "no_existe.gpkg")) == ()
+    roto = tmp_path / "roto.gpkg"
+    roto.write_bytes(b"no es un sqlite")
+    assert gpkg_spatial_layers(str(roto)) == ()

@@ -40,3 +40,16 @@ jobs:
           python -m pip install scipy pyproj zstandard
       - name: pytest
         run: python -m pytest -q
+
+  plugin:
+    name: plugin (lógica sin QGIS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar (núcleo stdlib)
+        run: python -m pip install -e ".[dev]"
+      - name: pytest lógica del plugin
+        run: python -m pytest -q plugin_tests

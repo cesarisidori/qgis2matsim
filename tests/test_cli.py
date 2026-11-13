@@ -69,6 +69,9 @@ def test_export_flujo_completo(tmp_path, fx):
     out1 = tmp_path / "out1"
     assert main(["export", "--gpkg", str(gpkg), "--out-dir", str(out1)]) == 0
     assert (out1 / "network.xml").exists() and (out1 / "export.json").exists()
+    # sin ediciones el export es passthrough R0 byte a byte (EOL del input incluido)
+    assert ((out1 / "network.xml").read_bytes()
+            == (fx / "scenario_min" / "network.xml").read_bytes())
     # dir no vacío sin --overwrite → exit 1
     assert main(["export", "--gpkg", str(gpkg), "--out-dir", str(out1)]) == 1
     # con --overwrite → ok
@@ -96,9 +99,15 @@ def test_export_sin_crs_bloqueado(tmp_path, fx):
 def test_run_stub_y_doctor(tmp_path, fx, capsys):
     assert main(["run"]) == 2
     assert "F4" in capsys.readouterr().err
-    assert main(["doctor", "--eqasim-dir", "/home/cisidor0/eqasim-france"]) == 0
+    # eqasim falso en tmp_path: doctor solo exige <dir>/matsim/writers.py
+    eqasim = tmp_path / "eqasim"
+    (eqasim / "matsim").mkdir(parents=True)
+    (eqasim / "matsim" / "writers.py").write_text("", encoding="utf-8")
+    assert main(["doctor", "--eqasim-dir", str(eqasim)]) == 0
     out = capsys.readouterr().out
     assert "[OK] parser XML fiel" in out
+    # un dir sin writers.py no pasa el chequeo (exit 3)
+    assert main(["doctor", "--eqasim-dir", str(tmp_path / "no-eqasim")]) == 3
 
 
 def test_export_cli_replay_journal(tmp_path, fx):

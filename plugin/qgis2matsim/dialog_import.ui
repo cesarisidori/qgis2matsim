@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ImportDialog</class>
+ <widget class="QDialog" name="ImportDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>560</width>
+    <height>260</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Importar escenario MATSim</string>
+  </property>
+  <property name="modal">
+   <bool>true</bool>
+  </property>
+  <layout class="QVBoxLayout" name="mainLayout">
+   <item>
+    <widget class="QLabel" name="introLabel">
+     <property name="text">
+      <string>Selecciona el directorio del escenario MATSim y el GeoPackage donde materializarlo. La lectura XML y la escritura del GPKG se ejecutan en segundo plano.</string>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <layout class="QFormLayout" name="formLayout">
+     <item row="0" column="0">
+      <widget class="QLabel" name="scenarioDirLabel">
+       <property name="text">
+        <string>Directorio del escenario</string>
+       </property>
+       <property name="buddy">
+        <cstring>scenarioDirWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="0" column="1">
+      <widget class="QgsFileWidget" name="scenarioDirWidget">
+       <property name="toolTip">
+        <string>Directorio con los XML del escenario (network, population, config...).</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::GetDirectory</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="0">
+      <widget class="QLabel" name="gpkgLabel">
+       <property name="text">
+        <string>GPKG destino</string>
+       </property>
+       <property name="buddy">
+        <cstring>gpkgWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="1">
+      <widget class="QgsFileWidget" name="gpkgWidget">
+       <property name="toolTip">
+        <string>GeoPackage que crea matsimkit con el esquema C3 (capas mk_*).</string>
+       </property>
+       <property name="filter">
+        <string>GeoPackage (*.gpkg)</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::SaveFile</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="0">
+      <widget class="QLabel" name="crsLabel">
+       <property name="text">
+        <string>CRS del escenario</string>
+       </property>
+       <property name="buddy">
+        <cstring>crsWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="1">
+      <widget class="QgsProjectionSelectionWidget" name="crsWidget">
+       <property name="toolTip">
+        <string>CRS que se confirma para el escenario; sin CRS no se generan capas espaciales.</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="overwriteCheck">
+     <property name="toolTip">
+      <string>Recrea el GPKG destino si ya existe (equivale a --overwrite de la CLI). Sin marcar, la importación falla si el archivo existe.</string>
+     </property>
+     <property name="text">
+      <string>Reemplazar GPKG existente</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QLabel" name="statusLabel">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QProgressBar" name="progressBar">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="value">
+      <number>0</number>
+     </property>
+     <property name="format">
+      <string>%p%</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="buttonBox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>QgsFileWidget</class>
+   <extends>QWidget</extends>
+   <header>qgis.gui</header>
+   <container>1</container>
+  </customwidget>
+  <customwidget>
+   <class>QgsProjectionSelectionWidget</class>
+   <extends>QWidget</extends>
+   <header>qgis.gui</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>
