@@ -1,0 +1,74 @@
+{
+  "source": "C:\\Cesar\\00_PROYECTOS_GIT\\matsim_plugin\\qgis2matsim\\tests\\fixtures\\scenario_min",
+  "crs": "EPSG:4326",
+  "crs_confirmed": true,
+  "files": [
+    {
+      "file": "config.xml",
+      "status": "verbatim",
+      "format": "config",
+      "sha256": "98cc55aa606802bbeb4c268e97633747169090d2010470d07d1fb6d6367fe21d",
+      "size": 778
+    },
+    {
+      "file": "counts.xml",
+      "status": "verbatim",
+      "format": "counts",
+      "sha256": "61ab2954d84adfbd9451b862b9eac1a8d8028887e667f8ad1eafeb166f39203a",
+      "size": 165
+    },
+    {
+      "file": "facilities.xml",
+      "status": "verbatim",
+      "format": "facilities",
+      "sha256": "f94539cf7ec90f4ac58872941462d6cd7d910260ebe996ed8d17af495c9c677f",
+      "size": 597
+    },
+    {
+      "file": "households.xml",
+      "status": "verbatim",
+      "format": "households",
+      "sha256": "78733ebde1c1f3c66f13c12f75728f1b5e862641e846759c2eef8f0e1783d73d",
+      "size": 206
+    },
+    {
+      "file": "network.xml",
+      "status": "verbatim",
+      "format": "network",
+      "sha256": "dec71d32f109fbe97dc8b6e6ba78f0c80f81ede29233fadbf681c01baf1b1a3f",
+      "size": 1532
+    },
+    {
+      "file": "population.xml",
+      "status": "verbatim",
+      "format": "population",
+      "sha256": "751ab264d0cd1ed39c0268436b7ce80094e0211e90bf3cb050bece3b4bd68a87",
+      "size": 946
+    },
+    {
+      "file": "transit_schedule.xml",
+      "status": "verbatim",
+      "format": "transitSchedule",
+      "sha256": "70c401e60704d436bb79d779c0bd5573bd753b9e79384599c91a04452b300677",
+      "size": 1061
+    },
+    {
+      "file": "transit_vehicles.xml",
+      "status": "verbatim",
+      "format": "vehicles",
+      "sha256": "f48eb004b458bd7dbad98e713ede2a271db5f344d669ea971c6fbbc204159438",
+      "size": 190
+    },
+    {
+      "file": "vehicles.xml",
+      "status": "verbatim",
+      "format": "vehicles",
+      "sha256": "fc546aeca9b0e8cba5dd18b3aa335699e4dede4398126583299bab5b9224994f",
+      "size": 298
+    }
+  ],
+  "journal": {
+    "applied": 0,
+    "ignored": []
+  }
+}

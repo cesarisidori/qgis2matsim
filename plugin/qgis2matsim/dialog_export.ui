@@ -1,0 +1,222 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ExportDialog</class>
+ <widget class="QDialog" name="ExportDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>620</width>
+    <height>600</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Exportar escenario MATSim</string>
+  </property>
+  <property name="modal">
+   <bool>true</bool>
+  </property>
+  <layout class="QVBoxLayout" name="mainLayout">
+   <item>
+    <widget class="QLabel" name="introLabel">
+     <property name="text">
+      <string>Selecciona el GeoPackage de la sesión y el directorio de salida. Las ediciones guardadas en el journal del GPKG se reaplican antes de exportar.</string>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <layout class="QFormLayout" name="formLayout">
+     <item row="0" column="0">
+      <widget class="QLabel" name="gpkgLabel">
+       <property name="text">
+        <string>GPKG de sesión</string>
+       </property>
+       <property name="buddy">
+        <cstring>gpkgWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="0" column="1">
+      <widget class="QgsFileWidget" name="gpkgWidget">
+       <property name="toolTip">
+        <string>GeoPackage creado al importar el escenario; contiene el escenario origen y el journal de ediciones.</string>
+       </property>
+       <property name="filter">
+        <string>GeoPackage (*.gpkg)</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::GetFile</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="0">
+      <widget class="QLabel" name="outDirLabel">
+       <property name="text">
+        <string>Directorio de salida</string>
+       </property>
+       <property name="buddy">
+        <cstring>outDirWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="1">
+      <widget class="QgsFileWidget" name="outDirWidget">
+       <property name="toolTip">
+        <string>Directorio donde matsimkit escribe los XML y export.json; se crea si no existe.</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::GetDirectory</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="0">
+      <widget class="QLabel" name="formatsLabel">
+       <property name="text">
+        <string>Formatos</string>
+       </property>
+       <property name="buddy">
+        <cstring>formatsList</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="1">
+      <widget class="QListWidget" name="formatsList">
+       <property name="toolTip">
+        <string>Formatos presentes en el GPKG. Todo marcado exporta el escenario completo (incluidos los archivos no interpretados); si desmarcas alguno, los formatos no incluidos quedan como orphan.</string>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>16777215</width>
+         <height>110</height>
+        </size>
+       </property>
+       <property name="alternatingRowColors">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="formatsHint">
+     <property name="text">
+      <string>Los formatos se leen del GPKG al elegirlo. Sin lista (GPKG sin metadatos) se exporta todo.</string>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QCheckBox" name="overwriteCheck">
+     <property name="toolTip">
+      <string>Permite exportar a un directorio no vacío sobrescribiendo los archivos con el mismo nombre (equivale a --overwrite de la CLI). Los archivos obsoletos que no se regeneran no se borran.</string>
+     </property>
+     <property name="text">
+      <string>Permitir directorio no vacío (sobrescribe los archivos exportados)</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QLabel" name="statusLabel">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QProgressBar" name="progressBar">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="value">
+      <number>0</number>
+     </property>
+     <property name="format">
+      <string>%p%</string>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QGroupBox" name="resultsGroup">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="title">
+      <string>Resultado de export.json</string>
+     </property>
+     <layout class="QVBoxLayout" name="resultsLayout">
+      <item>
+       <widget class="QLabel" name="journalLabel">
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QTableWidget" name="filesTable">
+        <property name="editTriggers">
+         <set>QAbstractItemView::NoEditTriggers</set>
+        </property>
+        <property name="alternatingRowColors">
+         <bool>true</bool>
+        </property>
+        <property name="selectionBehavior">
+         <enum>QAbstractItemView::SelectRows</enum>
+        </property>
+        <column>
+         <property name="text">
+          <string>Archivo</string>
+         </property>
+        </column>
+        <column>
+         <property name="text">
+          <string>Estado</string>
+         </property>
+        </column>
+        <column>
+         <property name="text">
+          <string>sha256 (12)</string>
+         </property>
+        </column>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="jsonButton">
+        <property name="toolTip">
+         <string>Abre export.json con la aplicación asociada del sistema.</string>
+        </property>
+        <property name="text">
+         <string>Abrir export.json</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="buttonBox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>QgsFileWidget</class>
+   <extends>QWidget</extends>
+   <header>qgis.gui</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

@@ -1,8 +1,8 @@
-"""Clase principal del plugin QGIS2MATSim (F2.1).
+"""Clase principal del plugin QGIS2MATSim (F2.2).
 
 Registra dos acciones (importar y exportar), un submenú MATSim en el menú
-Plugins y los iconos de la toolbar de plugins. Importar abre `ImportDialog`
-(formulario Qt Designer + `QgsTask`); exportar sigue con el stub hasta F2.2.
+Plugins y los iconos de la toolbar de plugins. Importar abre `ImportDialog`;
+exportar abre `ExportDialog` (ambos formularios Qt Designer + `QgsTask`).
 """
 
 import os
@@ -11,7 +11,7 @@ from qgis.core import Qgis, QgsMessageLog
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction
 
-from .dialogs import ImportDialog, MatSimDialog
+from .dialogs import ExportDialog, ImportDialog
 
 MENU_NAME = "&MATSim"
 
@@ -24,8 +24,8 @@ class MatsimPlugin:
         self.plugin_dir = os.path.dirname(__file__)
         self.actions = []
         self.slots = {}
-        self.dialog = None
         self.import_dialog = None
+        self.export_dialog = None
 
     def initGui(self):
         """Crea las acciones, el menú y los iconos de toolbar."""
@@ -60,15 +60,14 @@ class MatsimPlugin:
             self.iface.removeToolBarIcon(action)
             action.deleteLater()
         self.actions = []
-        if self.import_dialog is not None:
-            # Una tarea en curso sigue en el task manager (no se mata el hilo):
-            # se sueltan sus señales y el GPKG que escriba queda en disco.
-            self.import_dialog.shutdown()
-            self.import_dialog.deleteLater()
-            self.import_dialog = None
-        if self.dialog is not None:
-            self.dialog.deleteLater()
-            self.dialog = None
+        for attr in ("import_dialog", "export_dialog"):
+            dialog = getattr(self, attr)
+            if dialog is not None:
+                # Una tarea en curso sigue en el task manager (no se mata el
+                # hilo): se sueltan sus señales y lo que escriba queda en disco.
+                dialog.shutdown()
+                dialog.deleteLater()
+                setattr(self, attr, None)
 
     def _create_action(self, text, object_name, slot, icon_path=None):
         icon = QIcon(icon_path) if icon_path and os.path.exists(icon_path) else QIcon()
@@ -97,19 +96,18 @@ class MatsimPlugin:
                 self.import_dialog = None
 
     def _open_export_dialog(self, _checked=False):
-        self._show_dialog("Exportar MATSim")
-
-    def _show_dialog(self, title):
+        """Abre el formulario de exportación y espera a que se cierre."""
+        if self.export_dialog is not None:
+            return
         try:
-            dialog = MatSimDialog(title, self.iface.mainWindow())
-            self.dialog = dialog
+            dialog = ExportDialog(self.iface, self.iface.mainWindow())
+            self.export_dialog = dialog
             dialog.exec()
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
-            QgsMessageLog.logMessage(
-                str(exc), "QGIS2MATSim", Qgis.Critical
-            )
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
             self.iface.messageBar().pushCritical(
-                "QGIS2MATSim", f"No se pudo abrir el diálogo: {exc}"
-            )
+                "QGIS2MATSim", f"No se pudo abrir la exportación: {exc}")
         finally:
-            self.dialog = None
+            if self.export_dialog is not None:
+                self.export_dialog.deleteLater()
+                self.export_dialog = None

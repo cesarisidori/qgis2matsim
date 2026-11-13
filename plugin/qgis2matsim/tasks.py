@@ -2,15 +2,22 @@
 
 Regla dura: `run()` se ejecuta en un hilo de trabajo y NO puede tocar `iface`,
 `QgsProject` ni widgets (provoca segfaults). Aquí solo se llama a la lógica pura
-de `import_logic` y se actualiza el progreso de la propia tarea; la carga de
-capas y los mensajes al usuario ocurren en el hilo GUI al recibir las señales.
+de `import_logic`/`export_logic` y se actualiza el progreso de la propia tarea;
+la carga de capas, la tabla de resultados y los mensajes al usuario ocurren en
+el hilo GUI al recibir las señales.
 """
 
 from qgis.core import Qgis, QgsMessageLog, QgsTask
 
+from .export_logic import do_export
 from .import_logic import _do_import
 
 LOG_TAG = "QGIS2MATSim"
+
+
+def _cancel_requested(task, feedback) -> bool:
+    """Cancelación pedida por el task manager o por el `QgsFeedback` del diálogo."""
+    return task.isCanceled() or (feedback is not None and feedback.isCanceled())
 
 
 class ImportScenarioTask(QgsTask):
@@ -39,15 +46,10 @@ class ImportScenarioTask(QgsTask):
         self.error_msg = ""
         self.finished_ok = None  # None: no llegó a ejecutarse (cancelada antes)
 
-    def _cancel_requested(self) -> bool:
-        if self.isCanceled():
-            return True
-        return self.feedback is not None and self.feedback.isCanceled()
-
     def run(self):  # noqa: D401 - contrato de QgsTask
         """Trabajo de matsimkit; hilo de trabajo, sin GUI. Nunca lanza."""
         try:
-            if self._cancel_requested():
+            if _cancel_requested(self, self.feedback):
                 return False
             self.setProgress(0)
             ok, msg, layers = _do_import(
@@ -64,5 +66,55 @@ class ImportScenarioTask(QgsTask):
         except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
             self.finished_ok = False
             self.error_msg = f"Error inesperado en la importación: {exc}"
+            QgsMessageLog.logMessage(self.error_msg, LOG_TAG, Qgis.Critical)
+            return False
+
+
+class ExportScenarioTask(QgsTask):
+    """Exporta el escenario del GPKG de sesión con matsimkit.
+
+    `run()` solo hace E/S (vía `export_logic.do_export`): no toca `iface`,
+    `QgsProject` ni widgets, y matsimkit se importa de forma perezosa dentro de
+    `do_export`. La tabla de `export.json` la pinta el diálogo al recibir
+    `taskCompleted`/`taskTerminated`.
+
+    Cancelación: `Scenario.load`/`export` no ofrecen puntos de interrupción, así
+    que la cancelación solo se atiende antes de arrancar; con el trabajo en
+    marcha, `finished_ok` refleja el resultado real y el diálogo decide qué
+    mostrar (nunca se mata el hilo a mitad de escritura).
+    """
+
+    def __init__(self, gpkg_path, out_dir, formats=None, overwrite=False, feedback=None):
+        super().__init__("Exportar escenario MATSim", QgsTask.CanCancel)
+        self.gpkg_path = gpkg_path
+        self.out_dir = out_dir
+        self.formats = list(formats) if formats else None
+        self.overwrite = overwrite
+        self.feedback = feedback  # QgsFeedback opcional del diálogo
+        self.summary = None
+        self.result_msg = ""
+        self.error_msg = ""
+        self.finished_ok = None  # None: no llegó a ejecutarse (cancelada antes)
+
+    def run(self):  # noqa: D401 - contrato de QgsTask
+        """Trabajo de matsimkit; hilo de trabajo, sin GUI. Nunca lanza."""
+        try:
+            if _cancel_requested(self, self.feedback):
+                return False
+            self.setProgress(0)
+            ok, msg, summary = do_export(
+                self.gpkg_path, self.out_dir, formats=self.formats,
+                overwrite=self.overwrite, progress=self.setProgress)
+            self.finished_ok = bool(ok)
+            if ok:
+                self.summary = summary
+                self.result_msg = msg
+                self.setProgress(100)
+            else:
+                self.error_msg = msg
+            return bool(ok)
+        except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
+            self.finished_ok = False
+            self.error_msg = f"Error inesperado en la exportación: {exc}"
             QgsMessageLog.logMessage(self.error_msg, LOG_TAG, Qgis.Critical)
             return False
