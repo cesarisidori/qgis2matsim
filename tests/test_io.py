@@ -91,3 +91,95 @@ def test_r1_transitSchedule_editado(tmp_path, fx):
     sc.export(str(out))
     sc2 = Scenario.load(str(out), crs="EPSG:2154")
     assert sc2.docs["transitSchedule"].stops["s2"].node.attrs["name"] == "nueva parada"
+
+
+def test_r1_tail_con_ampersand_y_menor_reparsea():
+    """Los tails se escapan al serializar: & y < no producen XML malformado."""
+    from io import BytesIO
+
+    from matsimkit.io.xmlmini import parse_stream, serialize_doc
+
+    tree = parse_stream(BytesIO(b"<root><a/>uno &amp; dos &lt;tres&gt;</root>"))
+    data = serialize_doc(tree)
+    assert b"&amp;" in data and b"&lt;" in data
+    # el re-parseo devuelve exactamente el mismo texto (R1)
+    tree2 = parse_stream(BytesIO(data))
+    assert tree2.root_elem.find("a").tail == "uno & dos <tres>"
+
+
+def test_population_v5_act_en_rows(fx):
+    """population_v5.dtd usa <act>: las actividades llegan a population_rows."""
+    from matsimkit.io.readers import population_rows
+
+    sc = Scenario.load(str(fx / "population_v5.xml"), crs="EPSG:2154")
+    rows = list(population_rows(sc.docs["population"]))
+    kinds = [k for k, _ in rows]
+    assert kinds.count("person") == 2
+    assert kinds.count("plan") == 2
+    assert kinds.count("activity") == 4
+    assert kinds.count("leg") == 2
+    acts = [r for k, r in rows if k == "activity"]
+    assert {a["type"] for a in acts} == {"home", "work"}
+
+
+def test_population_coordenadas_invalidas_no_rompen_load(tmp_path):
+    """x inválida, y ausente o sin coordenadas: NaN en la fila, sin abortar load."""
+    import math
+    import sqlite3
+
+    from matsimkit.io.readers import population_rows
+
+    src = tmp_path / "pop_coords"
+    src.mkdir()
+    (src / "population.xml").write_text('''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v5.dtd">
+<population>
+  <person id="p-bad">
+    <plan selected="yes"><act type="a-bad" x="abc" y="2"/></plan>
+  </person>
+  <person id="p-x">
+    <plan selected="yes"><act type="a-x" x="1"/></plan>
+  </person>
+  <person id="p-link">
+    <plan selected="yes"><act type="a-link" link="l1"/></plan>
+  </person>
+  <person id="p-out">
+    <plan selected="yes"><act type="a-out" x="100" y="100"/></plan>
+  </person>
+  <person id="p-in">
+    <plan selected="yes"><act type="a-in" x="10" y="20"/></plan>
+  </person>
+</population>
+''')
+    gpkg = tmp_path / "pop.gpkg"
+    sc = Scenario.load(str(src), out_gpkg=str(gpkg), crs="EPSG:2154")
+
+    rows = list(population_rows(sc.docs["population"]))
+    acts = {r["type"]: r for kind, r in rows if kind == "activity"}
+    assert set(acts) == {"a-bad", "a-x", "a-link", "a-out", "a-in"}
+    assert math.isnan(acts["a-bad"]["x"]) and acts["a-bad"]["y"] == 2.0
+    assert acts["a-x"]["x"] == 1.0 and math.isnan(acts["a-x"]["y"])
+    assert math.isnan(acts["a-link"]["x"]) and math.isnan(acts["a-link"]["y"])
+    assert (acts["a-in"]["x"], acts["a-in"]["y"]) == (10.0, 20.0)
+
+    # ROI: solo personas con ambas coordenadas finitas y dentro del bbox
+    roi_persons = [r["id"] for kind, r in
+                   population_rows(sc.docs["population"], roi=(5, 5, 15, 25))
+                   if kind == "person"]
+    assert roi_persons == ["p-in"]
+
+    # mismo filtro por el camino completo de load (ROI + materialización GPKG)
+    gpkg_roi = tmp_path / "pop_roi.gpkg"
+    Scenario.load(str(src), out_gpkg=str(gpkg_roi), crs="EPSG:2154",
+                  roi=(5, 5, 15, 25))
+    conn_roi = sqlite3.connect(str(gpkg_roi))
+    assert conn_roi.execute("SELECT COUNT(*) FROM mk_persons").fetchone()[0] == 1
+    assert conn_roi.execute(
+        "SELECT COUNT(*) FROM mk_activities WHERE type='a-in'").fetchone()[0] == 1
+    conn_roi.close()
+
+    conn = sqlite3.connect(str(gpkg))
+    assert conn.execute("SELECT COUNT(*) FROM mk_activities").fetchone()[0] == 5
+    assert conn.execute("SELECT COUNT(*) FROM mk_activities WHERE x IS NULL").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM mk_activities WHERE y IS NULL").fetchone()[0] == 2
+    conn.close()

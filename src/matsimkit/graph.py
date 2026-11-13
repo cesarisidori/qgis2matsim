@@ -1,33 +1,51 @@
 """Grafo de red MATSim: Tarjan SCC + Dijkstra one-to-many con cutoff, en stdlib (K3).
 
 Hard deps = stdlib. scipy/networkx son aceleradores opcionales detectados en
-runtime (`use_scipy=True` si el paquete está); nunca requisito.
+runtime (`_scipy_available()`); nunca requisito. La rama scipy deduplica aristas
+paralelas por (from, to) conservando el mínimo coste y construye la CSR con
+costes explícitos (incluido 0.0), para dar exactamente los mismos resultados que
+la rama stdlib: `csr_matrix((data, (rows, cols)))` sumaría duplicados.
 """
 from __future__ import annotations
 
 import heapq
+import math
 from typing import Iterable, Sequence
 
 
 class NetworkGraph:
     """Grafo dirigido de links de red con coste = length / freespeed (tiempo de viaje)."""
 
-    def __init__(self, links: Iterable[tuple[str, str, str, float]]) -> None:
-        """links: (link_id, from_id, to_id, cost)."""
-        self.nodes: set[str] = set()
-        self.adj: dict[str, list[tuple[str, float, str]]] = {}
+    def __init__(self, links: Iterable[tuple[str, str, str, float]],
+                 nodes: Iterable[str] | None = None) -> None:
+        """links: (link_id, from_id, to_id, cost); nodes: nodos que deben existir.
+
+        Las aristas con coste no finito o negativo se excluyen del grafo (link
+        corrupto: no arista con coste inf/negativo, que haría divergir la rama
+        scipy y provocaría ciclos negativos en Dijkstra). Los nodos de esas
+        aristas siguen existiendo, para que SCC/NET-004 los vea.
+        """
+        self.nodes: set[str] = set(nodes or ())
+        self.adj: dict[str, list[tuple[str, float, str]]] = {n: [] for n in self.nodes}
         for lid, a, b, cost in links:
             self.nodes.add(a)
             self.nodes.add(b)
-            self.adj.setdefault(a, []).append((b, cost, lid))
+            self.adj.setdefault(a, [])
             self.adj.setdefault(b, [])
-        self._scipy_cache: dict | None = None
-        self._csr_hash: str | None = None
+            if not math.isfinite(cost) or cost < 0:
+                continue
+            self.adj[a].append((b, cost, lid))
+        self._scipy_cache: tuple[list[str], dict[str, int], object] | None = None
 
     # ---------------------------------------------------------------- Tarjan SCC (iterativo)
 
     def sccs(self) -> list[set[str]]:
-        """Componentes fuertemente conexos (Tarjan, iterativo)."""
+        """Componentes fuertemente conexos (Tarjan, iterativo).
+
+        Itera los nodos en orden lexicográfico: la salida no depende del orden
+        de `self.nodes` (un set) ni de PYTHONHASHSEED, así que message y
+        fingerprint de NET-004 son estables entre ejecuciones.
+        """
         index_counter = [0]
         stack: list[str] = []
         on_stack: set[str] = set()
@@ -35,7 +53,7 @@ class NetworkGraph:
         lowlink: dict[str, int] = {}
         out: list[set[str]] = []
 
-        for start in self.nodes:
+        for start in sorted(self.nodes):
             if start in index:
                 continue
             work = [(start, 0)]
@@ -76,11 +94,16 @@ class NetworkGraph:
         return out
 
     def disconnected_nodes(self) -> set[str]:
-        """Nodos fuera del SCC mayor (NET-004)."""
+        """Nodos fuera del SCC mayor (NET-004).
+
+        Empate de tamaño: gana el SCC que contiene el nodo lexicográficamente
+        menor (determinista entre ejecuciones).
+        """
         comps = self.sccs()
         if len(comps) <= 1:
             return set()
-        biggest = max(comps, key=len)
+        biggest_len = max(len(c) for c in comps)
+        biggest = min((c for c in comps if len(c) == biggest_len), key=min)
         return set(self.nodes) - biggest
 
     # ---------------------------------------------------------------- Dijkstra
@@ -89,7 +112,8 @@ class NetworkGraph:
                              cutoff: float) -> dict[str, float]:
         """Distancia mínima source→targets con corte `cutoff`; stdlib (K3).
 
-        Si scipy está disponible y se habilita, usa csr_matrix (acelerador opcional).
+        Si scipy está disponible usa la rama acelerada, con la misma semántica
+        (mismo coste por arista, paralelas tomando el mínimo).
         """
         if _scipy_available():
             try:
@@ -119,21 +143,38 @@ class NetworkGraph:
                     heapq.heappush(pq, (nd, w))
         return result
 
+    def _scipy_matrix(self) -> tuple[list[str], dict[str, int], object]:
+        """CSR cacheada por grafo (una construcción, muchas rutas en PT-002)."""
+        if self._scipy_cache is None:
+            import numpy as np
+            from scipy.sparse import csr_matrix
+
+            node_list = sorted(self.nodes)
+            idx = {n: i for i, n in enumerate(node_list)}
+            # dedup por (from, to) con el mínimo coste: stdlib también toma el
+            # mínimo y csr_matrix sumaría las paralelas si se le pasaran crudas.
+            best: dict[tuple[int, int], float] = {}
+            for a, edges in self.adj.items():
+                for b, cost, _lid in edges:
+                    key = (idx[a], idx[b])
+                    prev = best.get(key)
+                    if prev is None or cost < prev:
+                        best[key] = cost
+            rows = [k[0] for k in best]
+            cols = [k[1] for k in best]
+            data = [best[k] for k in best]
+            graph = csr_matrix((data, (rows, cols)),
+                               shape=(len(node_list), len(node_list)), dtype=np.float64)
+            self._scipy_cache = (node_list, idx, graph)
+        return self._scipy_cache
+
     def _dijkstra_scipy(self, source: str, targets: Sequence[str],
                         cutoff: float) -> dict[str, float]:
-        import numpy as np  # noqa: F401 - solo con scipy instalado
-        from scipy.sparse import csr_matrix
         from scipy.sparse.csgraph import dijkstra as sp_dijkstra
 
-        node_list = sorted(self.nodes)
-        idx = {n: i for i, n in enumerate(node_list)}
-        rows, cols, data = [], [], []
-        for a, edges in self.adj.items():
-            for b, cost, _lid in edges:
-                rows.append(idx[a])
-                cols.append(idx[b])
-                data.append(cost)
-        graph = csr_matrix((data, (rows, cols)), shape=(len(node_list), len(node_list)))
+        _node_list, idx, graph = self._scipy_matrix()
+        if source not in idx:
+            return {}
         dist = sp_dijkstra(csgraph=graph, indices=idx[source], limit=cutoff)
         out = {}
         for t in targets:
@@ -152,16 +193,33 @@ def _scipy_available() -> bool:
         return False
 
 
+def _finite_float(raw, default: float) -> float | None:
+    """Atributo numérico finito; ausente/vacío ⇒ default; inválido ⇒ None."""
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def graph_from_network_doc(doc) -> NetworkGraph:
-    """Construye el grafo desde un NetworkDoc; coste = length/freespeed."""
+    """Construye el grafo desde un NetworkDoc; coste = length/freespeed.
+
+    Links con length/freespeed no numéricos o no finitos, length < 0 o
+    freespeed <= 0 quedan fuera del grafo (arista inválida); sus nodos siguen
+    presentes vía `doc.nodes` para SCC/NET-004.
+    """
     edges = []
+    node_ids = set(doc.nodes)
     for lid, ent in doc.links.items():
         l = ent.node
-        try:
-            length = float(l.get("length", "1.0") or 1.0)
-            freespeed = float(l.get("freespeed", "1.0") or 1.0)
-        except ValueError:
-            length, freespeed = 1.0, 1.0
-        cost = length / freespeed if freespeed > 0 else length
-        edges.append((lid, l.get("from", ""), l.get("to", ""), cost))
-    return NetworkGraph(edges)
+        a, b = l.get("from", ""), l.get("to", "")
+        node_ids.update((a, b))
+        length = _finite_float(l.get("length"), 1.0)
+        freespeed = _finite_float(l.get("freespeed"), 1.0)
+        if length is None or freespeed is None or length < 0 or freespeed <= 0:
+            continue
+        edges.append((lid, a, b, length / freespeed))
+    return NetworkGraph(edges, nodes=node_ids)

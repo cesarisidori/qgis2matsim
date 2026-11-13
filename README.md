@@ -16,7 +16,7 @@ Python ≥ 3.10. Hard deps: solo stdlib (+ pyproj opcional para transformaciones
 ## CLI
 
 ```bash
-matsimkit load    --dir escenario/ --out escenario.gpkg --crs EPSG:2154
+matsimkit load    --dir escenario/ --out escenario.gpkg --crs EPSG:2154 [--overwrite]
 matsimkit validate --dir escenario/ --crs EPSG:2154 --format sarif
 matsimkit validate --gpkg escenario.gpkg
 matsimkit export  --gpkg escenario.gpkg --out-dir export/ [--formats network,config] [--overwrite]

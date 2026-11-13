@@ -6,7 +6,8 @@
   `geom`; capas espaciales SOLO con CRS confirmado (K2); sin CRS se crean las
   tablas sin capa espacial y export queda bloqueado (coherente con CRS-001).
 - mk_scenario_meta (sha256/size/estado por archivo), mk_findings (reglas +
-  waived + justificación), mk_journal (undo/redo, transacción por operación).
+  waived + justificación), mk_journal (undo/redo vía replay, transacción por
+  operación).
 - Índice espacial: se omite si no hay GDAL/spatialite (degradación documentada).
 """
 from __future__ import annotations
@@ -260,6 +261,34 @@ def journal_append(conn: sqlite3.Connection, group_id: str, entity_type: str,
          json.dumps(before, ensure_ascii=False, sort_keys=True) if before is not None else None,
          json.dumps(after, ensure_ascii=False, sort_keys=True) if after is not None else None,
          datetime.datetime.now().isoformat()))
+
+
+def journal_read(conn: sqlite3.Connection) -> list[dict]:
+    """Lee el journal en orden de aplicación (replay/undo desde GPKG).
+
+    Devuelve entradas con before/after ya deserializados; JSON corrupto se
+    degrada a None (la entrada se ignora en el replay, nunca rompe la carga).
+    """
+    try:
+        rows = conn.execute(
+            "SELECT gid, group_id, entity_type, entity_id, before_json, after_json"
+            " FROM mk_journal ORDER BY gid").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    def _load(value: str | None):
+        if value is None:
+            return None
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return None
+
+    return [{
+        "gid": gid, "group_id": group_id, "entity_type": entity_type,
+        "entity_id": entity_id, "before": _load(before_json),
+        "after": _load(after_json),
+    } for gid, group_id, entity_type, entity_id, before_json, after_json in rows]
 
 
 def transactional(conn: sqlite3.Connection):

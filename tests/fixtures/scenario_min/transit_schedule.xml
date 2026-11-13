@@ -6,25 +6,23 @@
     <stopFacility id="s2" x="300.0" y="200.5" linkRefId="l2"/>
     <stopFacility id="s3" x="700.0" y="200.5" linkRefId="l3"/>
   </transitStops>
-  <transitLines>
-    <transitLine id="L1" name="linea 1">
-      <transitRoute id="R1">
-        <transportMode>pt</transportMode>
-        <routeProfile>
-          <stop refId="s1" departureOffset="00:00:00"/>
-          <stop refId="s2" departureOffset="00:02:00"/>
-          <stop refId="s3" departureOffset="00:05:00"/>
-        </routeProfile>
-        <route>
-          <link refId="l1"/>
-          <link refId="l2"/>
-          <link refId="l3"/>
-        </route>
-        <departures>
-          <departure id="d1" departureTime="06:00:00" vehicleRefId="v1"/>
-          <departure id="d2" departureTime="06:10:00" vehicleRefId="v2"/>
-        </departures>
-      </transitRoute>
-    </transitLine>
-  </transitLines>
+  <transitLine id="L1" name="linea 1">
+    <transitRoute id="R1">
+      <transportMode>pt</transportMode>
+      <routeProfile>
+        <stop refId="s1" departureOffset="00:00:00"/>
+        <stop refId="s2" departureOffset="00:02:00"/>
+        <stop refId="s3" departureOffset="00:05:00"/>
+      </routeProfile>
+      <route>
+        <link refId="l1"/>
+        <link refId="l2"/>
+        <link refId="l3"/>
+      </route>
+      <departures>
+        <departure id="d1" departureTime="06:00:00" vehicleRefId="v1"/>
+        <departure id="d2" departureTime="06:10:00"/>
+      </departures>
+    </transitRoute>
+  </transitLine>
 </transitSchedule>

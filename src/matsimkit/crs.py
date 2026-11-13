@@ -54,7 +54,7 @@ class PyprojBackend:
         return float(tx), float(ty)
 
     def epsg_of(self, crs: str) -> int | None:
-        from ..model import parse_epsg
+        from .model import parse_epsg
 
         direct = parse_epsg(crs)
         if direct is not None:

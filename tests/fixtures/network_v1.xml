@@ -15,8 +15,8 @@
     <node id="n4" x="700.0" y="200.5"/>
   </nodes>
   <links capperiod="01:00:00">
-    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
-    <link id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
-    <link id="l3" from="n3" to="n4" length="200.0" freespeed="13.888888888888889" capacity="3600"/>
+    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600" permlanes="1"/>
+    <link id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600" permlanes="1"/>
+    <link id="l3" from="n3" to="n4" length="200.0" freespeed="13.888888888888889" capacity="3600" permlanes="1"/>
   </links>
 </network>

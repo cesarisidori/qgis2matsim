@@ -47,7 +47,8 @@ def _parse_roi(text: str | None):
 
 def cmd_load(args) -> int:
     try:
-        sc = Scenario.load(args.dir or args.file, out_gpkg=args.out, crs=args.crs)
+        sc = Scenario.load(args.dir or args.file, out_gpkg=args.out, crs=args.crs,
+                           overwrite=args.overwrite)
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR I/O: {exc}", file=sys.stderr)
         return 3
@@ -113,7 +114,7 @@ def _validate_from_gpkg(args) -> Scenario:
     conn.close()
     if not src:
         raise ValueError(f"el GPKG no registra un escenario (mk_scenario_meta vacío): {args.gpkg}")
-    sc = Scenario.load(src, crs=(crs if confirmed else None) or None)
+    sc = Scenario.load(src, crs=(crs if confirmed else None) or None, journal=args.gpkg)
     # aplica waived persistidos por fingerprint
     conn = storage.open_gpkg(args.gpkg)
     try:
@@ -142,12 +143,12 @@ def cmd_export(args) -> int:
         conn.close()
         if not src:
             raise ValueError("GPKG sin escenario registrado")
-        sc = Scenario.load(src, crs=crs if confirmed else None)
-        # marca editados desde meta del gpkg
+        sc = Scenario.load(src, crs=crs if confirmed else None, journal=args.gpkg)
+        # marca editados desde meta del gpkg (el replay ya marcó los del journal)
         conn = storage.open_gpkg(args.gpkg)
         for info in sc.meta.files.values():
             edited = storage.get_meta(conn, f"file:{info.name}:edited") == "1"
-            info.edited = edited
+            info.edited = info.edited or edited
         payload = sc.export(args.out_dir, formats=_formats_or_none(args.formats),
                             overwrite=args.overwrite, conn=conn)
         conn.close()
@@ -239,6 +240,8 @@ def build_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("load", help="carga escenario → GPKG")
     _add_source_args(pl, allow_gpkg=False)
     pl.add_argument("--out", help="salida GPKG", default="escenario.gpkg")
+    pl.add_argument("--overwrite", action="store_true",
+                    help="recrea el GPKG de salida si ya existe (destruye journal/findings)")
     pl.set_defaults(fn=cmd_load)
 
     pv = sub.add_parser("validate", help="valida escenario (reglas F1)")

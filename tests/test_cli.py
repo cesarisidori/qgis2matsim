@@ -99,3 +99,75 @@ def test_run_stub_y_doctor(tmp_path, fx, capsys):
     assert main(["doctor", "--eqasim-dir", "/home/cisidor0/eqasim-france"]) == 0
     out = capsys.readouterr().out
     assert "[OK] parser XML fiel" in out
+
+
+def test_export_cli_replay_journal(tmp_path, fx):
+    """load + ediciones (journal en GPKG) + export --gpkg aplica las ediciones."""
+    from matsimkit import Scenario, storage
+
+    gpkg = tmp_path / "flow.gpkg"
+    assert main(["load", "--dir", str(fx / "scenario_min"), "--out", str(gpkg),
+                 "--crs", "EPSG:2154"]) == 0
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    sc.conn = storage.open_gpkg(str(gpkg))
+    assert sc.edit_attr("network", "l1", "length", "321.0")
+    assert sc.edit_attr("config", "qsim", "param:endTime", "31:45:00")
+    sc.conn.commit()
+    sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", str(gpkg), "--out-dir", str(out)]) == 0
+    exported = Scenario.load(str(out), crs="EPSG:2154")
+    assert exported.docs["network"].links["l1"].node.attrs["length"] == "321.0"
+    assert exported.docs["config"].param("qsim", "endTime") == "31:45:00"
+
+    ej = json.loads((out / "export.json").read_text())
+    assert ej["journal"]["applied"] == 2
+    assert ej["journal"]["ignored"] == []
+    statuses = {e["file"]: e["status"] for e in ej["files"]}
+    assert statuses["network.xml"] == "reserialized"
+    assert statuses["config.xml"] == "reserialized"
+    assert statuses["population.xml"] == "verbatim"
+
+    # releer el journal en un segundo export reproduce el mismo resultado
+    out2 = tmp_path / "out2"
+    assert main(["export", "--gpkg", str(gpkg), "--out-dir", str(out2)]) == 0
+    assert (out2 / "network.xml").read_bytes() == (out / "network.xml").read_bytes()
+    assert (out2 / "config.xml").read_bytes() == (out / "config.xml").read_bytes()
+
+
+def test_export_no_reserializa_si_el_contenido_no_cambia(tmp_path, fx):
+    from matsimkit import Scenario, storage
+
+    gpkg = tmp_path / "noop.gpkg"
+    assert main(["load", "--dir", str(fx / "scenario_min"), "--out", str(gpkg),
+                 "--crs", "EPSG:2154"]) == 0
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    sc.conn = storage.open_gpkg(str(gpkg))
+    assert sc.edit_attr("network", "l1", "length", "200.0")  # mismo valor original
+    # entrada obsoleta en el journal: la entidad ya no existe → se ignora
+    storage.journal_append(sc.conn, "edit", "link", "l-inexistente",
+                           {"length": "1"}, {"length": "2"})
+    sc.conn.commit()
+    sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", str(gpkg), "--out-dir", str(out)]) == 0
+    ej = json.loads((out / "export.json").read_text())
+    statuses = {e["file"]: e["status"] for e in ej["files"]}
+    assert statuses["network.xml"] == "verbatim"
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+    assert ej["journal"]["applied"] == 1
+    assert [i["entity_id"] for i in ej["journal"]["ignored"]] == ["l-inexistente"]
+
+
+def test_load_gpkg_existente_exige_overwrite(tmp_path, fx, capsys):
+    gpkg = tmp_path / "protegido.gpkg"
+    args = ["load", "--dir", str(fx / "scenario_min"), "--out", str(gpkg),
+            "--crs", "EPSG:2154"]
+    assert main(args) == 0
+    assert main(args) == 3
+    err = capsys.readouterr().err
+    assert "ya existe" in err and "overwrite" in err
+    assert main(args + ["--overwrite"]) == 0

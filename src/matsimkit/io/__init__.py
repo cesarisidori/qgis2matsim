@@ -23,7 +23,7 @@ def classify_root(root_tag: str) -> str:
     return {
         "network": "network",
         "population": "population",
-        "plans": "population",  # population_v5.dtd usa root <plans>
+        "plans": "population",  # plans_v4.dtd (legacy), no es la raíz de population_v5
         "facilities": "facilities",
         "transitSchedule": "transitSchedule",
         "config": "config",

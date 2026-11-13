@@ -8,13 +8,27 @@ para no materializar poblaciones grandes en mk_plans/mk_activities/mk_legs.
 from __future__ import annotations
 
 import json
+import math
 from typing import Iterator
 
-from ..model import ConfigDoc, FacilitiesDoc, NetworkDoc, PopulationDoc, TransitScheduleDoc
+from ..model import (ACT_TAGS, ConfigDoc, FacilitiesDoc, NetworkDoc, PopulationDoc,
+                     TransitScheduleDoc)
 
 
 def _attrs_json(extra: dict[str, str]) -> str:
     return json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else "{}"
+
+
+def _coord(value) -> float:
+    """Coordenada numérica; ausente, vacía o inválida ⇒ NaN.
+
+    Convención única de todos los readers: NaN en la fila (sqlite lo guarda
+    como NULL), nunca una excepción que aborte `Scenario.load`.
+    """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
 
 
 def _bbox(roi: tuple[float, float, float, float] | None, x: float, y: float) -> bool:
@@ -28,19 +42,13 @@ def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
     """yield ("node", row) y ("link", row)."""
     for eid, ent in doc.nodes.items():
         n = ent.node
-        try:
-            x, y = float(n.get("x", "nan")), float(n.get("y", "nan"))
-        except ValueError:
-            x = y = float("nan")
+        x, y = _coord(n.get("x")), _coord(n.get("y"))
         yield "node", {"id": eid, "x": x, "y": y, "attrs_json": _attrs_json({})}
     for eid, ent in doc.links.items():
         l = ent.node
-        try:
-            length = float(l.get("length", "nan"))
-            freespeed = float(l.get("freespeed", "nan"))
-            capacity = float(l.get("capacity", "nan"))
-        except ValueError:
-            length = freespeed = capacity = float("nan")
+        length = _coord(l.get("length"))
+        freespeed = _coord(l.get("freespeed"))
+        capacity = _coord(l.get("capacity"))
         yield "link", {
             "id": eid,
             "from_id": l.get("from"),
@@ -56,25 +64,17 @@ def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
 def facilities_rows(doc: FacilitiesDoc) -> Iterator[tuple[str, dict]]:
     for ent in doc.facilities:
         f = ent.node
-        try:
-            x, y = float(f.get("x", "nan")), float(f.get("y", "nan"))
-        except ValueError:
-            x = y = float("nan")
+        x, y = _coord(f.get("x")), _coord(f.get("y"))
         yield "facility", {"id": ent.id, "x": x, "y": y, "attrs_json": _attrs_json({})}
-        for linkref in f.find_all("link"):
-            yield "facility_link", {
-                "facility_id": ent.id,
-                "link_id": linkref.get("refId"),
-            }
+        link_id = f.get("linkId")
+        if link_id:
+            yield "facility_link", {"facility_id": ent.id, "link_id": link_id}
 
 
 def transit_rows(doc: TransitScheduleDoc) -> Iterator[tuple[str, dict]]:
     for eid, ent in doc.stops.items():
         s = ent.node
-        try:
-            x, y = float(s.get("x", "nan")), float(s.get("y", "nan"))
-        except ValueError:
-            x = y = float("nan")
+        x, y = _coord(s.get("x")), _coord(s.get("y"))
         yield "stop", {"id": eid, "x": x, "y": y, "name": s.get("name") or "",
                        "attrs_json": _attrs_json({})}
     for line in doc.lines:
@@ -84,7 +84,7 @@ def transit_rows(doc: TransitScheduleDoc) -> Iterator[tuple[str, dict]]:
             rid = rnode.get("id", "")
             yield "transit_route", {
                 "id": rid, "line_id": line.id,
-                "mode": rnode.get("mode") or _route_mode(rnode) or "",
+                "mode": _route_mode(rnode) or "",
                 "attrs_json": _attrs_json({}),
             }
             dep = rnode.find("departures")
@@ -98,7 +98,8 @@ def transit_rows(doc: TransitScheduleDoc) -> Iterator[tuple[str, dict]]:
 
 
 def _route_mode(rnode) -> str | None:
-    m = rnode.find("mode")
+    # transitSchedule_v1/v2.dtd: el elemento es <transportMode>, no <mode>
+    m = rnode.find("transportMode")
     if m is not None:
         return (m.text or "").strip() or None
     return None
@@ -112,7 +113,12 @@ def config_rows(doc: ConfigDoc) -> Iterator[tuple[str, dict]]:
 
 def population_rows(doc: PopulationDoc, roi: tuple[float, float, float, float] | None = None,
                     limit: int | None = None) -> Iterator[tuple[str, dict]]:
-    """Filas de person/plan/activity/leg. ROI filtra por actividades con coordenadas."""
+    """Filas de person/plan/activity/leg.
+
+    Coordenadas ausentes o no numéricas quedan como NaN (nunca abortan la
+    carga); el ROI solo emite personas con alguna actividad cuyas x e y sean
+    finitas y caigan ambas dentro del bbox.
+    """
     count = 0
     for person in doc.persons:
         pid = person.id
@@ -133,11 +139,9 @@ def population_rows(doc: PopulationDoc, roi: tuple[float, float, float, float] |
                 "attrs_json": _attrs_json({}),
             }))
             for child in plan.elems():
-                if child.tag == "activity":
-                    ax = child.get("x")
-                    ay = child.get("y")
-                    x = float(ax) if ax is not None else None
-                    y = float(ay) if ay is not None else None
+                if child.tag in ACT_TAGS:  # v5 <act>, v6 <activity>
+                    x = _coord(child.get("x"))
+                    y = _coord(child.get("y"))
                     rows.append(("activity", {
                         "plan_id": plan_id, "type": child.get("type") or "",
                         "link_id": child.get("link"), "facility_id": child.get("facility"),
@@ -146,7 +150,8 @@ def population_rows(doc: PopulationDoc, roi: tuple[float, float, float, float] |
                         "end_time": child.get("end_time") or child.get("endTime") or "",
                         "attrs_json": _attrs_json({}),
                     }))
-                    if roi is not None and x is not None and _bbox(roi, x, y):
+                    if (roi is not None and math.isfinite(x) and math.isfinite(y)
+                            and _bbox(roi, x, y)):
                         emit_person = True
                 elif child.tag == "leg":
                     rows.append(("leg", {

@@ -71,3 +71,31 @@ con (a) reparseo con nuestro expat del export y (b) comparación canónica R2.
   mk_journal; edición population/PT completa).
 - F4: run real por subproceso, streaming de poblaciones grandes con descarte de
   subtrees, verificación con jar MATSim 2026.0, checkout/tag de referencia.
+
+## Cierre F1 (2026-11-13)
+
+- **PT-002**: paradas consecutivas sobre el mismo link no se comprueban (MATSim
+  sirve ambas sin recorrer arista); un `linkRefId` que no existe en la red emite
+  un finding `info` por ruta + resumen, igual que el caso sin `linkRefId`, sin
+  afectar a exit codes (los errores de red siguen en NET-001/PT-001).
+- **GPKG de sesión protegido**: `Scenario.load(..., out_gpkg=...)` lanza
+  `FileExistsError` si el destino ya existe, salvo `overwrite=True`
+  (CLI `load --overwrite`). Política conservadora: también un GPKG sin journal
+  exige overwrite; con él se recrea desde cero (journal/findings vacíos).
+- **Coordenadas de población**: misma convención que `network_rows` (ausente,
+  vacía o inválida ⇒ NaN, jamás excepción); el ROI exige x e y finitas y dentro
+  del bbox. `_float_or_none` de reglas descarta NaN/Inf: FAC-003 ya no envenena
+  el bbox, POP-003 trata coordenadas no finitas como ausencia de ubicación y
+  NET-005/006/007 reportan valores no parseables/no positivos (atributo ausente
+  solo es finding en NET-006, cuya docstring ya decía "o faltante").
+- **Grafo determinista**: Tarjan itera nodos ordenados y, en empate de tamaño
+  del SCC mayor, gana el que contiene el nodo lexicográficamente menor
+  (fingerprints NET-004 estables entre PYTHONHASHSEED). Aristas con coste no
+  finito/negativo (length<0, freespeed<=0, NaN/Inf) quedan fuera del grafo; sus
+  nodos siguen existiendo. La rama scipy deduplica aristas paralelas por
+  (from,to) con el mínimo coste y conserva ceros explícitos, así que da los
+  mismos resultados que stdlib; la CSR se cachea por grafo.
+- **CI**: `.github/workflows/ci.yml` (3.10–3.12) con matriz `core` (stdlib) y
+  `accel` (+scipy/pyproj/zstandard); `scripts/ci.sh` reproduce ambas en venvs
+  temporales. `tests/test_graph_scipy.py` cubre la rama scipy y se salta cuando
+  scipy no está instalado.

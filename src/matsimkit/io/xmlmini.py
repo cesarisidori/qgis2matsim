@@ -5,7 +5,8 @@ Decisiones de fidelidad (R1/R2, K1):
 - Preserva comentarios, y el whitespace original vía text/tail (indentación intacta).
 - Preserva DOCTYPE (nombre + SYSTEM id) y declaración XML (versión/encoding): K1.
 - CDATA se re-serializa escapado (semánticamente idéntico); entidades se expanden
-  y re-escapan en UTF-8. R0 nunca re-serializa: passthrough copia bytes verbatim.
+  y re-escapan en la codificación declarada (o UTF-8 si el contenido no cabe).
+  R0 nunca re-serializa: passthrough copia bytes verbatim.
 - Fallback SAX: pyexpat ES el parser stdlib; lxml queda como acelerador opcional
   (extra `fast`) y no es requisito.
 """
@@ -193,8 +194,12 @@ def _make_xmldecl(tree: MiniTree):
 
 # ---------------------------------------------------------------- serialización
 
-_ESC_ATTR = {"&": "&amp;", "<": "&lt;", '"': "&quot;"}
-_ESC_TEXT = {"&": "&amp;", "<": "&lt;", ">": "&gt;"}
+# \n, \r y \t se escapan como referencias de carácter: expat normaliza el
+# whitespace literal de los atributos al leer, así que emitirlos crudos cambiaría
+# el valor leído (R1).
+_ESC_ATTR = {"&": "&amp;", "<": "&lt;", '"': "&quot;",
+             "\n": "&#10;", "\r": "&#13;", "\t": "&#9;"}
+_ESC_TEXT = {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\r": "&#13;"}
 
 
 def _escape(s: str, table: dict[str, str]) -> str:
@@ -204,47 +209,58 @@ def _escape(s: str, table: dict[str, str]) -> str:
 
 
 def serialize_doc(tree: MiniTree) -> bytes:
-    """Serializa a bytes UTF-8, preservando versión/DOCTYPE/whitespace (K1)."""
-    out = bytearray()
-    out += f'<?xml version="{tree.xml_version}" encoding="{tree.encoding}"?>'.encode()
-    out += b"\n"
+    """Serializa en la codificación declarada (redeclara UTF-8 si no es posible).
+
+    Los bytes se emiten con el codec de la declaración (ISO-8859-1, UTF-16, ...),
+    no siempre UTF-8: de lo contrario el documento declara un encoding que sus
+    bytes no respetan (K1). Si el codec no existe o no puede representar el
+    contenido, la declaración pasa a UTF-8.
+    """
+    body = _serialize_elem(tree.root_elem) + _serialize_tail(tree.root_elem.tail)
+    encoding = tree.encoding or "UTF-8"
+    try:
+        body.encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        encoding = "UTF-8"
+    head = f'<?xml version="{tree.xml_version}" encoding="{encoding}"?>\n'
     if tree.doctype_name:
         if tree.doctype_sysid:
-            out += f'<!DOCTYPE {tree.doctype_name} SYSTEM "{tree.doctype_sysid}">\n'.encode()
+            head += f'<!DOCTYPE {tree.doctype_name} SYSTEM "{tree.doctype_sysid}">\n'
         elif tree.doctype_pubid:
-            out += (f'<!DOCTYPE {tree.doctype_name} PUBLIC "{tree.doctype_pubid}"'
-                    f' "{tree.doctype_sysid or ""}">\n').encode()
+            head += (f'<!DOCTYPE {tree.doctype_name} PUBLIC "{tree.doctype_pubid}"'
+                     f' "{tree.doctype_sysid or ""}">\n')
         else:
-            out += f"<!DOCTYPE {tree.doctype_name}>\n".encode()
-    body = _serialize_elem(tree.root_elem)
-    out += body
-    out += (tree.root_elem.tail or "").encode()
-    return bytes(out)
+            head += f"<!DOCTYPE {tree.doctype_name}>\n"
+    return (head + body).encode(encoding)
 
 
-def _serialize_elem(node: MNode) -> bytes:
-    out = bytearray()
-    out += b"<"
-    out += node.tag.encode()
+def _serialize_tail(tail: str | None) -> str:
+    """Tail escapado como el texto: los tails solo llevan whitespace en documentos
+    sin entidades, y el whitespace no se altera (R0/R1)."""
+    if not tail:
+        return ""
+    return _escape(tail, _ESC_TEXT)
+
+
+def _serialize_elem(node: MNode) -> str:
+    parts = ["<", node.tag]
     for k, v in node.attrs.items():
-        out += f' {k}="{_escape(v, _ESC_ATTR)}"'.encode()
+        parts.append(f' {k}="{_escape(v, _ESC_ATTR)}"')
     if not node.children and node.text is None:
-        out += b"/>"
-        return bytes(out)
-    out += b">"
+        parts.append("/>")
+        return "".join(parts)
+    parts.append(">")
     if node.text:
-        out += _escape(node.text, _ESC_TEXT).encode()
+        parts.append(_escape(node.text, _ESC_TEXT))
     for c in node.children:
         if isinstance(c, MComment):
-            out += f"<!--{c.data}-->".encode()
-            if c.tail:
-                out += c.tail.encode()
+            parts.append(f"<!--{c.data}-->")
+            parts.append(_serialize_tail(c.tail))
         else:
-            out += _serialize_elem(c)
-            if c.tail:
-                out += c.tail.encode()
-    out += f"</{node.tag}>".encode()
-    return bytes(out)
+            parts.append(_serialize_elem(c))
+            parts.append(_serialize_tail(c.tail))
+    parts.append(f"</{node.tag}>")
+    return "".join(parts)
 
 
 def canonical_attrs(node: MNode) -> list[tuple[str, str]]:

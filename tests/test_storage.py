@@ -120,3 +120,101 @@ def test_meta_sha256(gpkg_clean):
     row = sc.conn.execute("SELECT value FROM mk_scenario_meta WHERE "
                           "key='file:network.xml:sha256'").fetchone()
     assert row and len(row[0]) == 64
+
+
+def test_journal_config_param_registra_el_param(gpkg_clean):
+    """El journal captura el <param> afectado, no los atributos del <module>."""
+    import json
+
+    sc, path = gpkg_clean
+    assert sc.edit_attr("config", "qsim", "param:endTime", "31:45:00")
+    sc.conn.commit()
+    row = sc.conn.execute(
+        "SELECT entity_type, entity_id, before_json, after_json FROM mk_journal"
+        " ORDER BY gid DESC LIMIT 1").fetchone()
+    et, eid, before, after = row
+    assert (et, eid) == ("module", "qsim")
+    assert json.loads(before) == {"name": "endTime", "value": "30:00:00"}
+    assert json.loads(after) == {"name": "endTime", "value": "31:45:00"}
+
+
+def test_replay_journal_crea_param_nuevo(gpkg_clean):
+    """El replay reaplica la edición de un param que no existía en el original."""
+    sc, path = gpkg_clean
+    assert sc.edit_attr("config", "qsim", "param:nuevoParam", "v1")
+    sc.conn.commit()
+    sc2 = Scenario.load(sc.src, crs="EPSG:2154", journal=path)
+    assert sc2.docs["config"].param("qsim", "nuevoParam") == "v1"
+    assert sc2.journal_report == {"applied": 1, "ignored": []}
+
+
+def test_recarga_gpkg_con_journal_protegida(fx, tmp_path):
+    """Recargar sin overwrite no destruye el journal (fuente de verdad del replay)."""
+    path = tmp_path / "sesion.gpkg"
+    sc = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path), crs="EPSG:2154")
+    assert sc.edit_attr("network", "l1", "length", "999.0")
+    sc.conn.commit()
+    sc.close()
+
+    with pytest.raises(FileExistsError, match="--overwrite"):
+        Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path), crs="EPSG:2154")
+
+    conn = sqlite3.connect(str(path))
+    assert conn.execute("SELECT COUNT(*) FROM mk_journal").fetchone()[0] == 1
+    assert "999.0" in conn.execute("SELECT after_json FROM mk_journal").fetchone()[0]
+    conn.close()
+
+
+def test_recarga_con_overwrite_recrea_journal_de_cero(fx, tmp_path):
+    path = tmp_path / "sesion.gpkg"
+    sc = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path), crs="EPSG:2154")
+    assert sc.edit_attr("network", "l1", "length", "999.0")
+    sc.conn.commit()
+    sc.close()
+
+    sc2 = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path),
+                        crs="EPSG:2154", overwrite=True)
+    assert sc2.conn.execute("SELECT COUNT(*) FROM mk_journal").fetchone()[0] == 0
+    assert sc2.conn.execute("SELECT COUNT(*) FROM mk_findings").fetchone()[0] == 0
+    # contenido materializado desde el escenario de origen, sin ediciones
+    assert sc2.conn.execute(
+        "SELECT length FROM mk_links WHERE id='l1'").fetchone()[0] == 200.0
+    sc2.close()
+
+
+def test_gpkg_existente_sin_journal_tambien_exige_overwrite(fx, tmp_path):
+    """Política conservadora: cualquier destino existente exige overwrite."""
+    path = tmp_path / "ajeno.gpkg"
+    path.write_bytes(b"no es un gpkg")
+    with pytest.raises(FileExistsError, match="ya existe"):
+        Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path), crs="EPSG:2154")
+    sc = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path),
+                       crs="EPSG:2154", overwrite=True)
+    assert sc.conn.execute("SELECT COUNT(*) FROM mk_nodes").fetchone()[0] == 4
+    sc.close()
+
+
+def test_export_con_journal_tras_overwrite(fx, tmp_path):
+    import json
+
+    from matsimkit.cli import main
+
+    path = tmp_path / "flow.gpkg"
+    sc = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path), crs="EPSG:2154")
+    assert sc.edit_attr("network", "l1", "length", "999.0")
+    sc.conn.commit()
+    sc.close()
+
+    sc2 = Scenario.load(str(fx / "scenario_min"), out_gpkg=str(path),
+                        crs="EPSG:2154", overwrite=True)
+    assert sc2.conn.execute("SELECT COUNT(*) FROM mk_journal").fetchone()[0] == 0
+    assert sc2.edit_attr("network", "l1", "length", "321.0")
+    sc2.conn.commit()
+    sc2.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", str(path), "--out-dir", str(out)]) == 0
+    exported = Scenario.load(str(out), crs="EPSG:2154")
+    assert exported.docs["network"].links["l1"].node.attrs["length"] == "321.0"
+    payload = json.loads((out / "export.json").read_text())
+    assert payload["journal"] == {"applied": 1, "ignored": []}

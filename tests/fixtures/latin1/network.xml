@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="ISO-8859-1"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">
+<network name="red café">
+  <nodes>
+    <node id="n1" x="100.0" y="200.5"/>
+    <node id="n2" x="300.0" y="200.5"/>
+  </nodes>
+  <links>
+    <link id="l1" from="n1" to="n2" length="200.0" freespeed="13.8" capacity="3600" permlanes="1" modes="car"/>
+  </links>
+</network>

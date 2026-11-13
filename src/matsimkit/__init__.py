@@ -12,9 +12,14 @@ from .validation import (Finding, ValidationCtx, exit_code, run_rules)
 
 
 def load(src: str, out_gpkg: str | None = None, crs: str | None = None,
-         roi=None, pop_limit: int | None = None) -> Scenario:
-    """Carga un escenario (dir o archivo); opcionalmente materializa un GPKG."""
-    return Scenario.load(src, out_gpkg=out_gpkg, crs=crs, roi=roi, pop_limit=pop_limit)
+         roi=None, pop_limit: int | None = None,
+         overwrite: bool = False) -> Scenario:
+    """Carga un escenario (dir o archivo); opcionalmente materializa un GPKG.
+
+    `overwrite=False` protege un GPKG existente (FileExistsError).
+    """
+    return Scenario.load(src, out_gpkg=out_gpkg, crs=crs, roi=roi, pop_limit=pop_limit,
+                         overwrite=overwrite)
 
 
 def validate(scenario_or_src, rules: list[str] | None = None,

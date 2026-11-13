@@ -49,6 +49,9 @@ class ScenarioMeta:
 
 # ---------------------------------------------------------------- entidad / formato
 
+# population_v5.dtd usa <act>; population_v6.dtd usa <activity> (única definición)
+ACT_TAGS = ("act", "activity")
+
 
 @dataclass
 class Entity:
@@ -156,14 +159,13 @@ class TransitScheduleDoc(TypedDoc):
         super().__init__(tree, info)
         self.stops: dict[str, Entity] = {}
         stops_elem = self.root.find("transitStops")
-        lines_elem = self.root.find("transitLines")
         if stops_elem is not None:
             for s in stops_elem.find_all("stopFacility"):
                 eid = s.get("id", "")
                 self.stops[eid] = Entity(s, eid)
-        self.lines: list[Entity] = []
-        if lines_elem is not None:
-            self.lines = [Entity(l, l.get("id", "")) for l in lines_elem.find_all("transitLine")]
+        # transitSchedule_v1/v2.dtd: <transitLine>* directamente bajo la raíz
+        self.lines: list[Entity] = [Entity(l, l.get("id", ""))
+                                    for l in self.root.find_all("transitLine")]
 
     def routes(self) -> list[tuple[Entity, Entity]]:
         """(line, transitRoute) de todo el schedule."""
@@ -180,7 +182,7 @@ class TransitScheduleDoc(TypedDoc):
         return [Entity(d, d.get("id", "")) for d in dep.find_all("departure")]
 
     def entities(self) -> list[Entity]:
-        return list(self.stops.values()) + list(self.lines.values())
+        return list(self.stops.values()) + list(self.lines)
 
 
 class ConfigDoc(TypedDoc):
@@ -216,16 +218,13 @@ def typed_doc_for(tree: MiniTree, info: FileInfo) -> TypedDoc:
     cls = {
         "network": NetworkDoc,
         "population": PopulationDoc,
-        "plans": PopulationDoc,
+        "plans": PopulationDoc,  # plans_v4.dtd (legacy): mismo esqueleto person/plan
         "facilities": FacilitiesDoc,
         "transitSchedule": TransitScheduleDoc,
         "config": ConfigDoc,
     }.get(root_tag)
     if cls is None:
         return RawDoc(tree, info, root_tag)
-    if root_tag == "plans":
-        # population_v5.dtd usaba root <plans>; el modelo es el mismo
-        pass
     return cls(tree, info)
 
 

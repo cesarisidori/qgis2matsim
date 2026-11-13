@@ -9,6 +9,9 @@ eqasim-france para layout).
 """
 from __future__ import annotations
 
+import math
+
+from ..model import ACT_TAGS
 from . import Finding, Rule, ValidationCtx
 
 REGISTRY: list[Rule] = []
@@ -51,6 +54,10 @@ def _ts_stops(doc):
 def _route_stops(route_node):
     rp = route_node.find("routeProfile")
     return rp.find_all("stop") if rp else []
+
+
+def _plan_acts(plan) -> list:
+    return [c for c in plan.elems() if c.tag in ACT_TAGS]
 
 
 # ---------------------------------------------------------------- GEN
@@ -135,10 +142,13 @@ def net005(ctx: ValidationCtx, params: dict):
     if doc is None:
         return
     for eid, ent in doc.links.items():
-        v = _float_or_none(ent.node.get("length"))
-        if v is not None and v <= 0:
+        raw = ent.node.get("length")
+        if raw is None:
+            continue  # ausente: sin finding (length es #REQUIRED en el DTD)
+        v = _float_or_none(raw)
+        if v is None or v <= 0:  # no numérico/NaN/Inf o no positivo
             yield Finding("NET-005", ctx.severity_of(_find("NET-005")),
-                          f"link '{eid}' length={v}", "link", eid)
+                          f"link '{eid}' length={v if v is not None else raw}", "link", eid)
 
 
 @rule("NET-006", "warn", "Link con freespeed <= 0 o faltante.")
@@ -147,10 +157,11 @@ def net006(ctx: ValidationCtx, params: dict):
     if doc is None:
         return
     for eid, ent in doc.links.items():
-        v = _float_or_none(ent.node.get("freespeed"))
-        if v is None or v <= 0:
+        raw = ent.node.get("freespeed")
+        v = _float_or_none(raw)
+        if v is None or v <= 0:  # faltante, no numérico/NaN/Inf o no positivo
             yield Finding("NET-006", ctx.severity_of(_find("NET-006")),
-                          f"link '{eid}' freespeed={v}", "link", eid)
+                          f"link '{eid}' freespeed={v if v is not None else raw}", "link", eid)
 
 
 @rule("NET-007", "warn", "Link con capacity <= 0.")
@@ -159,10 +170,13 @@ def net007(ctx: ValidationCtx, params: dict):
     if doc is None:
         return
     for eid, ent in doc.links.items():
-        v = _float_or_none(ent.node.get("capacity"))
-        if v is not None and v <= 0:
+        raw = ent.node.get("capacity")
+        if raw is None:
+            continue  # ausente: sin finding (sin default DTD aplicable)
+        v = _float_or_none(raw)
+        if v is None or v <= 0:  # no numérico/NaN/Inf o no positivo
             yield Finding("NET-007", ctx.severity_of(_find("NET-007")),
-                          f"link '{eid}' capacity={v}", "link", eid)
+                          f"link '{eid}' capacity={v if v is not None else raw}", "link", eid)
 
 
 @rule("NET-008", "info", "Link sin atributo modes (no enrutable por modo).")
@@ -188,7 +202,7 @@ def fac001(ctx: ValidationCtx, params: dict):
             yield Finding("FAC-001", "error", "facility sin id", "facility", None)
 
 
-@rule("FAC-002", "error", "Facility link (refId) apunta a link inexistente.")
+@rule("FAC-002", "error", "Facility linkId apunta a link inexistente.")
 def fac002(ctx: ValidationCtx, params: dict):
     fac = ctx.doc("facilities")
     net = ctx.doc("network")
@@ -201,12 +215,6 @@ def fac002(ctx: ValidationCtx, params: dict):
             yield Finding("FAC-002", "error",
                           f"facility '{ent.id}' linkId='{ref_attr}' inexistente",
                           "facility", ent.id)
-        for linkref in ent.node.find_all("link"):
-            ref = linkref.get("refId")
-            if ref not in links:
-                yield Finding("FAC-002", "error",
-                              f"facility '{ent.id}' link refId='{ref}' inexistente",
-                              "facility", ent.id)
 
 
 @rule("FAC-003", "warn", "Facility fuera del bounding box de la red.")
@@ -215,10 +223,11 @@ def fac003(ctx: ValidationCtx, params: dict):
     net = ctx.doc("network")
     if fac is None or net is None or not net.nodes:
         return
-    xs = [float(n.get("x", "nan")) for n in (e.node for e in net.nodes.values())
-          if _float_or_none(n.get("x")) is not None]
-    ys = [float(n.get("y", "nan")) for n in (e.node for e in net.nodes.values())
-          if _float_or_none(n.get("y")) is not None]
+    nodes = [e.node for e in net.nodes.values()]
+    # _float_or_none descarta NaN/Inf: un nodo sin coordenada válida no envenena
+    # el bbox (con NaN, min/max daban NaN y se reportaban TODAS las facilities).
+    xs = [v for n in nodes if (v := _float_or_none(n.get("x"))) is not None]
+    ys = [v for n in nodes if (v := _float_or_none(n.get("y"))) is not None]
     if not xs or not ys:
         return
     for ent in fac.facilities:
@@ -363,7 +372,12 @@ def pop001(ctx: ValidationCtx, params: dict):
         return
     for person in doc.persons:
         for plan in person.node.find_all("plan"):
-            kinds = [c.tag for c in plan.elems() if c.tag in ("activity", "leg")]
+            kinds = []
+            for c in plan.elems():
+                if c.tag in ACT_TAGS:
+                    kinds.append("activity")
+                elif c.tag == "leg":
+                    kinds.append("leg")
             if not kinds:
                 yield Finding("POP-001", "error",
                               f"plan vacío de '{person.id}'", "person", person.id)
@@ -392,12 +406,16 @@ def pop003(ctx: ValidationCtx, params: dict):
         return
     for person in doc.persons:
         for plan in person.node.find_all("plan"):
-            for act in plan.find_all("activity"):
-                if not (act.get("link") or act.get("facility")
-                        or (act.get("x") and act.get("y"))):
-                    yield Finding("POP-003", ctx.severity_of(_find("POP-003")),
-                                  f"actividad '{act.get('type')}' de '{person.id}' sin ubicación",
-                                  "person", person.id)
+            for act in _plan_acts(plan):
+                if act.get("link") or act.get("facility"):
+                    continue
+                # coordenadas no finitas (NaN/Inf) o no numéricas = sin ubicación
+                if (_float_or_none(act.get("x")) is not None
+                        and _float_or_none(act.get("y")) is not None):
+                    continue
+                yield Finding("POP-003", ctx.severity_of(_find("POP-003")),
+                              f"actividad '{act.get('type')}' de '{person.id}' sin ubicación",
+                              "person", person.id)
 
 
 @rule("POP-004", "error", "Leg sin mode.")
@@ -437,7 +455,7 @@ def pop006(ctx: ValidationCtx, params: dict):
         return
     for person in doc.persons:
         for plan in person.node.find_all("plan"):
-            acts = list(plan.find_all("activity"))
+            acts = _plan_acts(plan)
             if acts and len([c for c in plan.elems()]) > 1:
                 first = acts[0]
                 if not first.get("end_time") and not first.get("endTime"):
@@ -478,13 +496,25 @@ def pt001(ctx: ValidationCtx, params: dict):
 @rule("PT-002", "warn", "Par de stops consecutivos sin conectividad de red (one-to-many cutoff).",
       params={"cutoff": 3600.0, "max_reported": 10})
 def pt002(ctx: ValidationCtx, params: dict):
+    """Conectividad entre paradas consecutivas.
+
+    Pares sobre el MISMO link no se comprueban: MATSim sirve ambas paradas
+    estando el vehículo sobre ese link (`TransitQLink.addTransitToStopQueue`
+    consume la cola mientras `stop.getLinkId().equals(linkId)`), así que exigir
+    `to(L) → from(L)` daría un falso positivo en links de sentido único.
+
+    Diagnósticos informativos (nunca error, no alteran exit codes):
+    - stop sin `linkRefId` resoluble (ni en el stop ni en su `stopFacility`);
+    - `linkRefId` que no existe en la red: el par no es verificable y antes se
+      omitía en silencio. Se emite uno por ruta + resumen con el resto.
+    """
     ts = ctx.doc("transitSchedule")
     net = ctx.doc("network")
     if ts is None or net is None or not net.links:
         return
     from ..graph import graph_from_network_doc
 
-    # cache por hash de red (parámetro C10: CSR cacheada)
+    # grafo cacheado por corrida de validación (C10: una construcción por red)
     key = "pt002_graph"
     g = ctx.cache.get(key)
     if g is None:
@@ -501,23 +531,62 @@ def pt002(ctx: ValidationCtx, params: dict):
     reported = 0
     max_reported = int(ctx.param(_find("PT-002"), "max_reported", 10))
     for line, route in ts.routes():
-        prev: tuple[str, str] | None = None  # (stop_id, link_ref)
+        prev: tuple[str, str | None] | None = None  # (stop_id, link_ref)
+        unresolved: list[str] = []
+        missing: list[tuple[str, str]] = []  # (stop_ref, link_ref inexistente)
         for stop in _route_stops(route.node):
             ref = stop.get("refId")
             link_id = stop.get("linkRefId") or _stop_link(ts, ref)
+            if ref and link_id is None:
+                # sin linkRefId resoluble el par no es verificable: se diagnostica
+                # (una vez por ruta) en vez de omitirlo en silencio
+                unresolved.append(ref)
+            elif link_id and link_id not in net.links:
+                missing.append((ref or "?", link_id))
             if prev is not None:
-                src = link_node(prev[1], "from")
-                dst = link_node(link_id, "to")
-                if src and dst:
-                    dists = g.dijkstra_one_to_many(src, [dst], cutoff)
-                    if dst not in dists:
-                        if reported < max_reported:
-                            yield Finding("PT-002", ctx.severity_of(_find("PT-002")),
-                                          f"ruta '{route.id}': {prev[0]} → {ref} sin conectividad "
-                                          f"(cutoff {cutoff:.0f}s)", "transitRoute", route.id)
-                        reported += 1
+                if prev[1] and link_id and prev[1] == link_id:
+                    # ambas paradas sobre el mismo link: MATSim las sirve sin
+                    # recorrer arista alguna; no hay conectividad que exigir
+                    pass
+                else:
+                    # el vehículo sale del link previo y entra en el actual:
+                    # to(prev) → from(actual). from(prev) → to(actual) incluiría
+                    # ambos links en el camino y admitiría bypass (falso negativo).
+                    src = link_node(prev[1], "to")
+                    dst = link_node(link_id, "from")
+                    if src and dst:
+                        dists = g.dijkstra_one_to_many(src, [dst], cutoff)
+                        if dst not in dists:
+                            if reported < max_reported:
+                                yield Finding("PT-002", ctx.severity_of(_find("PT-002")),
+                                              f"ruta '{route.id}': {prev[0]} → {ref} sin conectividad "
+                                              f"(cutoff {cutoff:.0f}s)", "transitRoute", route.id)
+                            reported += 1
             if ref:
                 prev = (ref, link_id)
+        if unresolved:
+            yield Finding("PT-002", "info",
+                          f"ruta '{route.id}': stop '{unresolved[0]}' sin linkRefId "
+                          f"resoluble (conectividad no verificable)",
+                          "transitRoute", route.id)
+            if len(unresolved) > 1:
+                extra = len(unresolved) - 1
+                yield Finding("PT-002", "info",
+                              f"ruta '{route.id}': {extra} "
+                              f"{'stop' if extra == 1 else 'stops'} más "
+                              f"sin linkRefId resoluble", "transitRoute", route.id)
+        if missing:
+            first_ref, first_link = missing[0]
+            yield Finding("PT-002", "info",
+                          f"ruta '{route.id}': stop '{first_ref}' linkRefId='{first_link}' "
+                          f"no existe en la red (conectividad no verificable)",
+                          "transitRoute", route.id)
+            if len(missing) > 1:
+                extra = len(missing) - 1
+                yield Finding("PT-002", "info",
+                              f"ruta '{route.id}': {extra} "
+                              f"{'stop' if extra == 1 else 'stops'} más "
+                              f"con linkRefId inexistente", "transitRoute", route.id)
     if reported > max_reported:
         yield Finding("PT-002", ctx.severity_of(_find("PT-002")),
                       f"... {reported - max_reported} pares desconectados más",
@@ -531,19 +600,51 @@ def _stop_link(ts, stop_id: str | None) -> str | None:
     return ent.node.get("linkRefId") if ent else None
 
 
-@rule("PT-003", "error", "Departure sin departureTime o vehicleRefId.")
+def _vehicle_ids(ctx: ValidationCtx) -> set[str] | None:
+    """Ids de <vehicle> de los archivos de vehículos cargados.
+
+    transitSchedule_v2.dtd declara vehicleRefId #IMPLIED y Departure.getVehicleId()
+    puede ser null, así que la ausencia del atributo no es un finding. Solo hay
+    finding si el id referenciado no existe; sin archivo de vehículos no se puede
+    determinar y no se reporta nada (None).
+    """
+    sc = ctx.scenario
+    if not sc:
+        return None
+    ids: set[str] = set()
+    found = False
+    for name, info in sc.meta.files.items():
+        if info.format != "vehicles":
+            continue
+        doc = sc.docs.get(name)
+        if doc is None:
+            continue
+        found = True
+        for v in doc.root.find_all("vehicle"):
+            vid = v.get("id")
+            if vid:
+                ids.add(vid)
+    return ids if found else None
+
+
+@rule("PT-003", "error", "Departure sin departureTime, o vehicleRefId inexistente.")
 def pt003(ctx: ValidationCtx, params: dict):
     ts = ctx.doc("transitSchedule")
     if ts is None:
         return
+    vehicles = _vehicle_ids(ctx)
     for line, route in ts.routes():
         for dep in ts.departures(route.node):
+            problems: list[str] = []
             if not dep.node.get("departureTime"):
-                yield Finding("PT-003", "error",
-                              f"departure '{dep.id}' sin departureTime", "departure", dep.id)
-            if not dep.node.get("vehicleRefId"):
-                yield Finding("PT-003", "error",
-                              f"departure '{dep.id}' sin vehicleRefId", "departure", dep.id)
+                problems.append("sin departureTime")
+            vref = dep.node.get("vehicleRefId")
+            if vref and vehicles is not None and vref not in vehicles:
+                problems.append(f"vehicleRefId='{vref}' inexistente")
+            if problems:  # un solo finding por departure
+                yield Finding("PT-003", ctx.severity_of(_find("PT-003")),
+                              f"departure '{dep.id}' " + " y ".join(problems),
+                              "departure", dep.id)
 
 
 @rule("PT-004", "warn", "transitLine sin routes.")
@@ -586,12 +687,19 @@ def pt006(ctx: ValidationCtx, params: dict):
 # ---------------------------------------------------------------- helpers
 
 def _float_or_none(v) -> float | None:
+    """float finito o None.
+
+    NaN e Inf quedan fuera de dominio y cuentan como "sin dato": las reglas
+    hacen skip en vez de comparar (con NaN toda comparación es False y el
+    finding se pierde; en min/max envenena el resultado).
+    """
     if v is None:
         return None
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _find(rid: str) -> Rule:
