@@ -16,7 +16,7 @@
     <param name="endTime" value="30:00:00"/>
   </module>
   <module name="routing">
-    <param name="networkModes" value="car,ride"/>
+    <param name="networkModes" value="car"/>
   </module>
   <module name="module-desconocido">
     <param name="x" value="1"/>

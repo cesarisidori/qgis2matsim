@@ -1,11 +1,13 @@
-"""Catálogo de reglas F1: NET-001..008, FAC-001..005, CFG-001..003, GEN-001..002,
+"""Catálogo de reglas F1: NET-001..008, FAC-001..005, CFG-001..005, GEN-001..002,
 CRS-001..002, POP-001..007, PT-001..006.
 
 Severidades/thresholds sobrescribibles vía matsimkit.rules.json. Las definiciones
 del catálogo sin texto en el diseño v0.2 disponible están marcadas [SUPUESTO]
 en el doc del mensaje y en docs/notas-f1.md; fuentes citadas cuando provienen
 del código verificado (RoutingConfigGroup.java:51 networkModes; prepare.py de
-eqasim-france para layout).
+eqasim-france para layout). CFG-004/CFG-005 vienen de MATSim ≥2025:
+ConfigAliases.java:28 (`controler` → `controller`) y
+RoutingConfigGroup.checkConsistency (modo teleportado Y networkModes).
 """
 from __future__ import annotations
 
@@ -263,6 +265,107 @@ def fac005(ctx: ValidationCtx, params: dict):
 
 # ---------------------------------------------------------------- CFG / CRS
 
+#: Modos teleportados por defecto de `RoutingConfigGroup` (constructor, tag
+#: 2026.0): bike, walk, non_network_walk, ride y pt. El primer modo
+#: teleportado EXPLÍCITO los SUSTITUYE en bloque; `clearDefaultTeleportedMode
+#: Params=true` los borra. Verificado en el código público (la clase no está en
+#: este checkout).
+DEFAULT_TELEPORTED_MODES = ("bike", "walk", "non_network_walk", "ride", "pt")
+
+#: `networkModes` por defecto del grupo (`Collections.singletonList(
+#: TransportMode.car)`): un config SIN el param sigue teniendo `car` en la red,
+#: y `checkConsistency` lo compara igualmente.
+DEFAULT_NETWORK_MODES = ("car",)
+
+_TELEPORTED_PSET_TYPE = "teleportedModeParameters"
+_NETWORK_MODE_MODULES = ("routing", "planscalcroute")
+
+#: Params legacy de `RoutingConfigGroup.addParam` que REGISTRAN un modo
+#: teleportado (nombre del param → modo). `beelineDistanceFactor` no está: solo
+#: ajusta distancias y no crea modo. Los `<parameterset>` y estos params
+#: comparten la misma semántica de limpieza de defaults (`addParameterSet`).
+_LEGACY_TELEPORTED_PARAMS = {
+    "walkSpeed": "walk",
+    "bikeSpeed": "bike",
+    "ptSpeed": "pt",
+    "ptSpeedFactor": "pt",
+    "undefinedModeSpeed": "undefined",
+}
+
+#: Prefijos de `addParam` que derivan el modo del sufijo del nombre.
+_TELEPORTED_SPEED_PREFIX = "teleportedModeSpeed_"
+_TELEPORTED_FREESPEED_FACTOR_PREFIX = "teleportedModeFreespeedFactor_"
+
+
+def _csv(value) -> list[str]:
+    """Tokens de un param lista de MATSim (coma, trim, sin vacíos)."""
+    return [part.strip() for part in (value or "").split(",") if part.strip()]
+
+
+def _teleported_modes(cfg) -> set[str]:
+    """Claves de `getModeRoutingParams()`: los modos teleportados efectivos.
+
+    `RoutingConfigGroup.checkConsistency` (735-747 en el tag 2026.0) compara
+    esas claves contra `networkModes` y lanza «mode ... is defined both as
+    teleportation (mode routing param) and for network routing». Las claves
+    salen de tres fuentes, todas replicadas aquí:
+
+    - `<parameterset type="teleportedModeParameters">` con su `<param
+      name="mode">`;
+    - los params legacy de `addParam` que registran un modo
+      (`walkSpeed`, `bikeSpeed`, `ptSpeed`, `ptSpeedFactor`,
+      `undefinedModeSpeed`, `teleportedModeSpeed_<modo>`,
+      `teleportedModeFreespeedFactor_<modo>`);
+    - los defaults del constructor (bike/walk/non_network_walk/ride/pt).
+
+    Cualquier modo explícito limpia los defaults (`addParameterSet` con
+    `acceptModeParamsWithoutClearing=false`); sin modos explícitos manda
+    `clearDefaultTeleportedModeParams=true`, que los borra. MATSim aplica los
+    params en orden de documento (un clear POSTERIOR a un pset también borra el
+    pset); aquí «explícito gana» para no depender del orden: la regla puede
+    sobre-reportar, nunca ocultar la violación.
+
+    `teleportation.teleportedModes` NO se usa: MATSim core 2025/2026 no define
+    ese módulo (verificado en el árbol público), lo ignora y no crea modos
+    teleportados. Sumarlo produciría falsos positivos sobre configs válidos.
+    """
+    explicit: list[str] = []
+    cleared = False
+    for name in _NETWORK_MODE_MODULES:
+        module = cfg.modules.get(name)
+        if module is None:
+            continue
+        if (cfg.param(name, "clearDefaultTeleportedModeParams")
+                or "").strip().lower() == "true":
+            cleared = True
+        for pset in module.find_all("parameterset"):
+            if pset.get("type") != _TELEPORTED_PSET_TYPE:
+                continue
+            for param in pset.find_all("param"):
+                if param.get("name") == "mode":
+                    mode = (param.get("value") or "").strip()
+                    if mode:
+                        explicit.append(mode)
+        for param in module.find_all("param"):
+            pname = (param.get("name") or "").strip()
+            if (param.get("value") or "").strip().lower() == "null":
+                continue  # addParam: value "null" conserva los defaults
+            legacy = _LEGACY_TELEPORTED_PARAMS.get(pname)
+            if legacy:
+                explicit.append(legacy)
+            elif pname.startswith(_TELEPORTED_SPEED_PREFIX):
+                mode = pname[len(_TELEPORTED_SPEED_PREFIX):].strip()
+                if mode:
+                    explicit.append(mode)
+            elif pname.startswith(_TELEPORTED_FREESPEED_FACTOR_PREFIX):
+                mode = pname[len(_TELEPORTED_FREESPEED_FACTOR_PREFIX):].strip()
+                if mode:
+                    explicit.append(mode)
+    if explicit:
+        return set(explicit)
+    return set() if cleared else set(DEFAULT_TELEPORTED_MODES)
+
+
 @rule("CFG-001", "error", "config.xml ausente en el escenario (requerido por MATSim).")
 def cfg001(ctx: ValidationCtx, params: dict):
     sc = ctx.scenario
@@ -292,6 +395,68 @@ def cfg003(ctx: ValidationCtx, params: dict):
     if not v:
         yield Finding("CFG-003", ctx.severity_of(_find("CFG-003")),
                       "config global.coordinateSystem no definido", "module", "global")
+
+
+@rule("CFG-004", "warn", "Módulo 'controler' deprecado (MATSim ≥2025 usa 'controller').")
+def cfg004(ctx: ValidationCtx, params: dict):
+    """Alias de configuración deprecado.
+
+    `ConfigAliases.java:28` resuelve `controler` → `controller` (y MATSim emite
+    un warning de deprecación); `ControllerConfigGroup.GROUP_NAME` es
+    `"controller"` en los tags 2025.0/2026.0. El plugin renombra el módulo en la
+    COPIA temporal que ejecuta (`run_logic.compat_fix_config`); la regla avisa
+    antes de ejecutar y nunca modifica el config del usuario.
+    """
+    cfg = ctx.doc("config")
+    if cfg is None:
+        return
+    if "controler" in cfg.modules:
+        yield Finding("CFG-004", ctx.severity_of(_find("CFG-004")),
+                      "módulo 'controler' deprecado (MATSim ≥2025 usa "
+                      "'controller')", "module", "controler")
+
+
+@rule("CFG-005", "warn",
+      "Modo a la vez teleportado y en networkModes (checkConsistency lo rechaza).")
+def cfg005(ctx: ValidationCtx, params: dict):
+    """Doble definición de modo: teleportation + red.
+
+    `RoutingConfigGroup.checkConsistency` (735-747 en el tag 2026.0) lanza
+    «mode "X" is defined both as teleportation (mode routing param) and for
+    network routing» para cada modo teleportado que también esté en
+    `networkModes`. Fuentes de modos teleportados: defaults del grupo
+    (bike/walk/non_network_walk/ride/pt), `<parameterset
+    type="teleportedModeParameters">` y los params legacy de `addParam`
+    (`walkSpeed`, `bikeSpeed`, `ptSpeed`, `ptSpeedFactor`,
+    `undefinedModeSpeed`, `teleportedModeSpeed_<modo>`,
+    `teleportedModeFreespeedFactor_<modo>`); `_teleported_modes` las replica.
+
+    `networkModes` ausente NO es conjunto vacío: el grupo arranca con
+    `{"car"}` (`Collections.singletonList(TransportMode.car)`), así que un
+    `car` teleportado sin param explícito también viola `checkConsistency`.
+    `planscalcroute` es alias de `routing` (ConfigAliases.java:30), así que un
+    modo duplicado se reporta una sola vez.
+    """
+    cfg = ctx.doc("config")
+    if cfg is None:
+        return
+    teleported = _teleported_modes(cfg)
+    reported: set[str] = set()
+    for module_name in _NETWORK_MODE_MODULES:
+        if module_name not in cfg.modules:
+            continue
+        raw = cfg.param(module_name, "networkModes")
+        modes = _csv(raw) if raw is not None else list(DEFAULT_NETWORK_MODES)
+        for mode in modes:
+            if mode in reported or mode not in teleported:
+                continue
+            reported.add(mode)
+            default = "" if raw is not None else " (default de MATSim)"
+            yield Finding("CFG-005", ctx.severity_of(_find("CFG-005")),
+                          f"modo '{mode}' definido en teleportation (defaults o "
+                          f"teleportedModeParameters) y en "
+                          f"{module_name}.networkModes{default}",
+                          "module", module_name)
 
 
 @rule("CRS-001", "error", "CRS del escenario sin confirmación humana — export bloqueado.")

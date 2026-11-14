@@ -149,3 +149,45 @@ def test_export_latin1_declara_y_emite_latin1(tmp_path, fx):
     tree = parse_file(str(out / "network.xml"))
     assert tree.root_elem.attrs["name"] == "red café"
     assert tree.root_elem.find("links").find("link").attrs["length"] == "250.0"
+
+
+def test_comentarios_del_prologo_sobreviven_al_roundtrip():
+    """R1: un comentario antes (y después) de la raíz se re-emite en su orden.
+
+    `parse_stream` cuelga esos comentarios del contenedor virtual `tree.root`;
+    `serialize_doc` los recorre junto con el elemento raíz (con sus tails), así
+    que un config con cabecera `<!-- ... -->` llega íntegro a la copia.
+    """
+    from io import BytesIO
+
+    from matsimkit.io.xmlmini import parse_stream, serialize_doc
+    from matsimkit.session import _same_document
+
+    doc = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+           b'<!-- cabecera: config generado por QGIS2MATSim -->\n'
+           b'<config>\n'
+           b'  <!-- comentario interno -->\n'
+           b'  <module name="controler">\n'
+           b'    <param name="outputDirectory" value="/viejo"/>\n'
+           b'  </module>\n'
+           b'</config>\n')
+    tree = parse_stream(BytesIO(doc))
+    assert [type(c).__name__ for c in tree.root.children] == ["MComment", "MNode"]
+    out = serialize_doc(tree)
+    assert out == doc
+    assert b"<!-- cabecera" in out and b"<!-- comentario interno -->" in out
+    # el documento re-serializado sigue siendo el MISMO documento
+    assert _same_document(out, doc)
+    assert _same_document(serialize_doc(parse_stream(BytesIO(out))), doc)
+
+    # comentario tras la raíz: se emite después del elemento raíz. El
+    # whitespace entre ambos es Misc exterior (expat no lo entrega), así que
+    # aquí se exige conservación semántica, no byte a byte.
+    tail_doc = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                b'<config>\n</config>\n'
+                b'<!-- fin -->\n')
+    tail_out = serialize_doc(parse_stream(BytesIO(tail_doc)))
+    assert tail_out.index(b"</config>") < tail_out.index(b"<!-- fin -->")
+    assert tail_out.endswith(b"\n")
+    again = parse_stream(BytesIO(tail_out))
+    assert [type(c).__name__ for c in again.root.children] == ["MNode", "MComment"]

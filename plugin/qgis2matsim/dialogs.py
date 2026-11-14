@@ -11,7 +11,7 @@ import os
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem,
                        QgsFeedback, QgsMessageLog, QgsSettings)
 from qgis.PyQt import uic
-from qgis.PyQt.QtCore import Qt, QUrl
+from qgis.PyQt.QtCore import QProcess, Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QListWidgetItem,
                                  QTableWidgetItem)
@@ -19,6 +19,9 @@ from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QListWidgetItem,
 from .export_logic import read_gpkg_formats, validate_export_paths
 from .import_logic import validate_gpkg_target
 from .layers import add_gpkg_layers, remove_gpkg_layers
+from .run_logic import (DEFAULT_MAIN_CLASS, KEY_EXPORT_OUT_DIR, RunConfig,
+                        java_version_summary, load_toolchain, save_toolchain,
+                        validate_toolchain)
 from .tasks import ExportScenarioTask, ImportScenarioTask
 
 LOG_TAG = "QGIS2MATSim"
@@ -32,6 +35,8 @@ FORM_CLASS, _ = uic.loadUiType(
     os.path.join(os.path.dirname(__file__), "dialog_import.ui"))
 FORM_EXPORT_CLASS, _ = uic.loadUiType(
     os.path.join(os.path.dirname(__file__), "dialog_export.ui"))
+FORM_CONFIG_CLASS, _ = uic.loadUiType(
+    os.path.join(os.path.dirname(__file__), "dialog_config.ui"))
 
 # Claves QgsSettings: prefijo del plugin para no colisionar con otros.
 KEY_SCENARIO_DIR = "QGIS2MATSim/import/scenario_dir"
@@ -40,7 +45,8 @@ KEY_CRS = "QGIS2MATSim/import/crs"
 KEY_OVERWRITE = "QGIS2MATSim/import/overwrite"
 
 KEY_EXPORT_GPKG = "QGIS2MATSim/export/gpkg_path"
-KEY_EXPORT_OUT_DIR = "QGIS2MATSim/export/out_dir"
+# `KEY_EXPORT_OUT_DIR` vive en `run_logic` (lo comparten el export y la
+# sugerencia de salida de la ejecución): se importa, no se duplica.
 KEY_EXPORT_OVERWRITE = "QGIS2MATSim/export/overwrite"
 
 # CRS del diseño (Île-de-France); confirmado por el usuario en el load de F1.
@@ -53,22 +59,47 @@ SHA_PREVIEW = 12
 def _detach_task(dialog, task):
     """Suelta una tarea en vuelo sin matar su hilo (plugin descargado).
 
-    Desconecta las señales del diálogo, pide cancelación (solo efectiva antes de
-    empezar) y retiene la referencia en `_ORPHAN_TASKS` hasta el fin real:
-    destruir un `QgsTask` en vuelo cae QGIS.
+    Desconecta las señales del diálogo y retiene la referencia en
+    `_ORPHAN_TASKS` hasta el fin real: destruir un `QgsTask` en vuelo cae QGIS.
+    El registro y las conexiones de limpieza se hacen ANTES de `cancel()`:
+    cancelar una tarea en cola emite `taskTerminated` de forma síncrona y, si
+    se conectara después, la referencia quedaría en el set para siempre.
     """
-    try:
-        task.progressChanged.disconnect(dialog._on_progress)
-        task.taskCompleted.disconnect(dialog._on_task_completed)
-        task.taskTerminated.disconnect(dialog._on_task_terminated)
-    except (TypeError, RuntimeError):
-        pass
-    task.cancel()
+    pairs = (
+        (task.progressChanged, getattr(dialog, "_on_progress", None)),
+        (task.taskCompleted, dialog._on_task_completed),
+        (task.taskTerminated, dialog._on_task_terminated),
+    )
+    for signal, slot in pairs:
+        if slot is None:
+            continue
+        try:
+            signal.disconnect(slot)
+        except (TypeError, RuntimeError):
+            pass
     _ORPHAN_TASKS.add(task)
     task.taskCompleted.connect(lambda t=task: _ORPHAN_TASKS.discard(t))
     task.taskTerminated.connect(lambda t=task: _ORPHAN_TASKS.discard(t))
     task.taskCompleted.connect(task.deleteLater)
     task.taskTerminated.connect(task.deleteLater)
+    task.cancel()
+
+
+def _warn_check_survivor(process, pid):
+    """Avisa si el proceso de `java -version` no murió tras `kill()`.
+
+    Se ejecuta en un `QTimer.singleShot` (hilo GUI): no bloquea y el objeto
+    C++ puede haberse destruido ya, así que `state()` va protegido.
+    """
+    try:
+        alive = process.state() != QProcess.NotRunning
+    except RuntimeError:  # el QProcess ya se destruyó
+        return
+    if alive:
+        QgsMessageLog.logMessage(
+            f"El proceso de comprobación de Java (pid {pid}) sigue vivo tras "
+            "kill(); termínalo manualmente si persiste.",
+            LOG_TAG, Qgis.Warning)
 
 
 class ImportDialog(QDialog, FORM_CLASS):
@@ -567,3 +598,176 @@ class ExportDialog(QDialog, FORM_EXPORT_CLASS):
             self._feedback.cancel()
         self._feedback = None
         self.close()
+
+
+class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
+    """Configuración del motor MATSim (F3.0): Java, JAR, runner y memoria.
+
+    Modal y ligero: no lanza tareas de larga duración. «Comprobar» ejecuta
+    `java -version` con un `QProcess` asíncrono (señales + `QTimer` de 5 s), así
+    que la GUI nunca se congela; la salida de la versión se muestra al llegar.
+
+    Persistencia en `QGIS2MATSim/matsim/*` (java, jar, mainclass, memory).
+    La validación de rutas/memoria ocurre al aceptar con un error inline: el
+    diálogo no se cierra si el motor no es utilizable.
+    """
+
+    CHECK_TIMEOUT_MS = 5000
+    CHECK_KILL_GRACE_MS = 1000
+
+    def __init__(self, iface, parent=None):
+        super().__init__(parent)
+        self.setupUi(self)
+        self.iface = iface
+        self._settings = QgsSettings()
+        self._check_process = None
+        self._check_output = ""
+        self._check_timer = QTimer(self)
+        self._check_timer.setSingleShot(True)
+        self._check_timer.timeout.connect(self._on_check_timeout)
+        self._restore_settings()
+        self.javaWidget.fileChanged.connect(self._on_java_changed)
+        self.checkButton.clicked.connect(self._start_check)
+        self.buttonBox.accepted.connect(self.accept)
+        self.buttonBox.rejected.connect(self.reject)
+        self._show_error("")
+        self._on_java_changed()
+
+    # ------------------------------------------------------------ settings
+
+    def _restore_settings(self):
+        """Recupera java/jar/mainclass/memoria del perfil de QGIS."""
+        config = load_toolchain(self._settings)
+        if config.java:
+            self.javaWidget.setFilePath(config.java)
+        if config.jar:
+            self.jarWidget.setFilePath(config.jar)
+        self.mainClassEdit.setText(config.mainclass or DEFAULT_MAIN_CLASS)
+        self.memorySpin.setValue(int(config.memory_gb))
+
+    def _snapshot(self):
+        return RunConfig(
+            java=self.javaWidget.filePath().strip(),
+            jar=self.jarWidget.filePath().strip(),
+            mainclass=self.mainClassEdit.text().strip(),
+            memory_gb=self.memorySpin.value(),
+        )
+
+    # -------------------------------------------------------------- estado
+
+    def _show_error(self, text):
+        self.errorLabel.setText(text)
+        self.errorLabel.setVisible(bool(text))
+
+    def _show_check(self, text):
+        self.checkLabel.setText(text)
+        self.checkLabel.setVisible(bool(text))
+
+    def _on_java_changed(self, *_args):
+        path = self.javaWidget.filePath().strip()
+        self.checkButton.setEnabled(bool(path) and self._check_process is None)
+        self._show_check("")
+
+    # ------------------------------------------------------ comprobar java
+
+    def _start_check(self):
+        """Lanza `java -version` sin bloquear el hilo GUI."""
+        java = self.javaWidget.filePath().strip()
+        if not os.path.isfile(java):
+            self._show_check(f"El ejecutable de Java no existe: {java}"
+                             if java else "Selecciona el ejecutable de Java.")
+            return
+        self._release_check()
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        self._check_process = process
+        self._check_output = ""
+        process.readyRead.connect(self._collect_check_output)
+        process.finished.connect(self._on_check_finished)
+        process.errorOccurred.connect(self._on_check_error)
+        self.checkButton.setEnabled(False)
+        self._show_check("Ejecutando java -version…")
+        process.start(java, ["-version"])
+        self._check_timer.start(self.CHECK_TIMEOUT_MS)
+
+    def _collect_check_output(self):
+        process = self._check_process
+        if process is None:
+            return
+        data = bytes(process.readAll())
+        if data:
+            self._check_output += data.decode("utf-8", "replace")
+
+    def _on_check_finished(self, exit_code, _exit_status):
+        process = self._check_process
+        if process is None:
+            return
+        self._collect_check_output()
+        summary = java_version_summary(self._check_output)
+        if exit_code == 0:
+            self._show_check(f"Java OK: {summary}")
+        else:
+            self._show_check(f"java -version falló (exit code {exit_code}): "
+                             f"{summary}")
+        self._release_check()
+
+    def _on_check_error(self, error):
+        process = self._check_process
+        if process is None:
+            return
+        if error == QProcess.ProcessError.FailedToStart:
+            self._show_check(
+                f"No se pudo arrancar Java: {process.errorString()}")
+            self._release_check()
+
+    def _on_check_timeout(self):
+        process = self._check_process
+        if process is None:
+            return
+        self._collect_check_output()
+        pid = int(process.processId() or 0)
+        self._show_check(
+            f"Tiempo de espera agotado ({self.CHECK_TIMEOUT_MS // 1000} s) "
+            f"ejecutando java -version (pid {pid}); se cancela el proceso.")
+        self._release_check()
+
+    def _release_check(self):
+        """Mata (sin bloquear) el `QProcess` de la comprobación y lo libera.
+
+        No hay `waitForFinished` en el hilo GUI: `kill()` es asíncrono, así que
+        se comprueba el estado tras un margen y, si sigue vivo, se reporta el
+        pid sin congelar el diálogo.
+        """
+        process, self._check_process = self._check_process, None
+        self._check_timer.stop()
+        self.checkButton.setEnabled(bool(self.javaWidget.filePath().strip()))
+        if process is None:
+            return
+        if process.state() == QProcess.NotRunning:
+            process.deleteLater()
+            return
+        pid = int(process.processId() or 0)
+        process.kill()
+        process.finished.connect(process.deleteLater)
+        QTimer.singleShot(
+            self.CHECK_KILL_GRACE_MS,
+            lambda p=process, child_pid=pid: _warn_check_survivor(p, child_pid))
+
+    # -------------------------------------------------------------- cierre
+
+    def accept(self):
+        """Valida el motor; el error se muestra inline sin cerrar el diálogo."""
+        config = self._snapshot()
+        error = validate_toolchain(
+            config.java, config.jar, config.mainclass, config.memory_gb)
+        if error:
+            self._show_error(error)
+            return
+        self._show_error("")
+        save_toolchain(self._settings, config)
+        super().accept()
+
+    def done(self, result):
+        """Cualquier cierre (OK/Cancelar/X) libera la comprobación en vuelo."""
+        self._release_check()
+        super().done(result)

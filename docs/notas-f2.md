@@ -1,4 +1,4 @@
-# Notas F2 — plugin QGIS (F2.0–F2.3)
+# Notas F2 — plugin QGIS (F2.0–F2.4)
 
 - **Esqueleto**: `plugin/qgis2matsim/` con `__init__.py` (`classFactory`),
   `metadata.txt`, `mainPlugin.py` (`MatsimPlugin.initGui`/`unload`),
@@ -304,3 +304,101 @@
   plugin_tests` 34 passed + 6 skipped; `compileall` OK; `.ui` bien formados;
   sin marcadores pendientes en el plugin. `metadata.txt` sin bump (0.4.0 aún
   sin publicar).
+
+## F2.4 — empaquetado de distribución
+
+- **Script**: `scripts/package_plugin.py` (stdlib, sin deps) genera
+  `dist/qgis2matsim-<version>.zip` leyendo la versión de
+  `plugin/qgis2matsim/metadata.txt` (sin bump: 0.4.0). La carpeta
+  `qgis2matsim/` va en la **raíz** del ZIP (formato de plugins.qgis.org) y el
+  contenido se deriva del árbol del plugin con una lista de exclusión:
+  `__pycache__/`, `*.pyc`/`*.pyo`, tests (`test_*.py`, `*_test.py`,
+  `plugin_tests/`), notas/docs (`*.md`, `*.jsonl`), archivos ocultos, `*.tmp`
+  y backups. Manifiesto obligatorio: los 9 módulos, los 3 `.ui`, `icon.png`,
+  `metadata.txt`, `LICENSE` y `LICENSE-MIT-matsimkit.txt` (16 archivos). El
+  script falla si falta cualquiera, si el `LICENSE` no incluye el texto
+  completo GPL-2.0, si la copia MIT no coincide con el
+  `LICENSE` de la raíz o si la versión del ZIP no concuerda con el nombre.
+- **Determinismo**: entradas ordenadas por ruta, `ZipInfo.date_time` fijo a
+  1980-01-01, `create_system=3`, permisos fijos (`0644`/`0755`) y
+  `ZIP_DEFLATED` nivel 9 aplicado de verdad (`writestr(..., compresslevel=9)`,
+  no solo en el constructor de `ZipFile`); escritura atómica con `mkstemp` +
+  `os.replace`. Dos corridas sobre el mismo árbol dan el mismo sha256 (en esta
+  máquina, Windows + Python 3.12.7: `da4d1db4…b0ed`) y el build escribe
+  `dist/qgis2matsim-0.4.0.zip.sha256`. `.gitattributes` fija `text eol=lf` en
+  `plugin/**` para que `core.autocrlf` no cambie el hash entre checkouts.
+  `test_packaging.py` compara los bytes de dos builds, no un hash fijo, para
+  no depender de la versión de zlib.
+- **`--check`**: valida el ZIP existente sin generarlo — integridad, carpeta
+  raíz, ausencia de rutas absolutas/`..`/`\`, manifiesto, patrones excluidos,
+  sincronía con el árbol actual (faltantes/sobrantes), **contenido byte a byte
+  de cada miembro contra el árbol** (incluido `metadata.txt` completo: un ZIP
+  con código viejo bajo el mismo nombre falla), los 8 campos
+  obligatorios de `metadata.txt`, versión interna = nombre del archivo = árbol,
+  la copia MIT idéntica a la raíz, el texto GPL-2.0 del `LICENSE` y el sidecar
+  `<zip>.sha256` si existe. Devuelve lista de errores y código 1; captura
+  `UnicodeDecodeError`/`ValueError`/`RuntimeError`/`NotImplementedError` con
+  mensaje accionable (metadata no UTF-8, compresión no soportada).
+- **Licencias**: `plugin/qgis2matsim/LICENSE-MIT-matsimkit.txt` es copia exacta
+  del `LICENSE` MIT de la raíz y viaja en el ZIP. El `LICENSE` del plugin lleva
+  el aviso GPL-2.0-or-later **y el texto completo de la GPL-2.0** (antes solo el
+  aviso), y su última frase ya no remite al «repository root LICENSE file»
+  (referencia colgante detectada en el review de F2.0): ahora apunta al archivo
+  empaquetado.
+- **Verificación de carga headless**: `scripts/verify_plugin_zip.py` corre con
+  el Python de QGIS 3.40.10 (`apps/Python312/python.exe`, `PYTHONPATH` a
+  `apps/qgis-ltr/python`, `QT_QPA_PLATFORM=offscreen`). Descomprime el ZIP en un
+  temporal, apunta `QGIS_PLUGINPATH` al padre, importa `qgis2matsim` desde ahí,
+  verifica `classFactory` y `metadata.txt`, y ejercita `initGui()`/`unload()`
+  con un `iface` stub (ventana, menú, toolbar, docks y message bar).
+  `initGui()` debe registrar el menú `&MATSim`; la 3.ª acción se dispara con
+  `trigger()` y debe crear **un** dock (`qgis2matsimValidationDock`) retenido
+  por el plugin; `unload()` debe dejarlo a cero. Resultado (7 líneas):
+  `OK metadata` / `OK import` / `OK classFactory: MatsimPlugin` /
+  `OK initGui: 3 acciones, menú MATSim y 3 iconos` /
+  `OK panel de validación: 1 dock creado por la 3.ª acción` / `OK unload: sin
+  acciones, menú, iconos ni docks colgados` / `OK unload idempotente`, exit 0.
+  No usa GUI real.
+- **Checklist**: `docs/checklist-publicacion.md` cubre metadata obligatoria y
+  recomendada, versión única + bump, estructura/contenido determinista del ZIP,
+  ausencia de `resources.py`/`pyrcc5` (los `.ui` se cargan con `uic` en
+  runtime), requisito externo de matsimkit (`pip install -e`/wheel, sin
+  dependencias en el ZIP; vendoring = decisión separada), licencias
+  GPL-2.0-or-later + MIT, grep de secretos, `experimental=True` en 0.4.0,
+  verificación de carga y proceso OSGeo ID → subida → aprobación del staff
+  (la cuenta es acción del usuario).
+- **CI**: el job `plugin` de `.github/workflows/ci.yml` ejecuta
+  `python scripts/package_plugin.py` y `--check` después de
+  `pytest plugin_tests`; el empaquetado no necesita QGIS.
+- **Pruebas**: `plugin_tests/test_packaging.py` (stdlib) construye el ZIP en
+  `tmp_path` y cubre estructura/manifiesto, determinismo byte a byte,
+  exclusión de binarios, exclusiones (parametrizadas), `--check` limpio,
+  `__pycache__`/archivo fuera de la carpeta, ZIP desactualizado, **contenido
+  obsoleto** (`panel.py` y `metadata.txt` con mismos nombres), ZIP truncado,
+  metadata sin campos obligatorios, MIT divergente, versión desincronizada,
+  sidecar sha256 correcto/corrupto/ausente, nivel de compresión aplicado, copia
+  MIT empaquetada y el texto GPL completo del `LICENSE` (sin "bundled").
+  `python -m pytest -q plugin_tests`: 76 passed + 6 skipped; F1: 85 passed;
+  `compileall` OK.
+- **F2.4 cierre (review)** — aplicación del informe `VerifyF2Zip`:
+  - **GPL completa**: el `LICENSE` del plugin incluye el texto íntegro de la
+    GPL-2.0 (aviso + copia canónica) y `package_plugin.py` falla si faltan sus
+    marcadores; el ZIP ya no afirma «should have received a copy» sin llevarla.
+  - **`--check` por contenido**: compara `archive.read(name)` con los bytes del
+    árbol para cada miembro (no solo nombres), `metadata.txt` incluido; un ZIP
+    con código viejo bajo el mismo nombre falla (test parametrizado).
+  - **Sidecar sha256**: el build escribe `dist/<zip>.sha256` en formato
+    `sha256sum` y `--check` lo valida si existe; se corrigió la afirmación del
+    checklist que daba por guardado ese archivo.
+  - **Compresión real**: `writestr(info, data, compresslevel=9)`; antes el
+    `compresslevel` del constructor `ZipFile` no se aplicaba al pasar `ZipInfo`.
+  - **Dock ejercitado**: `verify_plugin_zip.py` dispara la 3.ª acción, exige 1
+    dock con el `objectName` esperado y `unload()` a 0; el comando del checklist
+    pasó a PowerShell (Windows).
+  - **Errores accionables**: `--check` captura `UnicodeDecodeError`/`ValueError`
+    /`RuntimeError`/`NotImplementedError` con mensajes de metadata no UTF-8,
+    compresión no soportada o ZIP corrupto.
+  - **Metadata y docs**: `changelog` multilínea real (configparser ya no
+    muestra `\n` literales), «9 módulos», `.gitattributes` con `eol=lf` en
+    `plugin/**`; sin bump de versión (0.4.0 nunca se subió).
+

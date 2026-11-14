@@ -1,0 +1,4 @@
+# Los ZIP llevan el sha256 del propio paquete (dist/*.zip.sha256). El
+# empaquetado lee los bytes del worktree: fijar LF en el plugin evita que
+# core.autocrlf cambie el hash entre checkouts (ver docs/notas-f2.md, F2.4).
+plugin/qgis2matsim/** text eol=lf

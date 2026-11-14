@@ -2,7 +2,8 @@
 
 Núcleo Python (MIT) para editar y validar escenarios MATSim sobre base GIS.
 **F1**: I/O con round-trip, modelo, grafo, validación (SARIF), storage GeoPackage,
-sesión y CLI. Sin QGIS (F2) y sin ejecución de MATSim (F4).
+sesión y CLI. Sin QGIS (F2) y sin ejecución de MATSim en el núcleo: la
+simulación la lanza el plugin por subproceso (F3).
 
 ## Instalar
 
@@ -41,10 +42,10 @@ Exit codes de `validate`: `0` sin findings ≥ warn (waived no cuentan) · `1` e
 - **R1**: con edición, releer = mismo modelo + cambios; MATSim parsea sin warnings nuevos.
 - **R2**: diff canónico (elemento a elemento, atributos ordenados) = solo cambios.
 - CRS sin confirmar → sin capas espaciales en el GPKG y export bloqueado (CRS-001).
-- Reglas F1: NET-001..008, FAC-001..005, CFG-001..003, GEN-001..002, CRS-001..002,
+- Reglas F1: NET-001..008, FAC-001..005, CFG-001..005, GEN-001..002, CRS-001..002,
   POP-001..007, PT-001..006. Overrides: `matsimkit.rules.json` (JSON, no YAML).
 
 ## Licencias
 
-Core MIT. Plugin QGIS (F2): GPL-2.0-or-later. MATSim/eqasim se invocan por subproceso,
+Core MIT. Plugin QGIS (F2–F3): GPL-2.0-or-later. MATSim/eqasim se invocan por subproceso,
 no se enlazan ni se distribuyen. Clean-room respecto de MobilityStudio.

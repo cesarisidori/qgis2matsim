@@ -1,0 +1,1218 @@
+"""Pruebas de `run_logic` (F3.0/F3.1), sin QGIS ni Qt.
+
+Cubren la construcción/validación de la línea de comandos del Controler (config
+como argumento POSICIONAL, salida ABSOLUTA obligatoria e inyectada en el
+config, formato de `-Xmx`, orden de argv y quoting de rutas con espacios), la
+inyección de `outputDirectory` en una copia temporal (param existente, param
+añadido, módulo creado con el nombre moderno `controller`, original intacto,
+verificación con `ConfigDoc`, config corrupto y limpieza de temporales,
+`<parameterset>` intacto, comentario de cabecera, Latin-1/CRLF y duplicados de
+`controler`), los fixes de compatibilidad de MATSim ≥2025 (renombrado/fusión
+`controler`→`controller` y deduplicación de modos teleportados frente a
+`networkModes`), la persistencia de settings
+con un doble de `QgsSettings`, la lectura de `java -version`, la clasificación
+del final de la ejecución (`classify_run_end`) y la estrategia real de kill:
+árbol en Windows (padre + nieto `python -c "time.sleep"`) y SIGKILL del proceso
+directo en POSIX.
+"""
+
+import importlib.util
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = REPO / "plugin" / "qgis2matsim"
+
+# `run_logic` importa el mensaje de dependencia de `import_logic` y, en
+# `inject_output_dir`, la API de matsimkit (`src/`): ambos directorios tienen
+# que estar en `sys.path` antes de cargarlo como módulo suelto.
+for _path in (REPO / "src", PLUGIN_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+_SPEC = importlib.util.spec_from_file_location(
+    "qgis2matsim_run_logic", PLUGIN_DIR / "run_logic.py")
+run_logic = importlib.util.module_from_spec(_SPEC)
+# `@dataclass` resuelve el módulo en `sys.modules`: hay que registrarlo antes
+# de ejecutarlo cuando se carga con importlib (patrón ya usado en otros tests).
+sys.modules[_SPEC.name] = run_logic
+_SPEC.loader.exec_module(run_logic)
+
+RunConfig = run_logic.RunConfig
+RunConfigError = run_logic.RunConfigError
+build_command = run_logic.build_command
+validate_run_inputs = run_logic.validate_run_inputs
+validate_toolchain = run_logic.validate_toolchain
+
+
+class FakeSettings:
+    """Doble mínimo de `QgsSettings` para probar la persistencia sin QGIS."""
+
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def value(self, key, default=None, type=None):
+        value = self.values.get(key, default)
+        if value is None or type is None:
+            return value
+        return type(value)
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+
+@pytest.fixture
+def paths(tmp_path):
+    """Java/JAR/config.xml reales en rutas temporales."""
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(java, 0o755)
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    config = tmp_path / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+    return {
+        "java": str(java),
+        "jar": str(jar),
+        "config": str(config),
+        "output": str(tmp_path / "out"),
+        "root": tmp_path,
+    }
+
+
+# ----------------------------------------------------------- build_command
+
+
+def test_build_command_orden_args_y_xmx(paths):
+    command = build_command(paths["java"], paths["jar"],
+                            "org.matsim.core.controler.Controler", 12,
+                            paths["config"], paths["output"])
+
+    expected = [
+        os.path.abspath(paths["java"]),
+        "-Xmx12g",
+        "-cp",
+        os.path.abspath(paths["jar"]),
+        "org.matsim.core.controler.Controler",
+        os.path.abspath(paths["config"]),
+    ]
+    assert command == expected
+    # El Controler toma el config posicional: ni --config ni --output.
+    assert "--config" not in command
+    assert "--output" not in command
+    assert command[-1] == os.path.abspath(paths["config"])
+
+
+def test_build_command_rechaza_salida_relativa(paths):
+    with pytest.raises(RunConfigError, match="ABSOLUTA"):
+        build_command(paths["java"], paths["jar"], "Main", 8,
+                      paths["config"], "salida_relativa")
+
+    with pytest.raises(RunConfigError, match="directorio de salida"):
+        build_command(paths["java"], paths["jar"], "Main", 8,
+                      paths["config"], "")
+
+
+def test_build_command_rechaza_no_existentes(paths):
+    missing = str(Path(paths["root"]) / "no-existe.jar")
+    with pytest.raises(RunConfigError, match="JAR del motor no existe"):
+        build_command(paths["java"], missing, "Main", 8,
+                      paths["config"], paths["output"])
+
+    with pytest.raises(RunConfigError, match="ejecutable de Java no existe"):
+        build_command(str(Path(paths["root"]) / "no-java.exe"), paths["jar"],
+                      "Main", 8, paths["config"], paths["output"])
+
+    with pytest.raises(RunConfigError, match="config.xml no existe"):
+        build_command(paths["java"], paths["jar"], "Main", 8,
+                      str(Path(paths["root"]) / "no-config.xml"),
+                      paths["output"])
+
+
+def test_build_command_valida_memoria(paths):
+    for bad in (0, -2, "ocho", 2.5):
+        with pytest.raises(RunConfigError, match="memoria"):
+            build_command(paths["java"], paths["jar"], "Main", bad,
+                          paths["config"], paths["output"])
+
+    command = build_command(paths["java"], paths["jar"], "Main", 1,
+                            paths["config"], paths["output"])
+    assert command[1] == "-Xmx1g"
+
+
+def test_build_command_rechaza_mainclass_vacia(paths):
+    with pytest.raises(RunConfigError, match="clase runner"):
+        build_command(paths["java"], paths["jar"], "   ", 8,
+                      paths["config"], paths["output"])
+
+
+def test_build_command_normaliza_entradas_relativas(paths, monkeypatch):
+    monkeypatch.chdir(paths["root"])
+    command = build_command("java.exe", "matsim.jar", "Main", 8,
+                            "config.xml", paths["output"])
+    for index in (0, 3, 5):
+        assert os.path.isabs(command[index])
+    assert command[5] == os.path.abspath("config.xml")
+
+
+def test_build_command_rutas_con_espacios(tmp_path):
+    """Rutas con espacios: el argv se pasa como lista (sin shell) y el config
+    va como último argumento posicional; solo el TEXTO del log lleva comillas."""
+    root = tmp_path / "qgis2matsim run logic"
+    root.mkdir()
+    java = root / "mi java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = root / "mi matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    config = root / "mi config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+    output = root / "mi salida"
+
+    command = build_command(str(java), str(jar), "mi.Runner", 8,
+                            str(config), str(output))
+    assert command[0].endswith("mi java.exe")
+    assert command[3].endswith("mi matsim.jar")
+    assert command[-1].endswith("mi config.xml")
+    assert "--config" not in command and "--output" not in command
+
+    text = run_logic.format_command(command)
+    assert "mi config.xml" in text
+    assert ('"' in text) if os.name == "nt" else ("'" in text)
+
+
+def test_run_config_valida_y_construye(paths):
+    config = RunConfig(java=paths["java"], jar=paths["jar"], mainclass="Main",
+                       memory_gb=4, config=paths["config"],
+                       output=paths["output"])
+    assert config.validate() == ""
+    assert config.build_command()[1] == "-Xmx4g"
+    assert config.toolchain_error() == ""
+
+    broken = RunConfig(java=paths["java"], jar=paths["jar"], mainclass="Main",
+                       memory_gb=4, config=paths["config"],
+                       output="relativa")
+    assert "ABSOLUTA" in broken.validate()
+
+
+def test_validate_run_inputs_mensajes(paths):
+    assert validate_run_inputs(paths["java"], paths["jar"], "Main", 8,
+                               paths["config"], paths["output"]) == ""
+    assert "config.xml" in validate_run_inputs(
+        paths["java"], paths["jar"], "Main", 8, "", paths["output"])
+    assert "ABSOLUTA" in validate_run_inputs(
+        paths["java"], paths["jar"], "Main", 8, paths["config"], ".")
+
+
+def test_validate_run_inputs_rechaza_rooted_sin_unidad():
+    """Windows: `\\out` es `isabs` pero depende del cwd de QGIS; se rechaza."""
+    if os.name != "nt":
+        pytest.skip("rutas 'rooted' sin unidad: semántica de Windows")
+    for rooted in ("\\out", "/out"):
+        error = run_logic.output_error(rooted)
+        assert "unidad" in error, (rooted, error)
+    # Con unidad (absoluta de verdad) y UNC se aceptan.
+    assert run_logic.output_error("C:\\out") == ""
+    assert run_logic.output_error("\\\\servidor\\share\\out") == ""
+
+
+def test_validate_toolchain_defaults_y_errores(paths):
+    assert validate_toolchain(paths["java"], paths["jar"], "Main", 8) == ""
+    assert "memoria" in validate_toolchain(paths["java"], paths["jar"],
+                                           "Main", 0)
+    assert "runner" in validate_toolchain(paths["java"], paths["jar"], "", 8)
+    assert "Java" in validate_toolchain("", paths["jar"], "Main", 8)
+
+
+# ------------------------------------------------------- inject_output_dir
+
+
+CONFIG_HEAD = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\n'
+)
+
+
+def _write_config(directory, body):
+    """config.xml con DOCTYPE real sobre un cuerpo XML dado."""
+    path = Path(directory) / "config.xml"
+    path.write_text(CONFIG_HEAD + body, encoding="utf-8")
+    return path
+
+
+def _config_doc(path):
+    """Relee el config con la API real de matsimkit (`ConfigDoc.param`)."""
+    from matsimkit.io.xmlmini import parse_file
+    from matsimkit.model import ConfigDoc, FileInfo, sha256_file
+
+    path = str(path)
+    tree = parse_file(path)
+    info = FileInfo(
+        path=path, name=os.path.basename(path), format="config", kind=None,
+        schema_version=tree.schema_version(), sha256=sha256_file(path),
+        size=os.path.getsize(path))
+    return ConfigDoc(tree, info)
+
+
+def test_inject_output_dir_sustituye_param_existente(tmp_path):
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="global">\n'
+        '    <param name="numberOfThreads" value="2"/>\n'
+        '  </module>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "salida")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        assert Path(patched).parent == tmp_path
+        assert Path(patched).name.startswith(run_logic.TEMP_CONFIG_PREFIX)
+        assert Path(patched).name.endswith(run_logic.TEMP_CONFIG_SUFFIX)
+        text = Path(patched).read_text(encoding="utf-8")
+        assert "/viejo" not in text
+        assert text.count('name="outputDirectory"') == 1
+        assert "<!DOCTYPE config" in text  # el round-trip conserva el DTD
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_anade_param_a_modulo_sin_param(tmp_path):
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="firstIteration" value="0"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        doc = _config_doc(patched)
+        assert doc.param("controller", "outputDirectory") == output
+        # El param previo se conserva y el módulo no se duplica.
+        assert doc.param("controller", "firstIteration") == "0"
+        text = Path(patched).read_text(encoding="utf-8")
+        assert text.count('name="controller"') == 1
+        assert 'name="outputDirectory"' in text
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_crea_el_modulo_controller(tmp_path):
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="global">\n'
+        '    <param name="numberOfThreads" value="2"/>\n'
+        '  </module>\n'
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        assert "creado" in message
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+        from matsimkit.io.xmlmini import parse_file
+
+        tree = parse_file(patched)
+        modules = [m.get("name") for m in tree.root_elem.find_all("module")]
+        assert modules == ["global", "network", "controller"]
+        assert tree.doctype_sysid.endswith("config_v2.dtd")
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_no_toca_el_original(tmp_path):
+    """R0 de facto: la copia difiere, el original queda byte-idéntico."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="C:\\viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "nueva salida")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        assert Path(patched).read_bytes() != original
+        assert "C:\\viejo" not in Path(patched).read_text(encoding="utf-8")
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_verifica_con_configdoc_y_borra_si_falla(
+        tmp_path, monkeypatch):
+    """Si `ConfigDoc.param` no devuelve el valor esperado, no hay ruta ni temp."""
+    import matsimkit.model as model
+
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    monkeypatch.setattr(
+        model.ConfigDoc, "param", lambda self, module, name: "/otro")
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is False
+    assert patched is None
+    assert "verificación" in message.lower()
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_config_corrupto(tmp_path):
+    config = tmp_path / "roto.xml"
+    config.write_text("<config><module name='controler'>", encoding="utf-8")
+    original = config.read_bytes()
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is False
+    assert patched is None
+    assert "parseable" in message
+    # No queda ningún temporal tras un fallo de parseo.
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_usa_work_dir_y_nombres_unicos(tmp_path):
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    work = tmp_path / "trabajo"
+    work.mkdir()
+    output = str(tmp_path / "out")
+
+    first = run_logic.inject_output_dir(str(config), output, str(work))
+    second = run_logic.inject_output_dir(str(config), output, str(work))
+    assert first[0] is True, first[1]
+    assert second[0] is True, second[1]
+    try:
+        assert Path(first[2]).parent == work
+        assert Path(second[2]).parent == work
+        assert first[2] != second[2]
+        assert _config_doc(first[2]).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(first[2])
+        os.remove(second[2])
+
+
+def test_inject_output_dir_rechaza_work_dir_inexistente(tmp_path):
+    config = _write_config(tmp_path, '<config>\n</config>\n')
+    original = config.read_bytes()
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"), str(tmp_path / "no-existe"))
+    assert ok is False
+    assert patched is None
+    assert "no existe" in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_rechaza_xml_que_no_es_config(tmp_path):
+    """Un network.xml no se parchea: MATSim no podría leerlo como config."""
+    config = tmp_path / "network.xml"
+    config.write_text('<network name="x">\n</network>\n', encoding="utf-8")
+    original = config.read_bytes()
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is False
+    assert patched is None
+    assert "no es un config de MATSim" in message and "<network>" in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_controler_duplicado_error_claro(tmp_path):
+    """Dos módulos `controler`: error accionable, sin temporal ni tocar el original."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/uno"/>\n'
+        '  </module>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/dos"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is False
+    assert patched is None
+    # El mensaje nombra el problema real, no «la verificación falló».
+    assert "2 módulos 'controler'" in message
+    assert "deja uno solo" in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_conserva_parameterset_de_los_modulos(tmp_path):
+    """Un `<parameterset>` dentro de un módulo sobrevive y el param se añade."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="routing">\n'
+        '    <parameterset type="teleportation">\n'
+        '      <param name="beelineDistanceFactor" value="1.5"/>\n'
+        '    </parameterset>\n'
+        '    <parameterset type="speedy">\n'
+        '      <param name="mode" value="car"/>\n'
+        '    </parameterset>\n'
+        '  </module>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        text = Path(patched).read_text(encoding="utf-8")
+        assert text.count("<parameterset") == 2
+        assert 'type="teleportation"' in text
+        assert 'name="beelineDistanceFactor" value="1.5"' in text
+        assert 'type="speedy"' in text
+        from matsimkit.io.xmlmini import parse_file
+
+        tree = parse_file(patched)
+        routing = next(m for m in tree.root_elem.find_all("module")
+                       if m.get("name") == "routing")
+        sets = list(routing.find_all("parameterset"))
+        assert [s.get("type") for s in sets] == ["teleportation", "speedy"]
+        assert sets[0].find("param").get("value") == "1.5"
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_conserva_comentario_de_cabecera(tmp_path):
+    """El comentario del prólogo llega a la copia (fix de `serialize_doc`)."""
+    config = tmp_path / "config.xml"
+    config.write_bytes((
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!-- cabecera: no tocar / generado por QGIS2MATSim -->\n'
+        '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\n'
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n').encode("utf-8"))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        text = Path(patched).read_text(encoding="utf-8")
+        assert "<!-- cabecera: no tocar / generado por QGIS2MATSim -->" in text
+        assert text.index("<!-- cabecera") < text.index("<config>")
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_latin1_con_acentos_y_ampersand(tmp_path):
+    """Config ISO-8859-1: la copia declara y emite Latin-1, con `&` escapado."""
+    config = tmp_path / "config-latin1.xml"
+    config.write_bytes((
+        '<?xml version="1.0" encoding="ISO-8859-1"?>\n'
+        '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\n'
+        '<config>\n'
+        '  <module name="global">\n'
+        '    <param name="descripcion" value="café &amp; té"/>\n'
+        '  </module>\n'
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n').encode("iso-8859-1"))
+    original = config.read_bytes()
+    output = str(tmp_path / "salida café & más")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        data = Path(patched).read_bytes()
+        assert b'encoding="ISO-8859-1"' in data
+        assert "café".encode("iso-8859-1") in data
+        assert b"caf\xc3\xa9" not in data  # no se cuela UTF-8 bajo la declaración
+        assert "café &amp; té".encode("iso-8859-1") in data
+        assert "salida café &amp; más".encode("iso-8859-1") in data
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_preserva_eol_crlf(tmp_path):
+    """Config CRLF: la copia conserva CRLF y no mezcla LF/CR sueltos."""
+    config = tmp_path / "config-crlf.xml"
+    config.write_bytes((
+        '<?xml version="1.0" encoding="UTF-8"?>\r\n'
+        '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\r\n'
+        '<config>\r\n'
+        '  <module name="global">\r\n'
+        '    <param name="numberOfThreads" value="2"/>\r\n'
+        '  </module>\r\n'
+        '  <module name="controler">\r\n'
+        '    <param name="outputDirectory" value="/viejo"/>\r\n'
+        '  </module>\r\n'
+        '</config>\r\n').encode("utf-8"))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        data = Path(patched).read_bytes()
+        assert b"\r\n" in data
+        bare = data.replace(b"\r\n", b"")
+        assert b"\n" not in bare and b"\r" not in bare
+        from matsimkit.io.xmlmini import parse_file
+
+        assert parse_file(patched).eol == "crlf"
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == output
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_fixture_scenario_min_e2e_sin_java(paths):
+    """E2E sin Java: fixture F1 (sin controler) → temp → argv del Controler."""
+    fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
+    fixture_bytes = fixture.read_bytes()
+    config = Path(paths["config"])
+    config.write_bytes(fixture_bytes)
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), paths["output"])
+    assert ok is True, message
+    try:
+        assert _config_doc(patched).param(
+            "controller", "outputDirectory") == paths["output"]
+        command = run_logic.build_command(
+            paths["java"], paths["jar"], run_logic.DEFAULT_MAIN_CLASS, 8,
+            patched, paths["output"])
+        assert command == [
+            os.path.abspath(paths["java"]),
+            "-Xmx8g",
+            "-cp",
+            os.path.abspath(paths["jar"]),
+            run_logic.DEFAULT_MAIN_CLASS,
+            patched,
+        ]
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == fixture_bytes
+    assert fixture.read_bytes() == fixture_bytes  # tests/ nunca se escribe
+
+
+# ------------------------------------------- compatibilidad del config (F3.1)
+
+COMPAT_CONFIG = (
+    '<config>\n'
+    '  <module name="global">\n'
+    '    <param name="numberOfThreads" value="2"/>\n'
+    '  </module>\n'
+    '{body}'
+    '</config>\n')
+
+
+def _write_compat_config(directory, body):
+    """config.xml con DOCTYPE real y un cuerpo de módulos dado."""
+    path = Path(directory) / "config.xml"
+    path.write_text(CONFIG_HEAD + COMPAT_CONFIG.format(body=body),
+                    encoding="utf-8")
+    return path
+
+
+def test_compat_fix_config_renombra_controler(tmp_path):
+    """(a)(f)(g) `controler` → `controller`; cambios reportados; original intacto."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == ["módulo 'controler' renombrado a 'controller'"]
+        doc = _config_doc(patched)
+        assert doc.param("controller", "outputDirectory") == "/viejo"
+        assert doc.param("controler", "outputDirectory") is None
+        assert "controler" not in doc.modules
+        assert "1 cambio(s) de compatibilidad" in message
+        # post-verificación del temp FINAL (compat + outputDirectory inyectado)
+        ok, message, final = run_logic.inject_output_dir(
+            patched, str(tmp_path / "out"), source_is_temp=True)
+        assert ok is True, message
+        assert final == patched
+        assert _config_doc(final).param(
+            "controller", "outputDirectory") == str(tmp_path / "out")
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_fusiona_controler_y_controller(tmp_path):
+    """(b) Coexisten: se fusionan params sin pisar los del `controller`."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/legacy"/>\n'
+        '    <param name="firstIteration" value="0"/>\n'
+        '  </module>\n'
+        '  <module name="controller">\n'
+        '    <param name="outputDirectory" value="/modern"/>\n'
+        '    <param name="lastIteration" value="10"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert len(changes) == 1 and "fusionado en 'controller'" in changes[0]
+        doc = _config_doc(patched)
+        assert "controler" not in doc.modules
+        assert doc.param("controller", "outputDirectory") == "/modern"  # gana el moderno
+        assert doc.param("controller", "lastIteration") == "10"
+        assert doc.param("controller", "firstIteration") == "0"  # del legacy
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_sin_modulo_crea_controller(tmp_path):
+    """(c) Sin módulo del Controler: no hay fixes y la inyección crea `controller`."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car"/>\n'
+        '  </module>\n'))
+    ok, message, changes, compat_path = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    assert changes == []
+    assert "sin cambios de compatibilidad" in message
+    try:
+        ok, message, patched = run_logic.inject_output_dir(
+            compat_path, str(tmp_path / "out"), source_is_temp=True)
+        assert ok is True, message
+        assert patched == compat_path  # un solo temporal
+        doc = _config_doc(patched)
+        assert doc.param("controller", "outputDirectory") == str(tmp_path / "out")
+        assert list(tmp_path.glob("config-*.xml")) == [Path(patched)]
+    finally:
+        os.remove(compat_path)
+
+
+def test_compat_fix_config_deduplica_defaults_teleportados(tmp_path):
+    """(d)(f) `ride` es teleportado por defecto: sale de networkModes."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == ["eliminado 'ride' de routing.networkModes "
+                           "(ya en teleportation)"]
+        doc = _config_doc(patched)
+        assert doc.param("routing", "networkModes") == "car"
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_ignora_teleportation_teleported_modes(tmp_path):
+    """`teleportation.teleportedModes` no lo interpreta MATSim: no deduplica."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,car_passenger"/>\n'
+        '    <param name="clearDefaultTeleportedModeParams" value="true"/>\n'
+        '  </module>\n'
+        '  <module name="teleportation">\n'
+        '    <param name="teleportedModes" value="car_passenger"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == []
+        doc = _config_doc(patched)
+        assert doc.param("routing", "networkModes") == "car,car_passenger"
+        # el módulo desconocido se conserva tal cual (MATSim lo ignora)
+        assert doc.param("teleportation", "teleportedModes") == "car_passenger"
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_deduplica_params_legacy(tmp_path):
+    """`addParam` legacy registra el modo: `teleportedModeSpeed_<modo>` y nombres fijos."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,air"/>\n'
+        '    <param name="teleportedModeSpeed_air" value="10"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == ["eliminado 'air' de routing.networkModes "
+                           "(ya en teleportation)"]
+        doc = _config_doc(patched)
+        assert doc.param("routing", "networkModes") == "car"
+        # el param legacy se conserva: MATSim lo usa para teleportar `air`
+        assert doc.param("routing", "teleportedModeSpeed_air") == "10"
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,walk"/>\n'
+        '    <param name="walkSpeed" value="1.2"/>\n'
+        '  </module>\n'))
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == ["eliminado 'walk' de routing.networkModes "
+                           "(ya en teleportation)"]
+        assert _config_doc(patched).param("routing", "networkModes") == "car"
+    finally:
+        os.remove(patched)
+
+
+def test_compat_fix_config_default_car_falla_cerrado(tmp_path):
+    """Borrar networkModes no puede reintroducir un `car` teleportado."""
+    first = tmp_path / "psets"
+    first.mkdir()
+    config = _write_compat_config(first, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="ride"/>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="ride"/>\n'
+        '      <param name="teleportedModeSpeed" value="5"/>\n'
+        '    </parameterset>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="car"/>\n'
+        '      <param name="teleportedModeSpeed" value="10"/>\n'
+        '    </parameterset>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is False and patched is None and changes == []
+    assert "default 'car'" in message and "checkConsistency" in message
+    assert list(first.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+    second = tmp_path / "sin_param"
+    second.mkdir()
+    config = _write_compat_config(second, (
+        '  <module name="routing">\n'
+        '    <param name="teleportedModeSpeed_car" value="10"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is False and patched is None and changes == []
+    assert "no declara networkModes" in message and "teleportado" in message
+    assert list(second.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_controler_param_duplicado(tmp_path):
+    """Un param repetido dentro del `controler` legacy es ambiguo: error."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/uno"/>\n'
+        '    <param name="outputDirectory" value="/dos"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is False and patched is None and changes == []
+    assert "repite el param" in message and "outputDirectory" in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_modo_solo_en_network_modes(tmp_path):
+    """(e) Un modo que solo está en networkModes no se toca."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,bus"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        assert changes == []
+        assert _config_doc(patched).param("routing", "networkModes") == "car,bus"
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_network_modes_vacio_elimina_param(tmp_path):
+    """Si todos los modos eran teleportados, el param se elimina (default car)."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="ride,pt"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+
+    ok, message, changes, patched = run_logic.compat_fix_config(str(config))
+    assert ok is True, message
+    try:
+        doc = _config_doc(patched)
+        assert doc.param("routing", "networkModes") is None
+        assert len(changes) == 3  # ride, pt y el aviso del param eliminado
+        assert any("quedó sin modos" in change for change in changes)
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_compat_antes_de_inyectar(tmp_path):
+    """El temp final no trae `controler` ni modos duplicados, sí outputDirectory."""
+    config = _write_compat_config(tmp_path, (
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '  </module>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(str(config), output)
+    assert ok is True, message
+    try:
+        doc = _config_doc(patched)
+        assert "controler" not in doc.modules
+        assert doc.param("controller", "outputDirectory") == output
+        assert doc.param("routing", "networkModes") == "car"
+        assert "+2 fixes de compatibilidad" in message
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_compat_fix_config_politica_no_soportada(tmp_path):
+    config = _write_compat_config(tmp_path, '<module name="routing"/>\n')
+    ok, message, changes, patched = run_logic.compat_fix_config(
+        str(config), winner="network")
+    assert ok is False and patched is None and changes == []
+    assert "no soportada" in message and "'teleportation'" in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+
+
+# --------------------------------------------------------------- settings
+
+
+def test_toolchain_settings_roundtrip():
+    settings = FakeSettings()
+    config = RunConfig(java="C:/java.exe", jar="C:/matsim.jar",
+                       mainclass="mi.Runner", memory_gb=16)
+    run_logic.save_toolchain(settings, config)
+
+    assert settings.values[run_logic.KEY_JAVA] == "C:/java.exe"
+    assert settings.values[run_logic.KEY_JAR] == "C:/matsim.jar"
+    assert settings.values[run_logic.KEY_MAIN_CLASS] == "mi.Runner"
+    assert settings.values[run_logic.KEY_MEMORY_GB] == 16
+
+    loaded = run_logic.load_toolchain(settings)
+    assert loaded == config
+
+
+def test_toolchain_settings_defaults():
+    loaded = run_logic.load_toolchain(FakeSettings())
+    assert loaded.mainclass == run_logic.DEFAULT_MAIN_CLASS
+    assert loaded.memory_gb == run_logic.DEFAULT_MEMORY_GB
+    assert loaded.java == "" and loaded.jar == ""
+
+
+def test_toolchain_settings_memoria_invalida_cae_al_default():
+    settings = FakeSettings({run_logic.KEY_MEMORY_GB: "no-numero"})
+    # `value(..., type=int)` del doble lanza ValueError: se usa el default.
+    assert run_logic.load_toolchain(settings).memory_gb == run_logic.DEFAULT_MEMORY_GB
+
+
+def test_toolchain_settings_memoria_se_acota_al_rango():
+    """Un valor corrupto del perfil no llega al resumen ni a build_command."""
+    low = FakeSettings({run_logic.KEY_MEMORY_GB: 0})
+    assert run_logic.load_toolchain(low).memory_gb == run_logic.MEMORY_MIN_GB
+    high = FakeSettings({run_logic.KEY_MEMORY_GB: 100})
+    assert run_logic.load_toolchain(high).memory_gb == run_logic.MEMORY_MAX_GB
+    ok = FakeSettings({run_logic.KEY_MEMORY_GB: 16})
+    assert run_logic.load_toolchain(ok).memory_gb == 16
+
+
+def test_run_paths_priorizan_lo_guardado(tmp_path):
+    saved = tmp_path / "otro.xml"
+    saved.write_text("<config/>", encoding="utf-8")
+    settings = FakeSettings({
+        run_logic.KEY_RUN_CONFIG: str(saved),
+        run_logic.KEY_RUN_OUTPUT: str(tmp_path / "salida"),
+        run_logic.KEY_EXPORT_OUT_DIR: str(tmp_path / "export"),
+    })
+    assert run_logic.load_run_paths(settings) == (
+        str(saved), str(tmp_path / "salida"))
+
+
+def test_run_paths_sugieren_el_export(tmp_path):
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    config = export_dir / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+    settings = FakeSettings({run_logic.KEY_EXPORT_OUT_DIR: str(export_dir)})
+
+    assert run_logic.load_run_paths(settings) == (str(config), str(export_dir))
+
+    empty = FakeSettings({run_logic.KEY_EXPORT_OUT_DIR: str(tmp_path / "vacio")})
+    assert run_logic.load_run_paths(empty) == ("", "")
+
+
+def test_save_run_paths():
+    settings = FakeSettings()
+    run_logic.save_run_paths(settings, "C:/config.xml", "C:/out")
+    assert settings.values[run_logic.KEY_RUN_CONFIG] == "C:/config.xml"
+    assert settings.values[run_logic.KEY_RUN_OUTPUT] == "C:/out"
+
+
+# ---------------------------------------------------------- java -version
+
+
+def test_java_version_summary():
+    output = ("openjdk version \"17.0.10\" 2024-01-16\n"
+              "OpenJDK Runtime Environment (build 17.0.10+7)\n")
+    assert run_logic.java_version_summary(output) == (
+        'openjdk version "17.0.10" 2024-01-16')
+    assert run_logic.java_version_summary("") == run_logic.JAVA_OUTPUT_FALLBACK
+    assert run_logic.java_version_summary("texto sin pistas") == (
+        "texto sin pistas")
+
+
+def test_java_version_summary_prioriza_la_linea_de_version():
+    """El ruido de JAVA_TOOL_OPTIONS no eclipsa la línea con `version`."""
+    output = ("Picked up JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8\n"
+              "openjdk version \"17.0.10\" 2024-01-16\n")
+    assert run_logic.java_version_summary(output) == (
+        'openjdk version "17.0.10" 2024-01-16')
+    # Sin línea de versión se mantienen las heurísticas antiguas.
+    assert run_logic.java_version_summary("OpenJDK Runtime Environment") == (
+        "OpenJDK Runtime Environment")
+
+
+# --------------------------------------------------- clasificación del final
+
+
+def test_classify_run_end_exito():
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=True, exit_code=0, duration_s=12.34)
+    assert (outcome.kind, outcome.level) == ("ok", "success")
+    assert "12.3 s" in outcome.message and "exit code 0" in outcome.message
+
+
+def test_classify_run_end_fallo_usa_el_mensaje_del_task():
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=1,
+        error_msg="MATSim terminó con exit code 1 (crash) en 3.0 s.")
+    assert (outcome.kind, outcome.level) == ("failed", "critical")
+    assert outcome.message == "MATSim terminó con exit code 1 (crash) en 3.0 s."
+    vacio = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=1)
+    assert vacio.message == "La simulación falló."
+
+
+def test_classify_run_end_cancelada_en_cola_es_cancelacion():
+    """`finished_ok is None` (Queued y cancelada antes de correr) no es fallo."""
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=None, exit_code=None, duration_s=0.0)
+    assert outcome.kind == "cancelled"
+    assert outcome.level == "warning"
+    assert "no llegó a arrancar" in outcome.message
+
+
+def test_classify_run_end_cancelacion_con_huerfano_es_critica_con_pid():
+    outcome = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=None, orphan_pid=4321,
+        kill_failed=True, duration_s=2.0)
+    assert outcome.kind == "cancelled"
+    assert outcome.level == "critical"
+    assert "4321" in outcome.message and "NO se pudo confirmar" in outcome.message
+
+
+def test_classify_run_end_kill_no_confirmado_es_aviso():
+    outcome = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=None, orphan_pid=99,
+        kill_failed=True, duration_s=1.0)
+    assert outcome.level == "critical"  # hay pid: no se puede silenciar
+
+    sin_pid = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=None,
+        kill_failed=True, duration_s=1.0)
+    assert sin_pid.level == "warning"
+    assert "no confirmó" in sin_pid.message
+
+
+def test_classify_run_end_solo_afirma_arbol_en_windows():
+    windows = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=None, duration_s=1.0,
+        windows=True)
+    posix = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=None, duration_s=1.0,
+        windows=False)
+    assert "árbol de procesos terminado" in windows.message
+    assert "árbol" not in posix.message
+    assert "hijos de la JVM" in posix.message
+
+
+# --------------------------------------------------------------- kill tree
+
+
+def test_kill_process_tree_pid_invalido():
+    assert run_logic.kill_process_tree(0)[0] is False
+    assert run_logic.kill_process_tree(-5)[0] is False
+    assert run_logic.kill_process_tree("x")[0] is False
+
+
+def test_kill_process_tree_pid_muerto_es_exito():
+    """Un proceso ya terminado no es un fallo: el objetivo (no vivo) se cumple.
+
+    El hijo NO se reapea (`wait()`) antes del kill: sigue siendo nuestro y sin
+    reapear (zombie en POSIX, handle abierto en Windows), así que el pid no
+    puede reciclarse y el test no mata un proceso ajeno en una máquina
+    ocupada. En Linux cubre además la detección de zombie de `_pid_alive`.
+    """
+    if os.name != "nt" and not os.path.isdir("/proc"):
+        pytest.skip("sin /proc no se distingue un zombie de un proceso vivo")
+    child = subprocess.Popen([sys.executable, "-c", "pass"],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    try:
+        assert _wait_until(lambda: not run_logic._pid_alive(child.pid),
+                           timeout=10.0), "el hijo de prueba no terminó"
+        ok, detail = run_logic.kill_process_tree(child.pid)
+        assert ok is True, detail
+    finally:
+        child.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGKILL: solo POSIX")
+def test_kill_process_tree_posix_mata_el_proceso_directo():
+    """POSIX: SIGKILL al pid y confirmación sin confundir el zombie.
+
+    Contrato F3: fuera de Windows solo muere el proceso directo (no existe
+    `taskkill /T`); la confirmación final la da `QProcess.waitForFinished`.
+    """
+    child = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(60)"])
+    try:
+        assert _wait_until(lambda: run_logic._pid_alive(child.pid), timeout=5.0)
+        ok, detail = run_logic.kill_process_tree(child.pid)
+        assert ok is True, detail
+        child.wait(timeout=5)
+        assert child.returncode is not None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return predicate()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="taskkill /T /F: solo Windows")
+def test_kill_process_tree_mata_hijo_y_nieto(tmp_path):
+    """Padre → nieto real; `taskkill /T /F` debe terminar a ambos."""
+    pid_file = tmp_path / "nieto.pid"
+    grandchild = (
+        "import os,time;"
+        f"open(r'{pid_file}','w').write(str(os.getpid()));"
+        "time.sleep(60)")
+    parent = (
+        "import subprocess,sys,time;"
+        f"subprocess.Popen([sys.executable,'-c',{grandchild!r}]);"
+        "time.sleep(60)")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [sys.executable, "-c", parent], stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, creationflags=flags)
+    grandchild_pid = 0
+    try:
+        assert _wait_until(pid_file.exists, timeout=10.0), "el nieto no arrancó"
+        # El archivo puede existir antes de que el nieto escriba el pid: se
+        # reintenta la lectura en vez de hacer `int("")`.
+        assert _wait_until(
+            lambda: pid_file.read_text(encoding="utf-8").strip().isdigit(),
+            timeout=10.0), "el nieto no escribió su pid"
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        assert run_logic._pid_alive(proc.pid)
+        assert run_logic._pid_alive(grandchild_pid)
+
+        ok, detail = run_logic.kill_process_tree(proc.pid, timeout=10)
+        assert ok is True, detail
+
+        assert _wait_until(lambda: proc.poll() is not None, timeout=5.0), detail
+        assert _wait_until(
+            lambda: not run_logic._pid_alive(grandchild_pid),
+            timeout=5.0), f"el nieto {grandchild_pid} sobrevivió: {detail}"
+    finally:
+        run_logic.kill_process_tree(proc.pid)
+        if grandchild_pid:
+            run_logic.kill_process_tree(grandchild_pid)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

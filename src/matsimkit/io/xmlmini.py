@@ -298,8 +298,31 @@ def serialize_doc(tree: MiniTree) -> bytes:
     CRLF/CR a LF al leer y descarta el Misc final, así que aquí se restituyen
     sobre la salida ya escapada. Las entidades ``&#10;``/``&#13;`` de los
     atributos no se ven afectadas (son ASCII, no saltos literales).
+
+    El cuerpo recorre todos los hijos del contenedor virtual ``tree.root``: los
+    comentarios del prólogo (antes de la raíz) y de la cola (después) que
+    `parse_stream` cuelga ahí, además del elemento raíz, cada uno con su tail.
+    Así un config con cabecera ``<!-- ... -->`` la conserva (R1).
+
+    Fuera del elemento raíz expat no entrega el whitespace (Misc) a ningún
+    handler, así que un comentario de prólogo sin tail se separa con un salto
+    de línea restituido: es el formato de los configs de MATSim y produce bytes
+    idénticos al original en ese caso.
     """
-    body = _serialize_elem(tree.root_elem) + _serialize_tail(tree.root_elem.tail)
+    if not any(isinstance(c, MNode) for c in tree.root.children):
+        raise ParseError("documento sin elemento raíz")
+    parts: list[str] = []
+    last = len(tree.root.children) - 1
+    for index, child in enumerate(tree.root.children):
+        if isinstance(child, MComment):
+            parts.append(f"<!--{child.data}-->")
+            tail = _serialize_tail(child.tail)
+            if not tail and index < last:
+                tail = "\n"
+            parts.append(tail)
+        else:
+            parts.append(_serialize_elem(child) + _serialize_tail(child.tail))
+    body = "".join(parts)
     encoding = tree.encoding or "UTF-8"
     try:
         body.encode(encoding)

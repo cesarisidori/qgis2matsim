@@ -17,7 +17,50 @@ MISSING_DEPENDENCY_MSG = (
     "Instálalo con: python-qgis.bat -m pip install -e <ruta-del-repo>"
 )
 
+#: CRS de la llamada trivial del warm-up (Lambert-93, el de los escenarios FR).
+WARMUP_CRS = "EPSG:2154"
+
 _SPATIAL_TABLES = ("mk_facilities", "mk_links", "mk_nodes", "mk_stops")
+
+
+def warmup_pyproj() -> str | None:
+    """Inicializa PROJ/pyproj en el hilo que llama (debe ser el hilo GUI).
+
+    PROJ no es thread-safe en QGIS: el contexto y la carga perezosa de
+    ``proj.db`` se inicializan en el primer uso, y si ese primer uso ocurre a
+    la vez en el hilo de un ``QgsTask`` y en la GUI se produce un
+    ``access violation`` dentro de pyproj. Llamar a esta función desde
+    ``initGui()`` deja PROJ inicializado en el hilo principal antes de que
+    cualquier task (import/export/validación/ejecución) pueda ejecutar la
+    regla CRS-002; el lock ``matsimkit.crs._PYPROJ_LOCK`` serializa después
+    las llamadas que llegan desde otros hilos.
+
+    ``epsg_of("EPSG:2154")`` no sirve para el warm-up: resuelve los códigos
+    EPSG directos con ``parse_epsg`` y nunca toca pyproj. Por eso se fuerza
+    una construcción real de ``CRS`` con ``to_wkt``.
+
+    No se toca ``pyproj.datadir.set_data_dir()``: el PROJ de QGIS ya tiene su
+    propio data dir y cambiarlo globalmente puede romper las transformaciones
+    del resto de QGIS. Si pyproj no encuentra ``proj.db``, el fallo se
+    reporta como aviso y el plugin sigue cargando.
+
+    Returns:
+        ``None`` si pyproj está inicializado o no está disponible (el plugin
+        funciona sin él); un mensaje de aviso si la inicialización falló.
+    """
+    try:
+        from matsimkit.crs import get_backend
+    except ImportError:
+        return None  # matsimkit sin pyproj: no hay nada que calentar
+    try:
+        backend = get_backend()
+        if backend is None:
+            return None
+        backend.to_wkt(WARMUP_CRS)
+    except Exception as exc:  # noqa: BLE001 - nunca debe impedir cargar el plugin
+        return (f"pyproj no se pudo inicializar en el hilo principal "
+                f"({type(exc).__name__}: {exc}); las reglas de CRS pueden fallar.")
+    return None
 
 
 def gpkg_spatial_layers(gpkg_path: str) -> tuple[str, ...]:

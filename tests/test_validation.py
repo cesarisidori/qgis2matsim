@@ -107,8 +107,10 @@ def test_pop005_union_modos_red_y_config(clean_ctx):
     sc, ctx = clean_ctx
     from matsimkit.validation.rules import _valid_modes
 
-    # red: car,pt (l2) + car (l1/l3); config routing.networkModes: car,ride
-    assert _valid_modes(ctx) == {"car", "pt", "ride"}
+    # red: car,pt (l2) + car (l1/l3); config routing.networkModes: car
+    # (antes "car,ride": `ride` es un modo teleportado por defecto de
+    # RoutingConfigGroup y checkConsistency lo rechaza; CFG-005 lo detecta)
+    assert _valid_modes(ctx) == {"car", "pt"}
 
 
 def test_pt002_conectividad(clean_ctx, corrupt_ctx):
@@ -486,3 +488,223 @@ def test_pop003_coordenadas_no_finitas_cuentan_como_ausentes(tmp_path):
     sc = Scenario.load(str(src), crs="EPSG:2154")
     findings = run_rules(ValidationCtx(sc), rule_ids=["POP-003"])
     assert [f.entity_id for f in findings] == ["p-bad"]
+
+
+# ------------------------------------------------- CFG-004/005 (MATSim ≥2025)
+
+def _config_scenario(tmp_path, body, name):
+    """Escenario mínimo con solo `config.xml` (basta para CFG-00x)."""
+    src = tmp_path / name
+    src.mkdir()
+    (src / "config.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\n'
+        f"<config>\n{body}\n</config>\n", encoding="utf-8")
+    return Scenario.load(str(src))
+
+
+def test_cfg004_controler_deprecado(tmp_path):
+    """`controler` es alias deprecado de `controller` (ConfigAliases.java:28)."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="controler">\n'
+        '    <param name="outputDirectory" value="out"/>\n'
+        '  </module>'), "controler")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-004"])
+    assert [f.severity for f in findings] == ["warn"]
+    assert findings[0].entity_id == "controler"
+    assert "deprecado" in findings[0].message and "controller" in findings[0].message
+
+    sc_ok = _config_scenario(tmp_path, (
+        '  <module name="controller">\n'
+        '    <param name="outputDirectory" value="out"/>\n'
+        '  </module>'), "controller")
+    assert run_rules(ValidationCtx(sc_ok), rule_ids=["CFG-004"]) == []
+
+
+def test_cfg005_defaults_teleportados(tmp_path):
+    """Sin parametersets, `ride` es teleportado por defecto ⇒ no puede ir en red."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '  </module>'), "dup_default")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-005"])
+    assert len(findings) == 1
+    assert findings[0].entity_id == "routing"
+    assert "modo 'ride'" in findings[0].message
+    assert "routing.networkModes" in findings[0].message
+
+    sc_ok = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car"/>\n'
+        '  </module>'), "sin_dup")
+    assert run_rules(ValidationCtx(sc_ok), rule_ids=["CFG-005"]) == []
+
+
+def test_cfg005_parametersets_sustituyen_los_defaults(tmp_path):
+    """El primer teleportedModeParameters explícito limpia los defaults."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="walk"/>\n'
+        '    </parameterset>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="bike"/>\n'
+        '    </parameterset>\n'
+        '  </module>'), "psets_ok")
+    assert run_rules(ValidationCtx(sc), rule_ids=["CFG-005"]) == []
+
+    sc_dup = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="ride"/>\n'
+        '    </parameterset>\n'
+        '  </module>'), "psets_dup")
+    findings = run_rules(ValidationCtx(sc_dup), rule_ids=["CFG-005"])
+    assert [f.entity_id for f in findings] == ["routing"]
+    assert "modo 'ride'" in findings[0].message
+
+
+def test_cfg005_params_legacy_registran_modos(tmp_path):
+    """`RoutingConfigGroup.addParam` registra modos teleportados desde params."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,air"/>\n'
+        '    <param name="teleportedModeSpeed_air" value="10"/>\n'
+        '  </module>'), "legacy_speed")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-005"])
+    assert len(findings) == 1
+    assert findings[0].entity_id == "routing"
+    assert "modo 'air'" in findings[0].message
+    assert "teleportation (defaults o teleportedModeParameters)" in findings[0].message
+
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,walk,bike,pt,undefined"/>\n'
+        '    <param name="walkSpeed" value="1.2"/>\n'
+        '    <param name="bikeSpeed" value="4"/>\n'
+        '    <param name="ptSpeedFactor" value="2"/>\n'
+        '    <param name="undefinedModeSpeed" value="13"/>\n'
+        '  </module>'), "legacy_names")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-005"])
+    assert [f.message.split("'")[1] for f in findings] == [
+        "walk", "bike", "pt", "undefined"]
+
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '    <param name="teleportedModeFreespeedFactor_ride" value="1.0"/>\n'
+        '  </module>'), "legacy_factor")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-005"])
+    assert [f.message.split("'")[1] for f in findings] == ["ride"]
+
+    # `value="null"` conserva los defaults (cortocircuito de addParam): `air`
+    # no llega a registrarse y los defaults tampoco tocan `car`.
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,air"/>\n'
+        '    <param name="teleportedModeSpeed_air" value="null"/>\n'
+        '  </module>'), "legacy_null")
+    assert run_rules(ValidationCtx(sc), rule_ids=["CFG-005"]) == []
+
+
+def test_cfg005_network_modes_default_car(tmp_path):
+    """El default de MATSim es `{car}`: un `car` teleportado sin param viola."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="teleportedModeSpeed_car" value="10"/>\n'
+        '  </module>'), "car_default")
+    findings = run_rules(ValidationCtx(sc), rule_ids=["CFG-005"])
+    assert len(findings) == 1
+    assert findings[0].entity_id == "routing"
+    assert "modo 'car'" in findings[0].message
+    assert "routing.networkModes (default de MATSim)" in findings[0].message
+
+    # `networkModes` presente y vacío es el conjunto VACÍO, no el default.
+    sc_ok = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value=""/>\n'
+        '    <param name="teleportedModeSpeed_car" value="10"/>\n'
+        '  </module>'), "car_empty")
+    assert run_rules(ValidationCtx(sc_ok), rule_ids=["CFG-005"]) == []
+
+
+def test_cfg005_ignora_modulo_teleportation(tmp_path):
+    """`teleportation.teleportedModes` no existe en MATSim: no crea modos."""
+    sc = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,car_passenger"/>\n'
+        '    <param name="clearDefaultTeleportedModeParams" value="true"/>\n'
+        '  </module>\n'
+        '  <module name="teleportation">\n'
+        '    <param name="teleportedModes" value="car_passenger"/>\n'
+        '  </module>'), "teleportation_ignorado")
+    assert run_rules(ValidationCtx(sc), rule_ids=["CFG-005"]) == []
+
+    # Severidad vía ctx con una violación real (param legacy).
+    sc_dup = _config_scenario(tmp_path, (
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,walk"/>\n'
+        '    <param name="walkSpeed" value="1.2"/>\n'
+        '  </module>'), "severidad_legacy")
+    overrides = {"CFG-005": {"severity": "error"}}
+    findings = run_rules(ValidationCtx(sc_dup, overrides), rule_ids=["CFG-005"])
+    assert [f.severity for f in findings] == ["error"]
+
+
+def test_pop005_union_incluye_modo_solo_de_config(tmp_path):
+    """Un modo que solo vive en `routing.networkModes` entra en la unión POP-005.
+
+    `ride` no está en la red y NO es teleportado (un parameterset explícito
+    limpia los defaults), así que su única fuente es el config: si POP-005
+    ignorara `networkModes`, el leg `ride` se reportaría.
+    """
+    from matsimkit.validation.rules import _valid_modes
+
+    src = tmp_path / "config_only"
+    src.mkdir()
+    (src / "config.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">\n'
+        '<config>\n'
+        '  <module name="routing">\n'
+        '    <param name="networkModes" value="car,ride"/>\n'
+        '    <parameterset type="teleportedModeParameters">\n'
+        '      <param name="mode" value="walk"/>\n'
+        '      <param name="teleportedModeSpeed" value="1.2"/>\n'
+        '    </parameterset>\n'
+        '  </module>\n'
+        '</config>\n', encoding="utf-8")
+    (src / "network.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">\n'
+        '<network name="config-only">\n'
+        '  <nodes>\n'
+        '    <node id="a" x="0.0" y="0.0"/>\n'
+        '    <node id="b" x="10.0" y="0.0"/>\n'
+        '  </nodes>\n'
+        '  <links>\n'
+        '    <link id="l1" from="a" to="b" length="100.0" freespeed="10.0"'
+        ' capacity="1000" permlanes="1" modes="car"/>\n'
+        '  </links>\n'
+        '</network>\n', encoding="utf-8")
+    (src / "population.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">\n'
+        '<population>\n'
+        '  <person id="p1">\n'
+        '    <plan selected="yes">\n'
+        '      <activity type="home" x="0.0" y="0.0" link="l1"/>\n'
+        '      <leg mode="ride"/>\n'
+        '      <activity type="work" x="10.0" y="0.0" link="l1"/>\n'
+        '    </plan>\n'
+        '  </person>\n'
+        '</population>\n', encoding="utf-8")
+    sc = Scenario.load(str(src), crs="EPSG:2154")
+    ctx = ValidationCtx(sc)
+    assert _valid_modes(ctx) == {"car", "ride"}
+    assert run_rules(ctx, rule_ids=["POP-005"]) == []
+    # `ride` en networkModes no es un duplicado de teleportación: el
+    # parameterset explícito limpió los defaults.
+    assert run_rules(ctx, rule_ids=["CFG-005"]) == []

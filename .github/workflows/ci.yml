@@ -53,3 +53,7 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: pytest lógica del plugin
         run: python -m pytest -q plugin_tests
+      - name: Empaquetar plugin (ZIP determinista)
+        run: python scripts/package_plugin.py
+      - name: Verificar ZIP del plugin
+        run: python scripts/package_plugin.py --check

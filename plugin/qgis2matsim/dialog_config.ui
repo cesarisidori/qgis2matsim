@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ConfigDialog</class>
+ <widget class="QDialog" name="ConfigDialog">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>620</width>
+    <height>330</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Configuración del motor MATSim</string>
+  </property>
+  <property name="modal">
+   <bool>true</bool>
+  </property>
+  <layout class="QVBoxLayout" name="mainLayout">
+   <item>
+    <widget class="QLabel" name="introLabel">
+     <property name="text">
+      <string>Indica el Java, el JAR con el runner y la memoria de la JVM. La configuración se guarda en el perfil de QGIS y la reutiliza la ejecución de la simulación.</string>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <layout class="QFormLayout" name="formLayout">
+     <item row="0" column="0">
+      <widget class="QLabel" name="javaLabel">
+       <property name="text">
+        <string>Ejecutable Java</string>
+       </property>
+       <property name="buddy">
+        <cstring>javaWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="0" column="1">
+      <widget class="QgsFileWidget" name="javaWidget">
+       <property name="toolTip">
+        <string>Ruta de java.exe (Windows) o java (Linux/macOS). «Comprobar» ejecuta java -version para verificar que arranca.</string>
+       </property>
+       <property name="filter">
+        <string>Java (java.exe java);;Todos los archivos (*)</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::GetFile</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="0">
+      <widget class="QLabel" name="jarLabel">
+       <property name="text">
+        <string>JAR del motor</string>
+       </property>
+       <property name="buddy">
+        <cstring>jarWidget</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="1" column="1">
+      <widget class="QgsFileWidget" name="jarWidget">
+       <property name="toolTip">
+        <string>JAR que contiene el runner (matsim.jar o el contenedor de eqasim), usado con -cp.</string>
+       </property>
+       <property name="filter">
+        <string>MATSim (*.jar);;Todos los archivos (*)</string>
+       </property>
+       <property name="storageMode">
+        <enum>QgsFileWidget::GetFile</enum>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="0">
+      <widget class="QLabel" name="mainClassLabel">
+       <property name="text">
+        <string>Clase runner</string>
+       </property>
+       <property name="buddy">
+        <cstring>mainClassEdit</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="2" column="1">
+      <widget class="QLineEdit" name="mainClassEdit">
+       <property name="toolTip">
+        <string>Clase principal del JAR. El valor por defecto es el Controler de MATSim; eqasim usa su propio launcher: edítalo si tu JAR lo requiere.</string>
+       </property>
+       <property name="text">
+        <string>org.matsim.core.controler.Controler</string>
+       </property>
+      </widget>
+     </item>
+     <item row="3" column="0">
+      <widget class="QLabel" name="memoryLabel">
+       <property name="text">
+        <string>Memoria de la JVM</string>
+       </property>
+       <property name="buddy">
+        <cstring>memorySpin</cstring>
+       </property>
+      </widget>
+     </item>
+     <item row="3" column="1">
+      <widget class="QSpinBox" name="memorySpin">
+       <property name="toolTip">
+        <string>Se pasa como -Xmx&lt;n&gt;g. El mínimo es 1 GB; 64 GB es el máximo del formulario.</string>
+       </property>
+       <property name="minimum">
+        <number>1</number>
+       </property>
+       <property name="maximum">
+        <number>64</number>
+       </property>
+       <property name="value">
+        <number>8</number>
+       </property>
+       <property name="suffix">
+        <string> GB</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="checkLayout">
+     <item>
+      <widget class="QPushButton" name="checkButton">
+       <property name="toolTip">
+        <string>Ejecuta java -version en segundo plano (timeout de 5 s) y muestra la versión o el error.</string>
+       </property>
+       <property name="text">
+        <string>Comprobar</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="checkLabel">
+       <property name="visible">
+        <bool>false</bool>
+       </property>
+       <property name="wordWrap">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="errorLabel">
+     <property name="visible">
+      <bool>false</bool>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+    </widget>
+   </item>
+   <item>
+    <widget class="QDialogButtonBox" name="buttonBox">
+     <property name="standardButtons">
+      <set>QDialogButtonBox::Cancel|QDialogButtonBox::Ok</set>
+     </property>
+    </widget>
+   </item>
+  </layout>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>QgsFileWidget</class>
+   <extends>QWidget</extends>
+   <header>qgis.gui</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

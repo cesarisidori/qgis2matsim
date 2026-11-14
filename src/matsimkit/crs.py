@@ -4,10 +4,27 @@ El core define `CrsBackend`; CLI usa el backend pyproj (opcional) y el
 qgis_adapter (F2) inyectará QgsCoordinateTransform. Sin backend disponible,
 `get_backend()` devuelve None y las operaciones que requieren CRS fallan con
 mensaje claro; `doctor` reporta el estado.
+
+Thread-safety
+-------------
+`_PYPROJ_LOCK` serializa **todas** las llamadas a pyproj porque PROJ no es
+thread-safe en QGIS: el contexto de PROJ y la carga perezosa de ``proj.db``
+se inicializan desde el hilo que hace la primera llamada, y dos hilos que
+entran a la vez (QgsTask en segundo plano + GUI) pueden provocar un
+``Windows fatal exception: access violation`` dentro de pyproj. El lock cubre
+solo el bloque pyproj (crear ``CRS``/``Transformer``, ``to_epsg``,
+``to_wkt``, ``transform``), nunca I/O ni trabajo largo: el hilo que espera
+solo aguanta una llamada corta de CRS. Vive aquí, en el backend, y no en el
+plugin, porque las reglas de validación (p.ej. CRS-002) corren en el core y
+también pueden ejecutarse desde la CLI en otros procesos/hilos.
 """
 from __future__ import annotations
 
+import threading
 from typing import Protocol
+
+#: Serializa pyproj porque PROJ no es thread-safe en QGIS (ver docstring).
+_PYPROJ_LOCK = threading.Lock()
 
 
 class CrsError(RuntimeError):
@@ -44,13 +61,16 @@ class PyprojBackend:
     name = "pyproj"
 
     def __init__(self) -> None:
-        import pyproj  # noqa: F401
+        # El import inicializa el data dir de PROJ: también va bajo el lock.
+        with _PYPROJ_LOCK:
+            import pyproj  # noqa: F401
 
         self._pyproj = pyproj
 
     def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
-        tr = self._pyproj.Transformer.from_crs(src, dst, always_xy=True)
-        tx, ty = tr.transform(x, y)
+        with _PYPROJ_LOCK:
+            tr = self._pyproj.Transformer.from_crs(src, dst, always_xy=True)
+            tx, ty = tr.transform(x, y)
         return float(tx), float(ty)
 
     def epsg_of(self, crs: str) -> int | None:
@@ -60,13 +80,15 @@ class PyprojBackend:
         if direct is not None:
             return direct
         try:
-            info = self._pyproj.CRS(crs).to_epsg()
+            with _PYPROJ_LOCK:
+                info = self._pyproj.CRS(crs).to_epsg()
             return int(info) if info else None
         except Exception:
             return None
 
     def to_wkt(self, crs: str) -> str:
-        return self._pyproj.CRS(crs).to_wkt(version="WKT1_GDAL")
+        with _PYPROJ_LOCK:
+            return self._pyproj.CRS(crs).to_wkt(version="WKT1_GDAL")
 
 
 def get_backend() -> CrsBackend | None:

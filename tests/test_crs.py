@@ -1,5 +1,33 @@
-"""crs.py: backend opcional; el import de parse_epsg es intra-paquete."""
+"""crs.py: backend opcional; el import de parse_epsg es intra-paquete.
+
+Incluye el smoke de concurrencia del backend pyproj: PROJ no es thread-safe en
+QGIS y ``_PYPROJ_LOCK`` serializa las llamadas. Sin pyproj instalado (CI
+`core`) estos dos tests se saltan; el resto del módulo sigue verde.
+"""
+import importlib.util
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
 from matsimkit.crs import PyprojBackend
+
+PLUGIN_IMPORT_LOGIC = (
+    Path(__file__).resolve().parents[1] / "plugin" / "qgis2matsim" / "import_logic.py"
+)
+
+
+def _load_import_logic():
+    """Carga `plugin/qgis2matsim/import_logic.py` sin importar Qt."""
+    name = "qgis2matsim_import_logic_crs_tests"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_IMPORT_LOGIC)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_epsg_of_sin_pyproj_no_rompe_por_import_relativo():
@@ -9,3 +37,50 @@ def test_epsg_of_sin_pyproj_no_rompe_por_import_relativo():
     assert backend.epsg_of("EPSG:2154") == 2154
     assert backend.epsg_of("2154") == 2154
     assert backend.epsg_of("urn:ogc:def:crs:EPSG::4326") == 4326
+
+
+def test_epsg_of_concurrente_bajo_lock():
+    """N hilos × M llamadas concurrentes: todos los resultados correctos."""
+    pytest.importorskip("pyproj", reason="requiere el extra fast (pyproj)")
+    backend = PyprojBackend()
+    wkt = backend.to_wkt("EPSG:2154")  # llamada real a pyproj (warm-up)
+
+    n_threads = 8
+    n_calls = 25
+    barrier = threading.Barrier(n_threads)
+    failures: list[str] = []
+
+    def worker():
+        try:
+            barrier.wait(timeout=10)
+            for _ in range(n_calls):
+                for value in ("2154", "EPSG:2154", wkt):
+                    epsg = backend.epsg_of(value)
+                    if epsg != 2154:
+                        failures.append(f"epsg_of({value[:20]!r}) -> {epsg!r}")
+                transform = backend.transform(650000.0, 6860000.0,
+                                              "EPSG:2154", "EPSG:4326")
+                if not (-5.0 <= transform[0] <= 10.0 and 41.0 <= transform[1] <= 52.0):
+                    failures.append(f"transform -> {transform!r}")
+        except BaseException as exc:  # noqa: BLE001 - se reporta como fallo
+            failures.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, name=f"crs-lock-{i}")
+               for i in range(n_threads)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+    assert not any(thread.is_alive() for thread in threads)
+    assert failures == []
+
+
+def test_warmup_pyproj_inicializa_proj_en_el_hilo_caller():
+    """El warm-up no lanza y una segunda llamada sigue funcionando."""
+    pytest.importorskip("pyproj", reason="requiere el extra fast (pyproj)")
+    import_logic = _load_import_logic()
+
+    assert import_logic.warmup_pyproj() is None
+    assert import_logic.warmup_pyproj() is None
+    wkt = PyprojBackend().to_wkt(import_logic.WARMUP_CRS)
+    assert wkt.startswith("PROJCS") and "Lambert-93" in wkt

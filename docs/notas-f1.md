@@ -50,6 +50,22 @@ Fuentes citadas:
 - `RoutingConfigGroup.java:51` (matsim/src/main/java/.../config/groups/): param
   `networkModes` del módulo `routing`. POP-005 usa unión red + `routing` +
   legacy `planscalcroute` `[SUPUESTO]` para 2026.0.
+- `ConfigAliases.java:28` (`controler` → `controller`) y
+  `RoutingConfigGroup.checkConsistency` (735-747, tag 2026.0): un modo
+  teleportado que también está en `networkModes` lanza excepción. CFG-004 y
+  CFG-005 detectan ambos casos en el panel; el plugin corrige SOLO la copia
+  temporal que ejecuta (`compat_fix_config`). Los modos teleportados salen de
+  tres fuentes (`RoutingConfigGroup` 2026.0): los defaults del constructor
+  (bike/walk/non_network_walk/ride/pt), los `<parameterset
+  type="teleportedModeParameters">` y los params legacy de `addParam`
+  (`walkSpeed`, `bikeSpeed`, `ptSpeed`, `ptSpeedFactor`, `undefinedModeSpeed`,
+  `teleportedModeSpeed_<modo>`, `teleportedModeFreespeedFactor_<modo>`); un
+  modo explícito sustituye los defaults en bloque y
+  `clearDefaultTeleportedModeParams=true` los borra. `networkModes` tiene
+  default `{car}` (`Collections.singletonList(TransportMode.car)`), que CFG-005
+  también compara cuando el param falta. `teleportation.teleportedModes` no
+  existe en MATSim core (2025/2026): el módulo se ignora, no se usa para
+  deduplicar ni para CFG-005.
 - `eqasim-france/matsim/simulation/prepare.py:52-113`: layout de escenario
   (network/facilities/households/transit_schedule/transit_vehicles/vehicles/
   population .xml.gz + config.xml + generic_config.xml).
