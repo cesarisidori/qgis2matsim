@@ -18,7 +18,8 @@ from qgis.PyQt.QtCore import QProcess
 from .export_logic import do_export
 from .import_logic import _do_import
 from .run_logic import (RunConfigError, build_command, compat_fix_config,
-                        format_command, inject_output_dir, kill_process_tree)
+                        ensure_simwrapper_viz, format_command,
+                        inject_output_dir, kill_process_tree)
 from .validate_logic import revalidate
 
 LOG_TAG = "QGIS2MATSim"
@@ -213,6 +214,14 @@ class RunSimulationTask(QgsTask):
     nunca se escribe; el dock puede leer `patched_config_path` y `command` para
     el log.
 
+    F3.2: `RunConfig.clean_output` (checkbox «Limpiar carpeta de salida») llega
+    a `inject_output_dir`, que con ``True`` fuerza
+    `controller.overwriteFiles="deleteDirectoryIfExists"` en la copia temporal.
+    Tras un cierre con exit code 0 se deja además un
+    `viz-links-qgis2matsim.yaml` mínimo para SimWrapper
+    (`run_logic.ensure_simwrapper_viz`, línea `[viz]` en el log); ese fallo
+    nunca cambia el resultado de la simulación.
+
     Cancelación: contrato de `run_logic.kill_process_tree` (Windows: árbol
     completo con `taskkill /T /F`; POSIX: solo el proceso directo). Si el kill
     no se confirma, `kill_failed` queda a True; si el proceso sobrevive,
@@ -311,12 +320,14 @@ class RunSimulationTask(QgsTask):
                 self.error_msg = "Ejecución cancelada antes de arrancar."
                 self._append_line(f"[cancelación] {self.error_msg}")
                 return False
-            try:
-                os.makedirs(self.output_dir, exist_ok=True)
-            except OSError as exc:
+            # Segunda barrera (la primera es el dock): una tarea construida por
+            # otra vía tampoco arranca con la salida dentro del escenario
+            # cuando `clean_output` haría que MATSim lo borrase.
+            error = self.run_config.validate()
+            if error:
                 self.finished_ok = False
-                self.error_msg = f"No se pudo crear la salida '{self.output_dir}': {exc}"
-                self._append_line(f"[error] {self.error_msg}")
+                self.error_msg = error
+                self._append_line(f"[error] {error}")
                 return False
             ok, message, changes, compat_path = compat_fix_config(
                 self.run_config.config)
@@ -333,7 +344,8 @@ class RunSimulationTask(QgsTask):
             for change in changes:
                 self._append_line(f"[compat] {change}")
             ok, message, patched = inject_output_dir(
-                compat_path, self.output_dir, source_is_temp=True)
+                compat_path, self.output_dir, source_is_temp=True,
+                clean_output=bool(self.run_config.clean_output))
             if not ok:
                 self.finished_ok = False
                 self.error_msg = message
@@ -341,6 +353,15 @@ class RunSimulationTask(QgsTask):
                 return False
             self.patched_config_path = patched
             self._append_line(f"[config] {message}")
+            # El directorio se crea solo cuando la copia temporal ya está
+            # validada: un config rechazado no debe dejar carpetas en disco.
+            try:
+                os.makedirs(self.output_dir, exist_ok=True)
+            except OSError as exc:
+                self.finished_ok = False
+                self.error_msg = f"No se pudo crear la salida '{self.output_dir}': {exc}"
+                self._append_line(f"[error] {self.error_msg}")
+                return False
             try:
                 self.command = build_command(
                     self.run_config.java, self.run_config.jar,
@@ -386,7 +407,10 @@ class RunSimulationTask(QgsTask):
             self.exit_code = process.exitCode()
             self.exit_status = ("normal" if process.exitStatus() == QProcess.NormalExit
                                 else "crash")
-            return self._report_end()
+            finished_ok = self._report_end()
+            if finished_ok:
+                self._write_simwrapper_viz()
+            return finished_ok
         except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
             self.finished_ok = False
             self.error_msg = f"Error inesperado al ejecutar MATSim: {exc}"
@@ -438,6 +462,28 @@ class RunSimulationTask(QgsTask):
                           f"({self.exit_status}) en {self.duration_s} s.")
         self._append_line(f"[error] {self.error_msg}")
         return False
+
+    def _write_simwrapper_viz(self):
+        """F3.2: deja un `viz-links-qgis2matsim.yaml` mínimo si hay red.
+
+        Corre en el hilo del task (lógica pura, sin Qt) justo después de un
+        cierre con exit code 0: la red de MATSim ya está en disco. El YAML solo
+        usa campos verificados contra SimWrapper (`network`, `title`,
+        `description`); sin `*output_network.xml*` no se escribe nada y el
+        motivo queda en el log como información (`Qgis.Info`), no como
+        warning: una corrida sin red guardada es legítima. Un fallo real de
+        escritura sí es warning, y nunca cambia el resultado de la simulación.
+        """
+        ok = False
+        try:
+            ok, message, _path = ensure_simwrapper_viz(self.output_dir)
+        except Exception as exc:  # noqa: BLE001 - el viz no puede tumbar el final
+            message = f"No se pudo generar el viz de SimWrapper: {exc}"
+        self._append_line(f"[viz] {message}")
+        if ok is None:
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Info)
+        elif not ok:
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
 
     def _remove_patched_config(self):
         """`finally`: borra la copia temporal; el config original es intocable."""

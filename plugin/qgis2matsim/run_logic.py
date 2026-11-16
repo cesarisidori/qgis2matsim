@@ -1,4 +1,4 @@
-"""Lógica de ejecución del motor MATSim (F3.0/F3.1), sin dependencias de Qt.
+"""Lógica de ejecución del motor MATSim (F3.0/F3.1/F3.2), sin dependencias de Qt.
 
 Este módulo concentra lo que se puede probar con pytest estándar: la
 construcción y validación de la línea de comandos de Java, la persistencia de
@@ -41,6 +41,12 @@ Contrato de cancelación (explícito y común a todo el plugin):
   terminado que QProcess todavía no ha reapeado. Si el pid sobrevive se
   reporta como huérfano en el log y en la barra de mensajes; nunca hay
   silencio.
+
+F3.2 añade aquí la lógica pura del cierre: el checkbox «Limpiar carpeta de
+salida» (`inject_output_dir(..., clean_output=True)` escribe
+`controller.overwriteFiles="deleteDirectoryIfExists"`) y el viz mínimo de
+SimWrapper (`find_output_network`/`ensure_simwrapper_viz`), cuyos campos están
+verificados contra simwrapper/simwrapper y no se inventan.
 """
 
 from __future__ import annotations
@@ -127,6 +133,32 @@ TELEPORTED_FREESPEED_FACTOR_PREFIX = "teleportedModeFreespeedFactor_"
 POLICY_TELEPORTATION = "teleportation"
 POLICY_NETWORK = "network"
 
+#: `[VERIFICADO 2026.0]` Param del módulo `controller` que decide qué hace el
+#: Controler cuando el directorio de salida ya no está vacío. El nombre es
+#: `ControllerConfigGroup.OVERWRITE_FILE` y su valor es
+#: `OutputDirectoryHierarchy.OverwriteFileSetting`, con exactamente tres
+#: constantes en matsim-libs master: ``failIfDirectoryExists`` (default),
+#: ``overwriteExistingFiles`` y ``deleteDirectoryIfExists``.
+#: `ControllerConfigGroup.checkConsistency` desaconseja `overwriteExistingFiles`
+#: y recomienda `deleteDirectoryIfExists` o `failIfDirectoryExists`; solo
+#: `deleteDirectoryIfExists` borra el árbol
+#: (`OutputDirectoryHierarchy.createDirectories` →
+#: `IOUtils.deleteDirectoryRecursively`). `failIfDirectoryExists` solo falla si
+#: el directorio TIENE contenido.
+#: Fuente: matsim-libs master,
+#: `matsim/src/main/java/org/matsim/core/config/groups/ControllerConfigGroup.java`
+#: (OVERWRITE_FILE = "overwriteFiles") y
+#: `matsim/src/main/java/org/matsim/core/controler/OutputDirectoryHierarchy.java`
+#: (enum OverwriteFileSetting).
+OVERWRITE_PARAM = "overwriteFiles"
+#: «Limpiar carpeta de salida»: el Controler borra el directorio antes de correr.
+OVERWRITE_DELETE = "deleteDirectoryIfExists"
+#: Default de MATSim: el Controler falla si el directorio ya tiene archivos.
+OVERWRITE_FAIL = "failIfDirectoryExists"
+#: Tercer valor del enum: reutiliza el directorio mezclando salidas (MATSim lo
+#: desaconseja). Solo se nombra en los mensajes de error.
+OVERWRITE_OVERWRITE = "overwriteExistingFiles"
+
 #: Salida por consola de `java -version` (stderr) vacía o sin líneas útiles.
 JAVA_OUTPUT_FALLBACK = "Java no devolvió ninguna línea de versión."
 
@@ -147,7 +179,13 @@ class RunConfigError(ValueError):
 
 @dataclass(frozen=True)
 class RunConfig:
-    """Campos de la configuración del motor y de la simulación (F3.0/F3.1)."""
+    """Campos de la configuración del motor y de la simulación (F3.0/F3.1/F3.2).
+
+    `clean_output` refleja el checkbox «Limpiar carpeta de salida» del dock: con
+    ``True`` la copia temporal lleva `controller.overwriteFiles` =
+    `deleteDirectoryIfExists` (MATSim borra el directorio antes de correr). El
+    default es conservador (``False``): el borrado solo ocurre si la UI lo pide.
+    """
 
     java: str = ""
     jar: str = ""
@@ -155,6 +193,7 @@ class RunConfig:
     memory_gb: int = DEFAULT_MEMORY_GB
     config: str = ""
     output: str = ""
+    clean_output: bool = False
 
     def toolchain_error(self) -> str:
         """Error de la configuración del motor (sin config.xml ni salida)."""
@@ -165,7 +204,7 @@ class RunConfig:
         """Error de la ejecución completa; ``""`` si todo es válido."""
         return validate_run_inputs(
             self.java, self.jar, self.mainclass, self.memory_gb,
-            self.config, self.output)
+            self.config, self.output, clean_output=self.clean_output)
 
     def build_command(self) -> list[str]:
         """argv completo (programa incluido) de la simulación."""
@@ -207,7 +246,10 @@ def load_run_paths(settings) -> tuple[str, str]:
     """Último `config.xml`/salida usados; si faltan, sugiere el export F2.2.
 
     El export deja `config.xml` en `QGIS2MATSim/export/out_dir`; se propone ese
-    archivo y su directorio solo si existen y el usuario no guardó otros.
+    archivo solo si existe y el usuario no guardó otros. La salida sugerida es
+    `<export_dir>/output` (subcarpeta), NO el directorio del export: con
+    «Limpiar carpeta de salida» usar el propio export como salida borraría el
+    escenario exportado, y `validate_run_inputs` lo rechaza.
     """
     config = settings.value(KEY_RUN_CONFIG, "", type=str)
     output = settings.value(KEY_RUN_OUTPUT, "", type=str)
@@ -217,7 +259,7 @@ def load_run_paths(settings) -> tuple[str, str]:
         if os.path.isfile(candidate):
             config = candidate
             if not output:
-                output = export_dir
+                output = os.path.join(export_dir, "output")
     return config, output
 
 
@@ -273,8 +315,30 @@ def _memory_error(mem_gb) -> str:
     return ""
 
 
-def validate_run_inputs(java, jar, mainclass, mem_gb, config, output) -> str:
-    """Valida la ejecución F3.1 (motor + config.xml + salida ABSOLUTA)."""
+def _is_within(path, parent) -> bool:
+    """True si `path` es `parent` o está dentro de él (case-insensitive en NT)."""
+    path = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    parent = os.path.normcase(os.path.normpath(os.path.abspath(str(parent))))
+    if path == parent:
+        return True
+    # La raíz de unidad (`C:\`) y la raíz POSIX (`/`) ya terminan en separador:
+    # `parent + os.sep` duplicaría el separador y no vería que RUTA está dentro
+    # de esa raíz. `rstrip` + `os.sep` también cubre `\\servidor\share`.
+    return path.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def validate_run_inputs(java, jar, mainclass, mem_gb, config, output,
+                        clean_output=False) -> str:
+    """Valida la ejecución F3.1/F3.2 (motor + config.xml + salida ABSOLUTA).
+
+    `clean_output=True` (checkbox «Limpiar carpeta de salida») añade una
+    comprobación de seguridad: MATSim borra el directorio de salida completo
+    (`overwriteFiles=deleteDirectoryIfExists`), así que la salida NO puede ser
+    el directorio del config ni un ancestro suyo — el escenario (config, red,
+    planes…) desaparecería antes de arrancar. Desmarcado no se comprueba:
+    MATSim fallaría por sí solo con `failIfDirectoryExists` y ese es su
+    comportamiento documentado.
+    """
     error = validate_toolchain(java, jar, mainclass, mem_gb)
     if error:
         return error
@@ -283,7 +347,19 @@ def validate_run_inputs(java, jar, mainclass, mem_gb, config, output) -> str:
         return "Selecciona el config.xml del escenario."
     if not os.path.isfile(config):
         return f"El config.xml no existe: {config}"
-    return output_error(output)
+    error = output_error(output)
+    if error:
+        return error
+    if clean_output:
+        output = (output or "").strip()
+        config_dir = os.path.dirname(_norm_path(config))
+        if _is_within(config_dir, output):
+            return (f"El directorio de salida ({_norm_path(output)}) es el "
+                    f"directorio del config o lo contiene: con «Limpiar "
+                    f"carpeta de salida» MATSim borraría el escenario "
+                    f"({config_dir}). Elige una carpeta de salida que no "
+                    "incluya el config.xml.")
+    return ""
 
 
 def output_error(output) -> str:
@@ -703,7 +779,7 @@ def _compat_violations(doc, winner: str = POLICY_TELEPORTATION) -> str:
     return ""
 
 
-def _ensure_controller_module(tree, output: str):
+def _ensure_controller_module(tree, output: str, overwrite=None):
     """Garantiza `<module name="controller">` con `outputDirectory`.
 
     El módulo se CREA con el nombre moderno (`controller`): `controler` es un
@@ -711,6 +787,9 @@ def _ensure_controller_module(tree, output: str):
     (ConfigAliases.java:28), pero `checkConsistency` ya avisa y el config
     temporal no debe reintroducirlo. `_apply_compat_fixes` renombra/fusiona
     cualquier `controler` del original ANTES de llegar aquí.
+
+    `overwrite` es el valor de `overwriteFiles` que se fuerza en el módulo
+    (``None``: no se toca, que es el default `failIfDirectoryExists` de MATSim).
 
     Devuelve ``(module, created)``. Si el config ya tiene el módulo se
     actualiza/añade el param; si no, se crea al final de la raíz. Con más de
@@ -735,31 +814,32 @@ def _ensure_controller_module(tree, output: str):
             "solo (con su outputDirectory) para que la salida no sea ambigua.")
     if modules:
         _ensure_param(modules[0], "outputDirectory", output)
+        if overwrite:
+            _ensure_param(modules[0], OVERWRITE_PARAM, overwrite)
         return modules[0], False
 
     module = MNode("module", {"name": CONTROLLER_MODULE})
-    reference = next(root.find_all("module"), None)
-    if reference is not None:
-        module_indent = (reference.tail if _is_indent(reference.tail)
-                         else (root.text if _is_indent(root.text) else None))
-        param_indent = (reference.text if _is_indent(reference.text) else None)
+    # `root.text` es la indentación de los hijos de `<config>` (xmlmini guarda
+    # ahí el whitespace anterior al primer hijo). Se usa como hueco del nuevo
+    # módulo en `_append_last_child` y como base de sus params, en lugar de
+    # derivarla del primer módulo: si ese módulo es self-closing (`text`/`tail`
+    # sin valor útil) los params quedarían al nivel de `</config>`.
+    child_indent = root.text if _is_indent(root.text) else None
+    if child_indent is None:
+        module_indent = None                    # raíz inline: sin formato
+    elif root.children:
+        module_indent = child_indent            # indentación de los hijos
     else:
-        base = root.text if _is_indent(root.text) else None
-        if base is None:
-            module_indent = None
-        elif root.children:
-            module_indent = base  # indentación del primer hijo de la raíz
-        else:
-            module_indent = base + "  "  # `<config>` vacío: un nivel dentro
-        param_indent = None
-    if param_indent is None and module_indent is not None:
-        param_indent = module_indent + "  "
+        module_indent = child_indent + "  "     # `<config>` vacío: un nivel
+    param_indent = (module_indent + "  ") if module_indent is not None else None
     param = MNode("param", {"name": "outputDirectory", "value": output})
     if module_indent is not None:
         param.tail = module_indent
     if param_indent is not None:
         module.text = param_indent
     module.children.append(param)
+    if overwrite:
+        _ensure_param(module, OVERWRITE_PARAM, overwrite)
     _append_last_child(root, module, module_indent)
     return module, True
 
@@ -907,7 +987,8 @@ def compat_fix_config(config_path, work_dir=None, winner=POLICY_TELEPORTATION):
 
 
 def inject_output_dir(config_path, output_abs, work_dir=None,
-                      winner=POLICY_TELEPORTATION, source_is_temp=False):
+                      winner=POLICY_TELEPORTATION, source_is_temp=False,
+                      clean_output=False):
     """Copia temporal del config con `controller.outputDirectory` = salida.
 
     El Controler no acepta `--output`: el directorio de simulación se lee del
@@ -927,13 +1008,28 @@ def inject_output_dir(config_path, output_abs, work_dir=None,
     - Si `work_dir` no existe o no es escribible, falla con un mensaje
       accionable (no se toca el original).
 
+    `clean_output=True` (checkbox «Limpiar carpeta de salida») es el ÚNICO caso
+    en que este plugin escribe `overwriteFiles`: lo fuerza a
+    `deleteDirectoryIfExists` en el módulo `controller`, porque el Controler
+    borra el directorio de salida antes de correr
+    (`OutputDirectoryHierarchy.createDirectories`). Si el config ya traía otro
+    valor, se sustituye y el mensaje lo dice explícitamente («se sustituye
+    overwriteFiles=<previo> del config»): nunca ocurre en silencio.
+    Con `clean_output=False` el param NO se inyecta y NO se reescribe: vale el
+    default de MATSim (`failIfDirectoryExists`, que solo falla si el directorio
+    tiene contenido) o el valor que el usuario haya escrito a mano en su config.
+    Un `overwriteFiles` presente con `value` vacío (o sin `value`) es un valor
+    inválido para `OverwriteFileSetting`: se devuelve error accionable en lugar
+    de colapsarlo a «no declarado».
+
     Se usa el round-trip de `matsimkit.io.xmlmini` (`parse_file`/
     `serialize_doc`), que conserva DOCTYPE, encoding, comentarios (también los
     del prólogo), orden y EOL, en lugar de ElementTree. Tras escribir la copia
     se REPARSEA con matsimkit y se comprueba con
-    `ConfigDoc.param("controller", "outputDirectory")` y con
-    `_compat_violations`; si algo no coincide, se borra el temporal y no se
-    devuelve ruta (la simulación no llega a arrancar).
+    `ConfigDoc.param("controller", "outputDirectory")`, con `overwriteFiles`
+    (valor esperado: `deleteDirectoryIfExists` con `clean_output`, o el que ya
+    tuviera el config) y con `_compat_violations`; si algo no coincide, se borra
+    el temporal y no se devuelve ruta (la simulación no llega a arrancar).
 
     `source_is_temp=True` indica que `config_path` YA es una copia nuestra de
     `compat_fix_config`: en ese caso se reescribe ESE archivo en lugar de crear
@@ -967,12 +1063,32 @@ def inject_output_dir(config_path, output_abs, work_dir=None,
     except ImportError as exc:
         return False, f"{MISSING_DEPENDENCY_MSG} ({exc})", None
 
+    overwrite = OVERWRITE_DELETE if clean_output else None
+    declared_overwrite = None
     try:
         doc = ConfigDoc(tree, _config_file_info(config_abs, tree))
         compat_changes = _apply_compat_fixes(doc, winner)
-        _, created = _ensure_controller_module(tree, output)
+        # El valor declarado se lee del ÁRBOL ya corregido (no de
+        # `doc.modules`, que es una foto previa al renombrado
+        # `controler`→`controller`): si el módulo legacy traía
+        # `overwriteFiles`, se tiene en cuenta en lugar de perderse.
+        for module in _module_nodes(tree, CONTROLLER_MODULE):
+            node = _param_node(module, OVERWRITE_PARAM)
+            if node is not None:
+                declared_overwrite = node.get("value")
+                # Un `overwriteFiles` sin valor (o con `value=""`) no es «no
+                # declarado»: MATSim no sabe interpretarlo. Se falla cerrado.
+                if not declared_overwrite:
+                    return False, (
+                        f"El config declara {OVERWRITE_PARAM} sin valor en el "
+                        f"módulo '{CONTROLLER_MODULE}'. Usa uno de los valores "
+                        f"de OverwriteFileSetting: {OVERWRITE_FAIL}, "
+                        f"{OVERWRITE_DELETE} o {OVERWRITE_OVERWRITE}."), None
+                break
+        _, created = _ensure_controller_module(tree, output, overwrite)
     except RunConfigError as exc:
         return False, str(exc), None
+    expected_overwrite = overwrite or declared_overwrite
     try:
         data = xmlmini.serialize_doc(tree)
         if source_is_temp:
@@ -989,6 +1105,7 @@ def inject_output_dir(config_path, output_abs, work_dir=None,
         check_tree = xmlmini.parse_file(patched)
         check_doc = ConfigDoc(check_tree, _config_file_info(patched, check_tree))
         found = check_doc.param(CONTROLLER_MODULE, "outputDirectory")
+        found_overwrite = check_doc.param(CONTROLLER_MODULE, OVERWRITE_PARAM)
         violation = _compat_violations(check_doc, winner)
     except (ParseError, OSError) as exc:
         _remove_file_quietly(patched)
@@ -998,6 +1115,11 @@ def inject_output_dir(config_path, output_abs, work_dir=None,
         _remove_file_quietly(patched)
         return False, (f"La verificación del config temporal falló: "
                        f"outputDirectory={found!r}, esperado {output!r}."), None
+    if found_overwrite != expected_overwrite:
+        _remove_file_quietly(patched)
+        return False, (f"La verificación del config temporal falló: "
+                       f"{OVERWRITE_PARAM}={found_overwrite!r}, esperado "
+                       f"{expected_overwrite!r}."), None
     if violation:
         _remove_file_quietly(patched)
         return False, (f"La verificación de compatibilidad del config temporal "
@@ -1006,6 +1128,14 @@ def inject_output_dir(config_path, output_abs, work_dir=None,
               else "outputDirectory actualizado")
     if compat_changes:
         action += f" (+{len(compat_changes)} fixes de compatibilidad)"
+    if clean_output:
+        action += f"; {OVERWRITE_PARAM}={OVERWRITE_DELETE} (limpiar salida)"
+        if declared_overwrite and declared_overwrite != OVERWRITE_DELETE:
+            action += (f"; se sustituye {OVERWRITE_PARAM}="
+                       f"{declared_overwrite} del config")
+    elif declared_overwrite:
+        action += (f"; se respeta el {OVERWRITE_PARAM}="
+                   f"{declared_overwrite} del config")
     return True, f"{action} en la copia temporal {patched}", patched
 
 
@@ -1038,6 +1168,141 @@ def java_version_summary(output) -> str:
             return line
     text = (output or "").strip()
     return text or JAVA_OUTPUT_FALLBACK
+
+
+# ------------------------------------------------ resultados (F3.2, SimWrapper)
+
+#: `[VERIFICADO]` SimWrapper registra el visor de la red en
+#: `src/plugins/pluginRegistry.ts` con los patrones ``**/viz-gl-link*.y?(a)ml``
+#: y ``**/viz-link*.y?(a)ml``: el nombre `viz-links-<algo>.yaml` es el que abre
+#: el visor de volúmenes con la red como única capa (sin CSV).
+#: Fuente: simwrapper/simwrapper master, `src/plugins/pluginRegistry.ts`.
+SIMWRAPPER_VIZ_FILENAME = "viz-links-qgis2matsim.yaml"
+
+#: `[VERIFICADO]` Campos de un `viz-links-*.yaml`: `network` acepta el
+#: `output_network.xml.gz` de MATSim tal cual (`NetworkLinks.loadNetwork` solo
+#: exige `network` o `geojsonFile`; `YAMLrequirementsLinks` está vacío y, sin
+#: `datasets`, `showSimpleNetworkWithNoDatasets` pinta la red sola). `title` y
+#: `description` son opcionales y el `projection` se omite a propósito:
+#: SimWrapper lo toma de `global.coordinateSystem` del config de salida
+#: (`DashboardDataManager._getEPSGfromConfig`) o pregunta al usuario, así que
+#: inventarlo sería peor que dejarlo fuera.
+#: Fuente: simwrapper/simwrapper master, `src/plugins/links-gl/NetworkLinks.vue`,
+#: `src/js/DashboardDataManager.ts` y `docs/docs/matsim-link-vols.md`.
+
+#: `[VERIFICADO 2026.0]` Sufijos de red que escribe el Controler, en orden de
+#: preferencia. `CompressionType` de `ControllerConfigGroup` es
+#: ``none(""), gzip(".gz"), lz4(".lz4"), zst(".zst")``; con `runId` vacío el
+#: archivo es `output_network.xml<ext>` y con runId `<runId>.output_network.*`.
+NETWORK_OUTPUT_SUFFIXES = ("output_network.xml.gz", "output_network.xml.lz4",
+                           "output_network.xml.zst", "output_network.xml")
+
+
+def find_output_network(output_dir) -> str:
+    """Nombre (sin ruta) de la red de salida de MATSim, o ``""`` si no hay.
+
+    Se prefiere el nombre exacto (`output_network.xml.gz`) sobre el prefijado
+    con el `runId`, y dentro de cada sufijo el más reciente (`mtime`): dos
+    corridas en el mismo directorio dejan varios `<runId>.output_network.*` y
+    el viz debe apuntar a la última, no al orden alfabético.
+    """
+    if not output_dir:
+        return ""
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return ""
+    for suffix in NETWORK_OUTPUT_SUFFIXES:
+        matches = [name for name in names
+                   if name.endswith(suffix)
+                   and os.path.isfile(os.path.join(output_dir, name))]
+        if not matches:
+            continue
+        exact = [name for name in matches if name == suffix]
+        if exact:
+            return exact[0]
+        try:
+            matches.sort(
+                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
+                reverse=True)
+        except OSError:
+            matches.sort()
+        return matches[0]
+    return ""
+
+
+def _yaml_quote(text) -> str:
+    """Escalar YAML entre comillas simples (solo hay que duplicar la comilla)."""
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def simwrapper_viz_yaml(network: str, title: str = "", description: str = "") -> str:
+    """YAML de SimWrapper (`viz-links-*.yaml`) para una red de MATSim.
+
+    Solo usa campos VERIFICADOS contra simwrapper/simwrapper (ver
+    `SIMWRAPPER_VIZ_FILENAME`): `title`, `description` y `network`. No se
+    inventan `projection`, `csvFile`, `zoom` ni `center`: sin `csvFile` el visor
+    pinta la red sola y la proyección sale del config de salida.
+    """
+    if title:
+        head = f"title: {_yaml_quote(title)}\n"
+    else:
+        head = ""
+    if description:
+        head += f"description: {_yaml_quote(description)}\n"
+    return (
+        "# Generado por QGIS2MATSim (F3.2). Ábrelo con SimWrapper\n"
+        "# (https://simwrapper.app) apuntando a esta carpeta.\n"
+        f"{head}network: {_yaml_quote(network)}\n")
+
+
+def ensure_simwrapper_viz(output_dir) -> tuple[bool | None, str, str]:
+    """Escribe el `viz-links-qgis2matsim.yaml` de la salida de una corrida.
+
+    Devuelve ``(ok, mensaje, ruta)``:
+
+    - ``True``: fichero escrito o ya al día.
+    - ``None``: no aplica y no es un problema (sin directorio de salida o sin
+      `*output_network.xml*`); el llamador lo registra como información.
+    - ``False``: error real de escritura/lectura (se reporta como warning).
+
+    El YAML es el mínimo verificado (`simwrapper_viz_yaml`) y se reescribe solo
+    si su contenido cambió, para no tocar el `mtime` de una corrida a otra; si
+    se pisa un `viz-links-qgis2matsim.yaml` previo con otro contenido, el
+    mensaje lo dice («regenerado»). Un archivo ilegible (p. ej.
+    `UnicodeDecodeError`) se trata como contenido distinto y se regenera; un
+    directorio de solo lectura o un viz que es un directorio se reportan como
+    ``ok=False`` sin propagar la excepción.
+    """
+    output_dir = (output_dir or "").strip()
+    if not output_dir:
+        return None, "No hay directorio de salida.", ""
+    if not os.path.isdir(output_dir):
+        return False, f"El directorio de salida no existe: {output_dir}", ""
+    network = find_output_network(output_dir)
+    if not network:
+        return None, (f"No se encontró ningún *output_network.xml* en "
+                      f"{output_dir}; no se genera el viz de SimWrapper."), ""
+    text = simwrapper_viz_yaml(
+        network,
+        title="Red de MATSim",
+        description=("Red de la simulación importada con QGIS2MATSim. El visor "
+                     "de volúmenes de SimWrapper usa las coordenadas del "
+                     "config de salida."))
+    path = os.path.join(output_dir, SIMWRAPPER_VIZ_FILENAME)
+    existed = False
+    try:
+        if os.path.isfile(path):
+            existed = True
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                if handle.read() == text:
+                    return True, f"viz de SimWrapper ya estaba al día: {path}", path
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, f"No se pudo escribir el viz de SimWrapper ({path}): {exc}", ""
+    action = "regenerado" if existed else "generado"
+    return True, f"viz de SimWrapper {action}: {path}", path
 
 
 # --------------------------------------------------------- final del task

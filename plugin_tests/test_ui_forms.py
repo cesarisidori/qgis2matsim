@@ -192,6 +192,8 @@ def test_run_panel_setup_ui(qgis_app, monkeypatch):
     try:
         assert dock.runConfigWidget is not None
         assert dock.outputWidget is not None
+        assert dock.cleanOutputCheck.isChecked() is True
+        assert dock.cleanOutputCheck.text() == "Limpiar carpeta de salida"
         assert dock.logView.isReadOnly() is True
         assert dock.logView.maximumBlockCount() == 5000
         assert dock.cancelButton.isEnabled() is False
@@ -366,54 +368,55 @@ def test_run_simulation_task_log_acotado(qgis_app):
         task.deleteLater()
 
 
+class _FakeProcess:
+    """QProcess que arranca y termina con éxito sin ejecutar nada."""
+
+    MergedChannels = 0
+    NotRunning = 0
+    NormalExit = 0
+
+    def setProcessChannelMode(self, mode):
+        self.mode = mode
+
+    def start(self, program, arguments):
+        self.program, self.arguments = program, arguments
+
+    def waitForStarted(self, timeout):
+        return True
+
+    def processId(self):
+        return 0
+
+    def state(self):
+        return self.NotRunning
+
+    def waitForReadyRead(self, timeout):
+        return False
+
+    def readAll(self):
+        return b""
+
+    def waitForFinished(self, timeout):
+        return True
+
+    def exitCode(self):
+        return 0
+
+    def exitStatus(self):
+        return self.NormalExit
+
+    def errorString(self):
+        return ""
+
+    def kill(self):
+        pass
+
+
 def test_run_simulation_task_inyecta_config_y_limpia_temporal(
         qgis_app, tmp_path, monkeypatch):
     """Flujo real del task sin Java: copia temporal → argv → borrado en finally."""
     from qgis2matsim import tasks as tasks_module
     from qgis2matsim.run_logic import DEFAULT_MAIN_CLASS, RunConfig
-
-    class _FakeProcess:
-        """QProcess que arranca y termina con éxito sin ejecutar nada."""
-
-        MergedChannels = 0
-        NotRunning = 0
-        NormalExit = 0
-
-        def setProcessChannelMode(self, mode):
-            self.mode = mode
-
-        def start(self, program, arguments):
-            self.program, self.arguments = program, arguments
-
-        def waitForStarted(self, timeout):
-            return True
-
-        def processId(self):
-            return 0
-
-        def state(self):
-            return self.NotRunning
-
-        def waitForReadyRead(self, timeout):
-            return False
-
-        def readAll(self):
-            return b""
-
-        def waitForFinished(self, timeout):
-            return True
-
-        def exitCode(self):
-            return 0
-
-        def exitStatus(self):
-            return self.NormalExit
-
-        def errorString(self):
-            return ""
-
-        def kill(self):
-            pass
 
     monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
 
@@ -448,6 +451,422 @@ def test_run_simulation_task_inyecta_config_y_limpia_temporal(
         assert "[temp] copia temporal eliminada" in log
     finally:
         task.deleteLater()
+
+
+def test_run_simulation_task_limpia_salida_y_genera_viz(
+        qgis_app, tmp_path, monkeypatch):
+    """F3.2: `overwriteFiles` en la copia y `viz-links` mínimo tras exit 0."""
+    from qgis2matsim import run_logic, tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
+
+    fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
+    config = tmp_path / "config.xml"
+    config.write_bytes(fixture.read_bytes())
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    output = tmp_path / "salida"
+    output.mkdir()
+    (output / "output_network.xml.gz").write_bytes(b"")
+
+    task = tasks_module.RunSimulationTask(run_logic.RunConfig(
+        java=str(java), jar=str(jar), mainclass=run_logic.DEFAULT_MAIN_CLASS,
+        memory_gb=8, config=str(config), output=str(output),
+        clean_output=True))
+    try:
+        assert task.run() is True
+        log = "\n".join(task.log_lines)
+        assert f"overwriteFiles={run_logic.OVERWRITE_DELETE}" in log
+        viz = output / run_logic.SIMWRAPPER_VIZ_FILENAME
+        assert viz.is_file()
+        assert "network: 'output_network.xml.gz'" in viz.read_text(
+            encoding="utf-8")
+        assert "[viz] viz de SimWrapper generado" in log
+    finally:
+        task.deleteLater()
+
+
+def test_run_simulation_task_fallida_no_genera_viz(
+        qgis_app, tmp_path, monkeypatch):
+    """Sin exit code 0 no hay viz: solo se genera para una corrida correcta."""
+    from qgis2matsim import run_logic, tasks as tasks_module
+
+    class _FakeFailingProcess(_FakeProcess):
+        def exitCode(self):
+            return 1
+
+    monkeypatch.setattr(tasks_module, "QProcess", _FakeFailingProcess)
+    output = tmp_path / "salida"
+    output.mkdir()
+    (output / "output_network.xml.gz").write_bytes(b"")
+    task = tasks_module.RunSimulationTask(run_logic.RunConfig(
+        java=str(tmp_path / "java.exe"), jar=str(tmp_path / "matsim.jar"),
+        mainclass=run_logic.DEFAULT_MAIN_CLASS,
+        config=str(REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"),
+        output=str(output), clean_output=True))
+    try:
+        assert task.run() is False
+        assert not (output / run_logic.SIMWRAPPER_VIZ_FILENAME).exists()
+        assert "[viz]" not in "\n".join(task.log_lines)
+    finally:
+        task.deleteLater()
+
+
+def test_run_simulation_task_sin_red_no_genera_viz(
+        qgis_app, tmp_path, monkeypatch):
+    """Exit 0 sin `output_network`: se informa en el log y no hay YAML."""
+    from qgis2matsim import run_logic, tasks as tasks_module
+
+    monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
+    config = tmp_path / "config.xml"
+    config.write_bytes(
+        (REPO / "tests" / "fixtures" / "scenario_min" / "config.xml").read_bytes())
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    output = tmp_path / "salida"
+    task = tasks_module.RunSimulationTask(run_logic.RunConfig(
+        java=str(java), jar=str(jar),
+        mainclass=run_logic.DEFAULT_MAIN_CLASS,
+        config=str(config), output=str(output), clean_output=True))
+    try:
+        assert task.run() is True
+        log = "\n".join(task.log_lines)
+        assert "[viz] No se encontró ningún *output_network.xml*" in log
+        assert not (output / run_logic.SIMWRAPPER_VIZ_FILENAME).exists()
+    finally:
+        task.deleteLater()
+
+
+def test_run_simulation_task_bloquea_salida_que_borraria_el_escenario(
+        qgis_app, tmp_path, monkeypatch):
+    """Segunda barrera: el task no arranca si limpiar salida borraría el config."""
+    from qgis2matsim import run_logic, tasks as tasks_module
+
+    class _NoProcess:
+        def __init__(self):
+            raise AssertionError("no debe crearse QProcess")
+
+    monkeypatch.setattr(tasks_module, "QProcess", _NoProcess)
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    config = tmp_path / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+    task = tasks_module.RunSimulationTask(run_logic.RunConfig(
+        java=str(java), jar=str(jar), mainclass=run_logic.DEFAULT_MAIN_CLASS,
+        memory_gb=8, config=str(config), output=str(tmp_path),
+        clean_output=True))
+    try:
+        assert task.run() is False
+        assert task.finished_ok is False
+        assert "borraría el escenario" in "\n".join(task.log_lines)
+        assert config.is_file()  # el escenario sigue intacto
+    finally:
+        task.deleteLater()
+
+
+def test_run_panel_pregunta_por_resultados_solo_al_completar(
+        qgis_app, tmp_path, monkeypatch):
+    """F3.2: el diálogo de fin sale en el slot y solo con `kind == "ok"`."""
+    run_module, dock, _iface = _panel_with_fake_iface(monkeypatch)
+    asked = []
+    opened = []
+
+    monkeypatch.setattr(
+        run_module.RunPanel, "_open_output", lambda self: opened.append(1))
+    try:
+        monkeypatch.setattr(
+            run_module.QMessageBox, "question",
+            lambda *args, **kwargs: (asked.append(args),
+                                     run_module.QMessageBox.StandardButton.Yes)[1])
+        dock._task = _FinishedTask(finished_ok=True, exit_code=0,
+                                   output_dir=str(tmp_path))
+        dock._handle_finished()
+        assert len(asked) == 1
+        assert "¿Quieres ver los resultados?" in asked[0][2]
+        assert opened == [1]
+
+        # «No» cierra sin abrir nada.
+        monkeypatch.setattr(
+            run_module.QMessageBox, "question",
+            lambda *args, **kwargs: run_module.QMessageBox.StandardButton.No)
+        dock._task = _FinishedTask(finished_ok=True, exit_code=0,
+                                   output_dir=str(tmp_path))
+        dock._handle_finished()
+        assert opened == [1]
+
+        # Directorio inexistente: no hay nada que abrir, ni se pregunta.
+        asked.clear()
+        monkeypatch.setattr(
+            run_module.QMessageBox, "question",
+            lambda *args, **kwargs: asked.append(args))
+        dock._task = _FinishedTask(finished_ok=True, exit_code=0,
+                                   output_dir=str(tmp_path / "no-existe"))
+        dock._handle_finished()
+        assert asked == []
+        assert opened == [1]
+
+        # Cancelada o fallida: NO se pregunta (basta el statusLabel).
+        dock._task = _FinishedTask(killed=True, finished_ok=False,
+                                   output_dir=str(tmp_path))
+        dock._handle_finished()
+        dock._task = _FinishedTask(finished_ok=False, exit_code=2,
+                                   error_msg="falló", output_dir=str(tmp_path))
+        dock._handle_finished()
+        assert asked == []
+        assert opened == [1]
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
+def _recorder_panel(monkeypatch, tmp_path):
+    """Dock con un `RunSimulationTask` grabador: sin Java ni task manager real.
+
+    Devuelve ``(run_module, dock, recorded, tasks)``. El config, java y jar
+    existen (la validación real pasa) y `addTask` solo anota la tarea.
+    """
+    from qgis2matsim import tasks as tasks_module
+    from qgis2matsim.run_logic import RunConfig
+
+    run_module, dock, _iface = _panel_with_fake_iface(monkeypatch)
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    config = tmp_path / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+
+    class _RecorderTask(tasks_module.QgsTask):
+        """QgsTask que solo registra la configuración recibida."""
+
+        def __init__(self, run_config, feedback=None):
+            super().__init__("fake")
+            self.run_config = run_config
+
+        def run(self):
+            return False
+
+    recorded = {}
+    tasks = []
+
+    def _make_task(run_config, feedback=None):
+        recorded["config"] = run_config
+        task = _RecorderTask(run_config, feedback)
+        tasks.append(task)
+        return task
+
+    class _FakeTaskManager:
+        def addTask(self, task):
+            self.task = task
+
+    class _FakeApplication:
+        @staticmethod
+        def taskManager():
+            return _FakeTaskManager()
+
+    monkeypatch.setattr(run_module, "RunSimulationTask", _make_task)
+    monkeypatch.setattr(run_module, "_register_active_run", lambda task: None)
+    monkeypatch.setattr(run_module, "save_run_paths", lambda *a: None)
+    monkeypatch.setattr(run_module, "QgsApplication", _FakeApplication)
+    monkeypatch.setattr(
+        run_module, "load_toolchain",
+        lambda _settings: RunConfig(java=str(java), jar=str(jar),
+                                    mainclass="Main", memory_gb=8))
+    dock.runConfigWidget.setFilePath(str(config))
+    return run_module, dock, recorded, tasks
+
+
+def test_run_panel_pasa_el_checkbox_al_task(qgis_app, tmp_path, monkeypatch):
+    """El estado del checkbox viaja al `RunConfig` del task (sin Java)."""
+    run_module, dock, recorded, tasks = _recorder_panel(monkeypatch, tmp_path)
+    try:
+        dock.outputWidget.setFilePath(str(tmp_path / "salida"))
+        dock.cleanOutputCheck.setChecked(False)
+        dock._start_run()
+        assert recorded["config"].clean_output is False
+
+        dock._task = None  # libera el dock para la segunda pasada
+        dock.cleanOutputCheck.setChecked(True)
+        dock._start_run()
+        assert recorded["config"].clean_output is True
+    finally:
+        dock._task = None
+        dock.shutdown()
+        for task in tasks:
+            task.deleteLater()
+        dock.deleteLater()
+
+
+def test_run_panel_confirma_el_borrado_de_la_salida(qgis_app, tmp_path,
+                                                    monkeypatch):
+    """CRÍTICO: con «Limpiar salida» y carpeta con contenido se pide confirmar."""
+    run_module, dock, recorded, tasks = _recorder_panel(monkeypatch, tmp_path)
+    output = tmp_path / "salida"
+    output.mkdir()
+    (output / "corrida-anterior.txt").write_text("datos", encoding="utf-8")
+    asked = []
+
+    def _answer(button):
+        def _warning(parent, title, text, *args, **kwargs):
+            asked.append(text)
+            return button
+        return _warning
+
+    try:
+        dock.outputWidget.setFilePath(str(output))
+        dock.cleanOutputCheck.setChecked(True)
+
+        # «No»: aborta sin crear el task y sin tocar la carpeta.
+        monkeypatch.setattr(run_module.QMessageBox, "warning",
+                            _answer(run_module.QMessageBox.StandardButton.No))
+        dock._start_run()
+        assert asked and str(output) in asked[0]
+        assert "MATSim borrará TODO el contenido" in asked[0]
+        assert "config" not in recorded
+        assert dock._task is None
+        assert (output / "corrida-anterior.txt").is_file()
+        assert "cancelada" in dock.statusLabel.text()
+
+        # «Sí»: arranca (el task grabador) con clean_output=True.
+        asked.clear()
+        monkeypatch.setattr(run_module.QMessageBox, "warning",
+                            _answer(run_module.QMessageBox.StandardButton.Yes))
+        dock._start_run()
+        assert asked and recorded["config"].clean_output is True
+        assert dock._task is not None
+
+        # Directorio vacío: no se pregunta nada.
+        dock._task = None
+        empty = tmp_path / "vacia"
+        empty.mkdir()
+        asked.clear()
+        monkeypatch.setattr(
+            run_module.QMessageBox, "warning",
+            lambda *a, **k: asked.append(a) or
+            run_module.QMessageBox.StandardButton.No)
+        dock.outputWidget.setFilePath(str(empty))
+        dock._start_run()
+        assert asked == []
+        assert dock._task is not None
+    finally:
+        dock._task = None
+        dock.shutdown()
+        for task in tasks:
+            task.deleteLater()
+        dock.deleteLater()
+
+
+def test_run_panel_bloquea_salida_que_borraria_el_escenario(qgis_app, tmp_path,
+                                                           monkeypatch):
+    """CRÍTICO: salida == directorio del config + limpiar ⇒ ni confirmación."""
+    run_module, dock, recorded, tasks = _recorder_panel(monkeypatch, tmp_path)
+    asked = []
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: asked.append(a) or
+        run_module.QMessageBox.StandardButton.Yes)
+    try:
+        dock.outputWidget.setFilePath(str(tmp_path))  # el config vive aquí
+        dock.cleanOutputCheck.setChecked(True)
+        dock._start_run()
+        assert asked == []
+        assert "config" not in recorded
+        assert dock._task is None
+        assert "borraría el escenario" in dock.statusLabel.text()
+    finally:
+        dock._task = None
+        dock.shutdown()
+        for task in tasks:
+            task.deleteLater()
+        dock.deleteLater()
+
+
+def test_run_panel_controles_se_reactivan_en_las_cuatro_salidas(
+        qgis_app, tmp_path, monkeypatch):
+    """Tras cualquier cierre el dock vuelve a estar listo para otra corrida."""
+    run_module, dock, _iface = _panel_with_fake_iface(monkeypatch)
+    output = tmp_path / "salida"
+    output.mkdir()
+    outs = [
+        _FinishedTask(finished_ok=True, exit_code=0, output_dir=str(output)),
+        _FinishedTask(killed=True, orphan_pid=1234, kill_failed=True,
+                      output_dir=str(output)),
+        _FinishedTask(finished_ok=False, exit_code=2, error_msg="falló",
+                      output_dir=str(output)),
+        _FinishedTask(killed=False, finished_ok=None, exit_code=None,
+                      duration_s=0.0),
+    ]
+    monkeypatch.setattr(run_module.RunPanel, "_offer_results",
+                        lambda self, path: None)
+    try:
+        for task in outs:
+            dock._task = task
+            dock._handle_finished()
+            assert dock._task is None
+            assert dock.runButton.isEnabled() is True
+            assert dock.runConfigWidget.isEnabled() is True
+            assert dock.outputWidget.isEnabled() is True
+            assert dock.cleanOutputCheck.isEnabled() is True
+            assert dock.configButton.isEnabled() is True
+            assert dock.cancelButton.isEnabled() is False
+            assert dock._timer.isActive() is False
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
+def test_run_panel_open_output_ramas(qgis_app, tmp_path, monkeypatch):
+    """«Abrir salida»: True no avisa; False deja warning en la barra."""
+    run_module, dock, iface = _panel_with_fake_iface(monkeypatch)
+    output = tmp_path / "salida"
+    output.mkdir()
+    opened = []
+
+    class _FakeUrl:
+        def __init__(self, path):
+            self.path = path
+
+        @staticmethod
+        def fromLocalFile(path):
+            return _FakeUrl(path)
+
+    class _FakeDesktop:
+        answer = True
+
+        @staticmethod
+        def openUrl(url):
+            opened.append(url.path)
+            return _FakeDesktop.answer
+
+    monkeypatch.setattr(run_module, "QUrl", _FakeUrl)
+    monkeypatch.setattr(run_module, "QDesktopServices", _FakeDesktop)
+    try:
+        dock._last_output = str(output)
+        _FakeDesktop.answer = True
+        dock._open_output()
+        assert opened == [str(output)]
+        assert iface.bar.calls == []
+
+        _FakeDesktop.answer = False
+        dock._open_output()
+        assert [kind for kind, _ in iface.bar.calls] == ["warning"]
+        assert "No se pudo abrir" in iface.bar.calls[0][1]
+
+        # Directorio inexistente: no se intenta abrir y se explica.
+        iface.bar.calls.clear()
+        dock._last_output = str(tmp_path / "no-existe")
+        dock._open_output()
+        assert opened == [str(output), str(output)]
+        assert "todavía no existe" in dock.statusLabel.text()
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
 
 
 def test_finalize_blindado_limpia_el_temporal_sin_propagar(

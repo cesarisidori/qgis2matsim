@@ -649,6 +649,402 @@ def test_fixture_scenario_min_e2e_sin_java(paths):
     assert fixture.read_bytes() == fixture_bytes  # tests/ nunca se escribe
 
 
+# --------------------------- F3.2: limpiar salida y viz de SimWrapper
+#
+# `overwriteFiles` / `deleteDirectoryIfExists` verificados contra matsim-libs
+# master: `ControllerConfigGroup.OVERWRITE_FILE = "overwriteFiles"` y el enum
+# `OutputDirectoryHierarchy.OverwriteFileSetting`
+# (failIfDirectoryExists, overwriteExistingFiles, deleteDirectoryIfExists).
+
+
+def test_overwrite_files_constantes_verificadas():
+    """Los valores del enum no se inventan: son los de MATSim 2026."""
+    assert run_logic.OVERWRITE_PARAM == "overwriteFiles"
+    assert run_logic.OVERWRITE_DELETE == "deleteDirectoryIfExists"
+    assert run_logic.OVERWRITE_FAIL == "failIfDirectoryExists"
+    assert run_logic.OVERWRITE_OVERWRITE == "overwriteExistingFiles"
+
+
+def test_validate_run_inputs_bloquea_salida_que_contiene_el_config(tmp_path):
+    """CRÍTICO: con «Limpiar salida» nunca se borra el escenario."""
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    scenario = tmp_path / "escenario"
+    scenario.mkdir()
+    config = scenario / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+
+    # Sin clean_output se deja pasar (MATSim falla solo con su default).
+    assert run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(scenario)) == ""
+    # Con clean_output, la salida no puede ser el directorio del config…
+    error = run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(scenario),
+        clean_output=True)
+    assert "borraría el escenario" in error
+    # …ni un ancestro suyo…
+    error = run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(tmp_path),
+        clean_output=True)
+    assert "borraría el escenario" in error
+    # …pero una subcarpeta (lo normal) sí vale.
+    assert run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config),
+        str(scenario / "output"), clean_output=True) == ""
+    # Y `RunConfig.validate()` propaga el flag.
+    assert "borraría el escenario" in run_logic.RunConfig(
+        java=str(java), jar=str(jar), mainclass="Main", memory_gb=8,
+        config=str(config), output=str(scenario), clean_output=True).validate()
+
+
+def test_validate_run_inputs_bloquea_la_raiz_de_unidad(tmp_path):
+    """La raíz de la unidad (`C:\\`, `/`) contiene el config: también se bloquea.
+
+    `_is_within` no puede comparar `parent + os.sep` cuando el padre ya termina
+    en separador (`C:\\\\`, `//`): la raíz quedaría fuera de su propio árbol y
+    MATSim borraría el escenario entero.
+    """
+    java = tmp_path / "java.exe"
+    java.write_text("", encoding="utf-8")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    config = tmp_path / "config.xml"
+    config.write_text("<config/>", encoding="utf-8")
+    root = Path(tmp_path.anchor or os.sep)
+
+    assert run_logic._is_within(str(tmp_path), str(root)) is True
+    assert run_logic._is_within(str(root), str(root)) is True
+    assert run_logic._is_within(str(tmp_path), str(tmp_path / "salida")) is False
+
+    error = run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(root),
+        clean_output=True)
+    assert "borraría el escenario" in error
+    # Desmarcado no se bloquea (comportamiento de MATSim).
+    assert run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(root)) == ""
+
+
+def test_inject_output_dir_rechaza_overwrite_vacio(tmp_path):
+    """`overwriteFiles=""` no es «no declarado»: error con los valores válidos."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controller">\n'
+        '    <param name="overwriteFiles" value=""/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is False and patched is None
+    for value in (run_logic.OVERWRITE_FAIL, run_logic.OVERWRITE_DELETE,
+                  run_logic.OVERWRITE_OVERWRITE):
+        assert value in message
+    assert list(tmp_path.glob("config-*.xml")) == []
+
+
+def test_run_config_clean_output_es_conservador():
+    """`clean_output` no borra nada salvo que la UI lo pida."""
+    assert RunConfig().clean_output is False
+
+
+def test_inject_output_dir_clean_inyecta_delete_directory(tmp_path):
+    """Checkbox marcado: `overwriteFiles=deleteDirectoryIfExists` en el temporal."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controller">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    original = config.read_bytes()
+    output = str(tmp_path / "out")
+
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), output, clean_output=True)
+    assert ok is True, message
+    try:
+        assert "limpiar salida" in message
+        doc = _config_doc(patched)
+        assert doc.param("controller", run_logic.OVERWRITE_PARAM) == (
+            run_logic.OVERWRITE_DELETE)
+        text = Path(patched).read_text(encoding="utf-8")
+        assert text.count('name="overwriteFiles"') == 1
+    finally:
+        os.remove(patched)
+    assert config.read_bytes() == original
+
+
+def test_inject_output_dir_sin_clean_no_inyecta_overwrite(tmp_path):
+    """Checkbox desmarcado: no se añade el param (default `failIfDirectoryExists`)."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controller">\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is True, message
+    try:
+        assert _config_doc(patched).param(
+            "controller", run_logic.OVERWRITE_PARAM) is None
+        assert "overwriteFiles" not in Path(patched).read_text(encoding="utf-8")
+    finally:
+        os.remove(patched)
+
+
+def test_inject_output_dir_clean_sustituye_overwrite_existente(tmp_path):
+    """Con el checkbox marcado, un valor previo se sustituye (no se duplica)."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controller">\n'
+        '    <param name="overwriteFiles" value="overwriteExistingFiles"/>\n'
+        '    <param name="outputDirectory" value="/viejo"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"), clean_output=True)
+    assert ok is True, message
+    assert "se sustituye overwriteFiles=overwriteExistingFiles" in message
+    try:
+        doc = _config_doc(patched)
+        assert doc.param("controller", run_logic.OVERWRITE_PARAM) == (
+            run_logic.OVERWRITE_DELETE)
+        text = Path(patched).read_text(encoding="utf-8")
+        assert text.count('name="overwriteFiles"') == 1
+    finally:
+        os.remove(patched)
+
+
+def test_inject_output_dir_sin_clean_respeta_overwrite_del_config(tmp_path):
+    """Sin checkbox, un `overwriteFiles` del original se conserva y se avisa."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controller">\n'
+        '    <param name="overwriteFiles" value="overwriteExistingFiles"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is True, message
+    try:
+        assert "se respeta el overwriteFiles=overwriteExistingFiles" in message
+        assert _config_doc(patched).param(
+            "controller", run_logic.OVERWRITE_PARAM) == "overwriteExistingFiles"
+    finally:
+        os.remove(patched)
+
+
+def test_inject_output_dir_crea_modulo_con_overwrite(tmp_path):
+    """Módulo creado de cero: outputDirectory y overwriteFiles en ese orden."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"), clean_output=True)
+    assert ok is True, message
+    try:
+        assert "creado" in message
+        text = Path(patched).read_text(encoding="utf-8")
+        assert text.count('name="controller"') == 1
+        assert text.index('name="outputDirectory"') < text.index(
+            'name="overwriteFiles"')
+        doc = _config_doc(patched)
+        assert doc.param("controller", run_logic.OVERWRITE_PARAM) == (
+            run_logic.OVERWRITE_DELETE)
+    finally:
+        os.remove(patched)
+
+
+def test_inject_output_dir_controler_legacy_con_overwrite(tmp_path):
+    """`controler` (legacy) con `overwriteFiles`: el valor se ve tras renombrar.
+
+    El `ConfigDoc` del original guarda una foto previa al renombrado; leer el
+    `overwriteFiles` declarado de esa foto perdería el valor y la verificación
+    del temporal fallaría. Se lee del árbol corregido.
+    """
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="controler">\n'
+        '    <param name="overwriteFiles" value="overwriteExistingFiles"/>\n'
+        '  </module>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"))
+    assert ok is True, message
+    try:
+        assert "se respeta el overwriteFiles=overwriteExistingFiles" in message
+        doc = _config_doc(patched)
+        assert doc.param("controller", run_logic.OVERWRITE_PARAM) == (
+            "overwriteExistingFiles")
+    finally:
+        os.remove(patched)
+
+
+def test_find_output_network_prefiere_el_nombre_exacto(tmp_path):
+    """Sin runId (`output_network.xml.gz`) gana al `<runId>.output_network.*`."""
+    (tmp_path / "base.output_network.xml.gz").write_bytes(b"")
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.gz")
+
+
+def test_find_output_network_sufijos_soportados(tmp_path):
+    """`.xml.gz/.lz4/.zst/.xml` (los cuatro `CompressionType` de MATSim)."""
+    assert run_logic.find_output_network(str(tmp_path)) == ""
+    assert run_logic.find_output_network("") == ""
+    (tmp_path / "output_network.xml.zst").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.zst")
+    (tmp_path / "otra_cosa.xml").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.zst")
+    # El orden de preferencia es gz > lz4 > zst > xml: un comprimido gana al
+    # `.xml` plano (MATSim escribe una sola variante según `compressionType`).
+    (tmp_path / "output_network.xml").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.zst")
+    (tmp_path / "output_network.xml.lz4").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.lz4")
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.gz")
+    for name in ("output_network.xml.gz", "output_network.xml.lz4",
+                 "output_network.xml.zst"):
+        (tmp_path / name).unlink()
+    assert run_logic.find_output_network(str(tmp_path)) == "output_network.xml"
+    assert run_logic.find_output_network(str(tmp_path / "no-existe")) == ""
+
+
+def test_find_output_network_prefiere_la_red_mas_reciente(tmp_path):
+    """Con `runId`, varios `<runId>.output_network.*`: gana el más reciente."""
+    old = tmp_path / "base.output_network.xml.gz"
+    new = tmp_path / "build.output_network.xml.gz"
+    old.write_bytes(b"")
+    new.write_bytes(b"")
+    os.utime(old, (1_600_000_000, 1_600_000_000))
+    os.utime(new, (1_700_000_000, 1_700_000_000))
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "build.output_network.xml.gz")
+    # Y el nombre exacto (sin runId) sigue ganando al prefijado, aunque sea
+    # más antiguo: es el archivo de la corrida por defecto.
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    os.utime(tmp_path / "output_network.xml.gz", (1_500_000_000, 1_500_000_000))
+    assert run_logic.find_output_network(str(tmp_path)) == (
+        "output_network.xml.gz")
+
+
+def test_simwrapper_viz_yaml_solo_campos_verificados():
+    """Campos de `viz-links-*.yaml`: title/description/network, sin inventar."""
+    text = run_logic.simwrapper_viz_yaml(
+        "output_network.xml.gz", title="Red de o'donnell",
+        description="descripción")
+    assert "title: 'Red de o''donnell'" in text
+    assert "description: 'descripción'" in text
+    assert "network: 'output_network.xml.gz'" in text
+    for invented in ("projection:", "csvFile:", "zoom:", "center:", "layout:"):
+        assert invented not in text
+    assert run_logic.simwrapper_viz_yaml("red.xml").splitlines()[-1] == (
+        "network: 'red.xml'")
+
+
+def test_ensure_simwrapper_viz_sin_red_no_escribe(tmp_path):
+    """Sin `*output_network.xml*` no se genera nada: se informa, no se avisa."""
+    ok, message, path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is None and path == ""
+    assert "output_network" in message
+    assert list(tmp_path.glob("viz-*.yaml")) == []
+    assert run_logic.ensure_simwrapper_viz("")[0] is None
+    # Un directorio inexistente sí es un error real (la corrida dijo OK).
+    assert run_logic.ensure_simwrapper_viz(str(tmp_path / "no-existe"))[0] is False
+
+
+def test_ensure_simwrapper_viz_genera_y_es_idempotente(tmp_path):
+    """Escribe `viz-links-qgis2matsim.yaml` una vez y no cambia el contenido."""
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    ok, message, path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is True, message
+    assert "generado" in message
+    assert Path(path).name == run_logic.SIMWRAPPER_VIZ_FILENAME
+    assert Path(path).name.startswith("viz-links-")
+    assert Path(path).name.endswith(".yaml")
+    text = Path(path).read_text(encoding="utf-8")
+    assert "network: 'output_network.xml.gz'" in text
+    first = Path(path).read_bytes()
+
+    ok, message, path2 = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is True and path2 == path
+    assert "ya estaba al día" in message
+    assert Path(path).read_bytes() == first
+
+    # Un `viz-links-*.yaml` previo con otro contenido se regenera y se avisa.
+    Path(path).write_text("basura", encoding="utf-8")
+    ok, message, _path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is True and "regenerado" in message
+    assert "network: 'output_network.xml.gz'" in Path(path).read_text(
+        encoding="utf-8")
+
+
+def test_ensure_simwrapper_viz_regenera_un_yaml_ilegible(tmp_path):
+    """Un viz con bytes no-UTF8 no tumba la generación: se regenera."""
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    viz = tmp_path / run_logic.SIMWRAPPER_VIZ_FILENAME
+    viz.write_bytes(b"\xff\xfe\x00basura")
+    ok, message, path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is True, message
+    assert "regenerado" in message
+    assert "network: 'output_network.xml.gz'" in Path(path).read_text(
+        encoding="utf-8")
+
+
+def test_inject_output_dir_indenta_con_un_solo_modulo(tmp_path):
+    """Un único módulo self-closing: los params se anidan, no quedan al nivel
+    de `</config>` (la indentación sale de `root.text`, no del módulo)."""
+    config = _write_config(tmp_path, (
+        '<config>\n'
+        '  <module name="global"/>\n'
+        '</config>\n'))
+    ok, message, patched = run_logic.inject_output_dir(
+        str(config), str(tmp_path / "out"), clean_output=True)
+    assert ok is True, message
+    try:
+        text = Path(patched).read_text(encoding="utf-8")
+        assert ('  <module name="controller">\n'
+                '    <param name="outputDirectory"') in text
+        assert ('    <param name="overwriteFiles" '
+                'value="deleteDirectoryIfExists"/>') in text
+        assert "  </module>\n</config>\n" in text
+        assert "\t" not in text
+    finally:
+        os.remove(patched)
+
+
+def test_ensure_simwrapper_viz_usa_la_red_con_runid(tmp_path):
+    """Red prefijada por `runId` (limpiar salida + runId): el viz la nombra."""
+    (tmp_path / "base.output_network.xml.gz").write_bytes(b"")
+    (tmp_path / "build.output_network.xml.gz").write_bytes(b"")
+    os.utime(tmp_path / "base.output_network.xml.gz", (1_600_000_000,) * 2)
+    os.utime(tmp_path / "build.output_network.xml.gz", (1_700_000_000,) * 2)
+    ok, message, path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is True, message
+    assert "network: 'build.output_network.xml.gz'" in Path(path).read_text(
+        encoding="utf-8")
+
+
+def test_ensure_simwrapper_viz_no_pisa_un_directorio(tmp_path):
+    """Un `viz-links-...yaml` que es un directorio se reporta, no propaga."""
+    (tmp_path / "output_network.xml.gz").write_bytes(b"")
+    (tmp_path / run_logic.SIMWRAPPER_VIZ_FILENAME).mkdir()
+    ok, message, path = run_logic.ensure_simwrapper_viz(str(tmp_path))
+    assert ok is False and path == ""
+    assert "SimWrapper" in message
+
+
 # ------------------------------------------- compatibilidad del config (F3.1)
 
 COMPAT_CONFIG = (
@@ -1013,7 +1409,8 @@ def test_run_paths_sugieren_el_export(tmp_path):
     config.write_text("<config/>", encoding="utf-8")
     settings = FakeSettings({run_logic.KEY_EXPORT_OUT_DIR: str(export_dir)})
 
-    assert run_logic.load_run_paths(settings) == (str(config), str(export_dir))
+    assert run_logic.load_run_paths(settings) == (
+        str(config), str(export_dir / "output"))
 
     empty = FakeSettings({run_logic.KEY_EXPORT_OUT_DIR: str(tmp_path / "vacio")})
     assert run_logic.load_run_paths(empty) == ("", "")

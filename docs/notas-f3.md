@@ -1,4 +1,4 @@
-# Notas F3 — configuración del motor, ejecución MATSim y fix de pyproj (0.5.0)
+# Notas F3 — configuración del motor, ejecución MATSim y fix de pyproj (0.5.1)
 
 F3.0 añade la configuración del motor (`ConfigDialog`) y F3.1 la ejecución de
 la simulación (`RunPanel` + `RunSimulationTask`). F3.2 (fix de crash) añade el
@@ -533,3 +533,181 @@ Condiciones del informe de revisión sobre `compat_fix_config`/CFG-005, cerradas
 Los límites que quedan son los declarados arriba (orden de documento,
 `config_v1` sin `<parameterset>` y alias `planscalcroute` sin renombrar): son
 sobre-aproximaciones que nunca dejan pasar una violación de `checkConsistency`.
+
+## F3.2 (cierre) — carpeta de salida, fin de la simulación y SimWrapper (0.5.1)
+
+Cierra el ciclo de una corrida: qué hacer con la carpeta de salida, qué
+preguntar al usuario al terminar y qué dejar preparado para SimWrapper.
+
+### Limpiar carpeta de salida (`overwriteFiles`)
+
+**Valor verificado** (matsim-libs master, no adivinado):
+
+- `matsim/src/main/java/org/matsim/core/config/groups/ControllerConfigGroup.java`:
+  `private static final String OVERWRITE_FILE = "overwriteFiles";` con
+  ``private OverwriteFileSetting overwriteFileSetting =
+  OverwriteFileSetting.failIfDirectoryExists;`` y
+  `checkConsistency` avisando de que `overwriteExistingFiles` «is not
+  recommended» y recomienda `deleteDirectoryIfExists` o
+  `failIfDirectoryExists`.
+- `matsim/src/main/java/org/matsim/core/controler/OutputDirectoryHierarchy.java`:
+  ``public enum OverwriteFileSetting {failIfDirectoryExists,
+  overwriteExistingFiles, deleteDirectoryIfExists}``; `createDirectories`
+  borra el árbol con `IOUtils.deleteDirectoryRecursively` **solo** en
+  `deleteDirectoryIfExists`, y `failIfDirectoryExists` lanza únicamente si el
+  directorio **tiene contenido**.
+
+Por eso «Limpiar carpeta de salida» se traduce a
+`<param name="overwriteFiles" value="deleteDirectoryIfExists"/>` en el módulo
+`controller`, no a `overwriteExistingFiles` (que mezcla salidas de corridas y
+MATSim desaconseja).
+
+**Cableado** (todo en la copia temporal, el config del usuario nunca se toca):
+
+- `run_dock.ui`: `cleanOutputCheck` («Limpiar carpeta de salida», `checked=true`,
+  tooltip explicativo) bajo `outputWidget` dentro del `formLayout`.
+- `RunPanel._start_run` lee el checkbox y lo mete en
+  `RunConfig.clean_output` (campo nuevo, default `False` en la dataclass: el
+  borrado solo ocurre si la UI lo pide).
+- `RunSimulationTask.run` pasa `clean_output` a `inject_output_dir`, que llama a
+  `_ensure_controller_module(tree, output, overwrite=...)`.
+- `inject_output_dir` **verifica** el temporal re-parseado: `overwriteFiles`
+  debe valer `deleteDirectoryIfExists`; si no, borra la copia y no arranca Java.
+- Desmarcado: **no se inyecta** el param (default de MATSim
+  `failIfDirectoryExists`). Si el config traía `overwriteFiles`, se respeta su
+  valor y el mensaje del log lo dice («se respeta el overwriteFiles=… del
+  config»); si está marcado y traía otro valor, se sustituye y el log lo dice
+  explícitamente («se sustituye overwriteFiles=<previo> del config»). El valor
+  declarado se lee del árbol ya corregido, no de `ConfigDoc` (cuya foto es
+  previa al renombrado `controler`→`controller`), para no perderlo en configs
+  legacy. Un `overwriteFiles` presente con `value` vacío (o sin `value`) **no**
+  se colapsa a «no declarado»: se devuelve error accionable con los tres valores
+  válidos del enum, porque MATSim no sabría interpretarlo.
+
+**Mitigaciones del borrado** (el checkbox sigue marcado por defecto, pedido por
+el usuario; el riesgo se acota, no se esconde):
+
+- `validate_run_inputs(..., clean_output=True)` **bloquea** la ejecución si la
+  salida es el directorio del config o un ancestro suyo (incluida la raíz de
+  la unidad, `C:\` o `/`): MATSim borraría el
+  escenario (`config.xml`, red, planes). Con el checkbox desmarcado no aplica
+  (MATSim falla solo con `failIfDirectoryExists` y ese es su comportamiento).
+  `RunConfig.validate()` propaga el flag.
+- `RunPanel._start_run` pide `QMessageBox.warning` «MATSim borrará TODO el
+  contenido de <ruta absoluta> antes de correr. ¿Continuar?» (Yes/No, default
+  No) cuando el checkbox está marcado y la carpeta **ya tiene contenido**; «No»
+  aborta sin crear el task. Un directorio inexistente o vacío no pregunta.
+  Corre en el hilo de UI, antes de `addTask`.
+- `load_run_paths` sugiere `<export_dir>/output` (subcarpeta) en lugar del
+  directorio del export: la sugerencia por defecto ya no apunta al escenario.
+- El directorio de salida se crea (`makedirs`) solo después de que la copia
+  temporal del config haya verificado: un config rechazado no deja carpetas.
+
+### Fin de la simulación
+
+`taskCompleted`/`taskTerminated` siguen conectados a
+`RunPanel._on_task_completed`/`_on_task_terminated` → `_handle_finished`, que ya
+corría en el hilo de UI. Ahí, **solo** si `classify_run_end` devuelve
+`kind == "ok"` y el directorio existe, se muestra
+`QMessageBox.question(parent=iface.mainWindow(),
+"Simulación completada. ¿Quieres ver los resultados?")`:
+
+- **Sí** → `_open_output()`: `QDesktopServices.openUrl(QUrl.fromLocalFile(abs))`.
+- **No** → nada (queda el `statusLabel` con el resumen).
+- Cancelada, fallida o `kind != "ok"` → **no** se pregunta; solo el estado.
+
+El hilo del task no toca `iface` ni widgets: el diálogo vive en el slot de fin.
+El guard `_ACTIVE_RUN` se libera igual que antes (`_register_active_run` conecta
+`taskCompleted`/`taskTerminated` a `_release_active_run`) y no se toca en el
+cierre nuevo. `openOutputButton` ya estaba cableado a `_open_output` y solo se
+habilita con un directorio existente; no hubo que arreglar nada.
+
+### SimWrapper
+
+**Qué se verificó en el repositorio real** (`simwrapper/simwrapper`, `main`):
+
+- `src/plugins/pluginRegistry.ts`: el visor de volúmenes se registra con
+  ``filePatterns: ['**/viz-gl-link*.y?(a)ml', '**/viz-link*.y?(a)ml']`` → un
+  `viz-links-<algo>.yaml` en la carpeta de salida abre el visor.
+- `src/plugins/links-gl/NetworkLinks.vue`: `YAMLrequirementsLinks` está vacío
+  (no hay campos obligatorios), `loadNetwork()` solo necesita `network` o
+  `geojsonFile`, y sin `csvFile`/`datasets` llama a
+  `showSimpleNetworkWithNoDatasets()` (pinta la red sola).
+- `src/js/DashboardDataManager.ts`: `getRoadNetwork` pasa `options.crs` solo si
+  el YAML trae `projection`; sin él, el parser XML usa el `coordinateSystem`
+  del `global` del `output_config.xml` (`_getEPSGfromConfig`) y, si no lo
+  encuentra, pregunta al usuario. Por eso el viz generado **no** lleva
+  `projection`: inventarla sería peor que dejarla fuera.
+- `docs/docs/matsim-link-vols.md` documenta los campos del `viz-links-*.yaml`
+  (`title`, `description`, `csvFile`, `csvBase`, `network`, `projection`,
+  `display`); `network` acepta directamente el `output_network.xml.gz` de
+  MATSim.
+
+**Qué genera el plugin**: tras una corrida con `exit code 0`, el propio task
+(llamada pura, sin Qt) deja `viz-links-qgis2matsim.yaml` en la carpeta de
+salida, solo si encuentra `*output_network.xml*`. Los sufijos siguen los cuatro
+`CompressionType` del Controler (`gzip .gz`, `lz4 .lz4`, `zst .zst`, `none`
+sin extensión), en ese orden de preferencia; entre varios nombres prefijados
+con `runId` gana el **más reciente** (`mtime`), y el nombre exacto
+(`output_network.xml.gz`) sigue ganando al `<runId>.output_network.*`:
+
+```yaml
+# Generado por QGIS2MATSim (F3.2). Ábrelo con SimWrapper
+# (https://simwrapper.app) apuntando a esta carpeta.
+title: 'Red de MATSim'
+description: 'Red de la simulación importada con QGIS2MATSim. El visor de volúmenes de SimWrapper usa las coordenadas del config de salida.'
+network: 'output_network.xml.gz'
+```
+
+Es idempotente (no reescribe si el contenido no cambia; si pisa un viz previo
+con otro contenido avisa con «regenerado»), tolera un viz ilegible
+(`UnicodeDecodeError` ⇒ se regenera) y nunca lanza. `ensure_simwrapper_viz`
+distingue tres estados: `True` (escrito/al día), `None` (no aplica: sin
+directorio de salida o sin red — el task lo registra como `Qgis.Info`, porque
+una corrida sin red no es un problema) y `False` (error real de escritura ⇒
+`Qgis.Warning`). **No** se genera ningún `dashboard-*.yaml` ni paneles de
+trips/events:
+
+- el visor de eventos **no** tiene YAML propio (`docs/docs/matsim-events.md`:
+  «There is no YAML configuration available» y «Event animations cannot be
+  embedded in a dashboard yet»);
+- los paneles de trips/traffic de los dashboards por defecto dependen de los
+  CSV que calcula el contrib `simwrapper` de MATSim (`org.matsim.simwrapper`),
+  no de archivos que produzca el Controler por sí solo;
+- ningún campo se inventa: no hay `projection`, `center`, `zoom`, `csvFile` ni
+  `layout` en el YAML generado.
+
+**Pendiente (no bloquea F3.2)**: abrir `simwrapper.app` con la carpeta cargada
+necesita servirla (SimWrapper no abre `file://` arbitrario) o usar su API; hoy
+se abre la carpeta con el navegador/SO. La detección y carga de
+`output_network`/`output_trips` como capas de QGIS queda para F3.3.
+
+### Pruebas
+
+- `plugin_tests` (Python estándar, sin Qt): `157 passed, 30 skipped` (antes de
+  F3.2: `136 passed, 20 skipped`).
+- Headless con el Python de QGIS 3.40.10 LTR: `187 passed, 1 skipped`.
+- Núcleo (raíz): `95 passed`.
+- `scripts/package_plugin.py`: `dist/qgis2matsim-0.5.1.zip`, 20 archivos,
+  versión 0.5.1, sha256
+  `b19c620d860a17c59e05cff1f02cb70bb0a439835068ee738ef68f38ea78f220`
+  (+ sidecar verificado por `--check`); `scripts/verify_plugin_zip.py` (con el
+  Python de QGIS) en verde.
+- Cobertura nueva: enum/constantes verificadas, `clean_output` (inyecta,
+  sustituye con mensaje explícito, no inyecta, respeta el valor del config,
+  módulo creado de cero con indentación anidada, módulo único self-closing,
+  `controler` legacy con `overwriteFiles`, `value=""` rechazado con los tres
+  valores válidos), bloqueo de salida que contiene el config
+  (`validate_run_inputs`, con y sin `clean_output`, subcarpeta permitida) en el
+  dock y también dentro del task (segunda barrera),
+  `load_run_paths` sugiriendo `<export>/output`, `find_output_network` (nombre
+  exacto, los cuatro sufijos, `mtime` entre prefijados, directorio
+  inexistente, cadena vacía), `simwrapper_viz_yaml` (campos y escapado),
+  `ensure_simwrapper_viz` (tri-estado sin red/directorio, idempotencia,
+  «regenerado», viz no-UTF8, directorio con el nombre del viz, red con
+  `runId`) y, con QGIS headless, la confirmación de borrado (Sí/No/vacío), el
+  bloqueo cuando la salida es el directorio del config, la reactivación de
+  controles en las cuatro salidas de `_handle_finished`, las dos ramas de
+  `_open_output` (mock de `QDesktopServices`), el diálogo de fin
+  (Sí/No/sin directorio/cancelada/fallida), el paso del checkbox al task y el
+  viz generado/no generado según el exit code (también «exit 0 sin red»).

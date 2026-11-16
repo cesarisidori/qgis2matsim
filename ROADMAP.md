@@ -21,8 +21,8 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [x] Botón de "Ejecutar Simulación" (QgsTask + QProcess, log en tiempo real, kill del árbol de procesos).
 - [x] Compatibilidad de config con MATSim 2026 (`checkConsistency`): renombrado `controler`→`controller` y dedupe de modos teleportados vs `networkModes` en el config temporal de ejecución; reglas de validación CFG-004/CFG-005 en matsimkit y en el panel.
 - [x] Inyección de `outputDirectory` en copia temporal del config (el original nunca se modifica).
-- [ ] **F3.2 (Post-proceso)**: Detección automática de outputs (`output_network`, `output_trips`, etc.) y carga básica en QGIS.
-- [ ] **Integración SimWrapper**: Botón "Ver Resultados" que lance el navegador con la carpeta de salida lista.
+- [x] **F3.2 (Post-proceso)**: cierre de la ejecución: checkbox «Limpiar carpeta de salida» (`overwriteFiles=deleteDirectoryIfExists` en el temporal, con confirmación si la carpeta no está vacía y bloqueo si la salida es/contiene el directorio del config), diálogo «¿Quieres ver los resultados?» en el slot de fin y apertura de la carpeta de salida; viz mínimo `viz-links-qgis2matsim.yaml` para SimWrapper tras una corrida correcta. La detección/carga automática de `output_network`/`output_trips` como capas de QGIS queda para F3.3.
+- [ ] **Integración SimWrapper**: hoy se abre la carpeta con el navegador/SO; falta el enlace directo a simwrapper.app con la carpeta cargada (requiere servidor local o API de SimWrapper).
 
 ## 🔵 Fase 4: Calibración y Análisis (Pendiente 📝)
 - [ ] **Carga de Conteos**: Lector de `counts.xml` o CSV para visualizar estaciones de conteo en QGIS.
@@ -37,5 +37,5 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 
 ## 💡 Ideas Sueltas / Mejoras Futuras
 - [ ] Descompresión automática de archivos `.zst` generados por MATSim para compatibilidad con herramientas antiguas.
-- [ ] Generación automática de archivos `viz-*.yaml` para SimWrapper tras la simulación.
+- [x] Generación automática de archivos `viz-*.yaml` para SimWrapper tras la simulación (mínimo verificado: red; los paneles de trips/events dependen de los CSV que produce el contrib de SimWrapper).
 - [ ] Soporte para diferentes versiones del DTD de MATSim (v4, v5).

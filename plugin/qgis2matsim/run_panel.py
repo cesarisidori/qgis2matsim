@@ -1,4 +1,4 @@
-"""Dock «Ejecución MATSim» (F3.1).
+"""Dock «Ejecución MATSim» (F3.1/F3.2).
 
 `RunPanel` es un `QDockWidget` persistente que:
 
@@ -13,6 +13,10 @@
   «Abrir salida» al terminar. El resumen de cancelación (`run_logic.
   classify_run_end`) nunca afirma «árbol terminado» si el kill no se confirmó:
   el pid huérfano sale como crítico en la barra de mensajes.
+- F3.2: el checkbox «Limpiar carpeta de salida» viaja en
+  `RunConfig.clean_output` (el task inyecta `overwriteFiles=
+  deleteDirectoryIfExists` en la copia temporal) y, tras un cierre correcto,
+  pregunta «¿Quieres ver los resultados?» desde el slot de fin (hilo de UI).
 
 El task retiene el `QProcess` en su propio hilo y usa solo la API bloqueante
 (`waitForReadyRead`/`waitForFinished`): no hay event loop en el hilo de trabajo.
@@ -21,11 +25,11 @@ El task retiene el `QProcess` en su propio hilo y usa solo la API bloqueante
 import os
 
 from qgis.core import (Qgis, QgsApplication, QgsFeedback, QgsMessageLog,
-                       QgsSettings)
+                       QgsSettings, QgsTask)
 from qgis.PyQt import uic
 from qgis.PyQt.QtCore import QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
-from qgis.PyQt.QtWidgets import QDockWidget, QPlainTextEdit
+from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 
 from .dialogs import ConfigDialog, _detach_task
 from .run_logic import (RunConfig, classify_run_end, load_run_paths,
@@ -72,16 +76,32 @@ def _release_active_run(task):
         _ACTIVE_RUN["pid"] = 0
 
 
+def _task_alive(task) -> bool:
+    """True si la tarea sigue en cola o ejecutándose (ni completa ni terminada).
+
+    `QgsTask.isActive()` es False para una tarea EN COLA todavía no arrancada, y
+    el guard debe cubrir también ese hueco: entre `addTask` y el primer tick del
+    task manager ya hay un `QProcess` reservado. Se prefiere `status()` y se cae
+    a `isActive()` para dobles de test sin ese método.
+    """
+    try:
+        status = task.status()
+    except (AttributeError, RuntimeError):
+        status = None
+    if status is not None:
+        return status in (QgsTask.Queued, QgsTask.Running)
+    try:
+        return bool(task.isActive())
+    except RuntimeError:  # el objeto C++ ya se destruyó
+        return False
+
+
 def _live_active_run():
     """Tarea registrada que sigue viva (o None). Refresca el pid del guard."""
     task = _ACTIVE_RUN.get("task")
     if task is None:
         return None
-    try:
-        active = bool(task.isActive())
-    except RuntimeError:  # el objeto C++ ya se destruyó
-        active = False
-    if active:
+    if _task_alive(task):
         _ACTIVE_RUN["pid"] = int(getattr(task, "pid", 0) or 0)
         return task
     _release_active_run(task)
@@ -173,6 +193,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
         running = self._task is not None
         self.runConfigWidget.setEnabled(not running)
         self.outputWidget.setEnabled(not running)
+        self.cleanOutputCheck.setEnabled(not running)
         self.configButton.setEnabled(not running)
         self.runButton.setEnabled(not running)
         self.cancelButton.setEnabled(running)
@@ -210,6 +231,8 @@ class RunPanel(QDockWidget, FORM_CLASS):
 
         El task inyecta `outputDirectory` en una copia temporal del config y
         borra la copia al terminar; aquí no se toca el archivo del usuario.
+        Con «Limpiar carpeta de salida» marcado se pide confirmación ANTES de
+        crear el task si la carpeta ya tiene contenido (hilo de UI).
         """
         if self._task is not None:
             return
@@ -217,9 +240,9 @@ class RunPanel(QDockWidget, FORM_CLASS):
         if pending is not None:
             pid = int(_ACTIVE_RUN.get("pid", 0) or 0)
             where = f" (pid {pid})" if pid else ""
-            msg = (f"Ya hay una simulación terminando{where}; espera a que el "
-                   "proceso muera antes de lanzar otra. Si no desaparece, "
-                   "termínalo a mano y vuelve a intentarlo.")
+            msg = (f"Ya hay una simulación en ejecución o en cola{where}; "
+                   "espera a que termine antes de lanzar otra. Si el guard no "
+                   "se libera, cancela esa ejecución y vuelve a intentarlo.")
             QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Warning)
             self._show_status(msg)
             self._push("pushWarning", msg)
@@ -227,16 +250,23 @@ class RunPanel(QDockWidget, FORM_CLASS):
         toolchain = load_toolchain(self._settings)
         config_path = self.runConfigWidget.filePath().strip()
         output = self.outputWidget.filePath().strip()
+        clean_output = self.cleanOutputCheck.isChecked()
         error = validate_run_inputs(
             toolchain.java, toolchain.jar, toolchain.mainclass,
-            toolchain.memory_gb, config_path, output)
+            toolchain.memory_gb, config_path, output,
+            clean_output=clean_output)
         if error:
             self._show_status(error)
+            return
+        if clean_output and not self._confirm_clean_output(output):
+            self._show_status("Ejecución cancelada: no se borra la carpeta "
+                              "de salida.")
             return
         run_config = RunConfig(
             java=toolchain.java, jar=toolchain.jar,
             mainclass=toolchain.mainclass, memory_gb=toolchain.memory_gb,
-            config=config_path, output=output)
+            config=config_path, output=output,
+            clean_output=clean_output)
         save_run_paths(self._settings, config_path, output)
         self.logView.clear()
         self._log_index = 0
@@ -249,11 +279,41 @@ class RunPanel(QDockWidget, FORM_CLASS):
         task.taskTerminated.connect(self._on_task_terminated)
         _register_active_run(task)
         self._timer.start()
-        self._show_status("Simulación en ejecución… (Cancelar mata el árbol "
-                          "de procesos en Windows y solo el proceso directo "
-                          "en POSIX)")
+        self._show_status("Simulación en ejecución (o terminando)… (Cancelar "
+                          "mata el árbol de procesos en Windows y solo el "
+                          "proceso directo en POSIX)")
         self._update_controls()
         QgsApplication.taskManager().addTask(task)
+
+    def _confirm_clean_output(self, output):
+        """Confirma que se puede borrar la carpeta de salida (hilo de UI).
+
+        Con «Limpiar carpeta de salida» MATSim borra el directorio completo: si
+        ya tiene contenido se pide confirmación mostrando la ruta ABSOLUTA.
+        Devuelve True si se puede arrancar. Un directorio inexistente, vacío o
+        ilegible no pregunta: no hay nada que perder y el diálogo extra solo
+        estorbaría en el caso normal (primera corrida).
+        """
+        try:
+            if not os.path.isdir(output) or not os.listdir(output):
+                return True
+        except OSError:
+            return True
+        question = (f"MATSim borrará TODO el contenido de {output} antes de "
+                    "correr. ¿Continuar?")
+        try:
+            parent = (self.iface.mainWindow() if self.iface is not None
+                      else self.window())
+            answer = QMessageBox.warning(
+                parent, "Limpiar carpeta de salida", question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        except Exception as exc:  # noqa: BLE001 - abortar es lo seguro
+            QgsMessageLog.logMessage(
+                f"No se pudo confirmar el borrado de la salida: {exc}",
+                LOG_TAG, Qgis.Critical)
+            return False
+        return answer == QMessageBox.StandardButton.Yes
 
     def _poll_log(self):
         """Vuelca el delta absoluto de `log_lines` (deque acotado) al widget."""
@@ -327,6 +387,34 @@ class RunPanel(QDockWidget, FORM_CLASS):
         QgsMessageLog.logMessage(outcome.message, LOG_TAG, level)
         self._push(pushes.get(outcome.level, "pushWarning"), outcome.message)
         self._show_status(outcome.message)
+        if outcome.kind == "ok":
+            self._offer_results(self._last_output)
+
+    def _offer_results(self, output_dir):
+        """F3.2: tras un cierre correcto, ofrece abrir la carpeta de salida.
+
+        Se ejecuta en el hilo de UI (slot de `taskCompleted`/`taskTerminated`),
+        nunca en el hilo del task: `iface` y los diálogos son objetos del GUI.
+        Cancelada o fallida no pregunta nada (basta el `statusLabel`); un
+        directorio inexistente tampoco, porque no hay nada que abrir.
+        """
+        if not output_dir or not os.path.isdir(output_dir):
+            return
+        try:
+            parent = (self.iface.mainWindow() if self.iface is not None
+                      else self.window())
+            answer = QMessageBox.question(
+                parent, "Simulación completada",
+                "Simulación completada. ¿Quieres ver los resultados?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        except Exception as exc:  # noqa: BLE001 - un diálogo no tumba el cierre
+            QgsMessageLog.logMessage(
+                f"No se pudo preguntar por los resultados: {exc}", LOG_TAG,
+                Qgis.Warning)
+            return
+        if answer == QMessageBox.StandardButton.Yes:
+            self._open_output()
 
     def _push(self, method, message):
         if self.iface is None:
