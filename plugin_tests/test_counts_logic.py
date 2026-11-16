@@ -1,0 +1,241 @@
+"""Lógica pura de la calibración F4 (sin QGIS ni Qt).
+
+Cubren el descubrimiento del archivo de volúmenes (prioridad
+``output_links.csv`` > ``linkstats.txt`` de la iteración más alta >
+``output_events.xml``), la red de respaldo, el punto medio de los links del
+``network.xml``, las filas planas de las capas (informando de los conteos sin
+link) y los mensajes de la barra de mensajes.
+"""
+
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+PLUGIN_DIR = REPO / "plugin" / "qgis2matsim"
+FIXTURES = REPO / "tests" / "fixtures"
+
+for _path in (REPO / "src", PLUGIN_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
+
+_SPEC = importlib.util.spec_from_file_location(
+    "qgis2matsim_counts_logic", PLUGIN_DIR / "counts_logic.py")
+counts_logic = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(counts_logic)
+
+from matsimkit.calibration import CalibrationResult  # noqa: E402
+from matsimkit.counts import CountStation, CountsData  # noqa: E402
+
+
+def _touch(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("x", encoding="utf-8")
+    return path
+
+
+# --------------------------------------------------------------- búsqueda
+
+
+def test_find_volume_source_prioriza_output_links(tmp_path):
+    _touch(tmp_path / "output_events.xml")
+    assert counts_logic.find_volume_source(str(tmp_path)).endswith(
+        "output_events.xml")
+    _touch(tmp_path / "ITERS" / "it.3" / "3.linkstats.txt")
+    assert counts_logic.find_volume_source(str(tmp_path)).endswith("linkstats.txt")
+    _touch(tmp_path / "output_links.csv")
+    assert counts_logic.find_volume_source(str(tmp_path)).endswith(
+        "output_links.csv")
+
+
+def test_find_volume_source_acepta_comprimidos(tmp_path):
+    _touch(tmp_path / "output_links.csv.zst")
+    assert counts_logic.find_volume_source(str(tmp_path)).endswith(
+        "output_links.csv.zst")
+
+
+def test_find_volume_source_usa_la_iteracion_mas_alta(tmp_path):
+    old = _touch(tmp_path / "ITERS" / "it.2" / "2.linkstats.txt")
+    new = _touch(tmp_path / "ITERS" / "it.10" / "10.linkstats.txt")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(new)
+    old.unlink()
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(new)
+
+
+def test_find_volume_source_sin_salida(tmp_path):
+    assert counts_logic.find_volume_source(str(tmp_path)) is None
+    assert counts_logic.find_volume_source("") is None
+    assert counts_logic.find_volume_source(str(tmp_path / "nada")) is None
+
+
+def test_find_network_source_prioriza_output_network(tmp_path):
+    _touch(tmp_path / "network.xml")
+    _touch(tmp_path / "output_network.xml")
+    assert counts_logic.find_network_source([str(tmp_path)]).endswith(
+        "output_network.xml")
+
+
+def test_find_network_source_busca_en_varias_carpetas(tmp_path):
+    other = tmp_path / "otra"
+    other.mkdir()
+    _touch(other / "network.xml")
+    assert counts_logic.find_network_source(
+        [str(tmp_path), str(other)]).endswith("network.xml")
+    assert counts_logic.find_network_source([]) is None
+
+
+# ------------------------------------------------------------------- red
+
+
+def test_network_midpoints_del_fixture():
+    points = counts_logic.network_midpoints(str(FIXTURES / "network_v1.xml"))
+    assert points["l1"] == pytest.approx((200.0, 200.5))
+    assert points["l3"] == pytest.approx((600.0, 200.5))
+    assert len(points) == 3
+
+
+def test_network_midpoints_gz():
+    points = counts_logic.network_midpoints(str(FIXTURES / "network_v2.xml.gz"))
+    assert points
+
+
+def test_network_midpoints_rechaza_otro_formato():
+    with pytest.raises(counts_logic.CalibrationWorkError) as info:
+        counts_logic.network_midpoints(str(FIXTURES / "config_v1.xml"))
+    assert "no es un network" in str(info.value)
+
+
+def test_midpoint():
+    assert counts_logic.midpoint(0, 0, 10, 20) == (5.0, 10.0)
+
+
+# ------------------------------------------------------------------ filas
+
+
+def test_counts_rows_informa_links_ausentes():
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=100.0, volumes={1: 100.0}),
+        CountStation(link_id="l2", total=50.0),
+        CountStation(link_id="l2", total=70.0, hour=3),
+    ))
+    rows, missing = counts_logic.counts_rows(counts, {"l1": (1.0, 2.0)})
+    assert missing == ["l2"]  # se lista una vez, no se descarta en silencio
+    assert rows == [{
+        "link_id": "l1", "volumen_observado": 100.0, "hora": 0,
+        "x": 1.0, "y": 2.0,
+    }]
+
+
+def test_counts_rows_preserva_la_hora_del_csv_horario():
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=10.0, volumes={4: 10.0}, hour=4),
+    ))
+    rows, missing = counts_logic.counts_rows(counts, {"l1": (0.0, 0.0)})
+    assert missing == []
+    assert rows[0]["hora"] == 4
+    assert rows[0]["volumen_observado"] == 10.0
+
+
+def test_geh_rows_redondea_a_flotantes():
+    results = [
+        CalibrationResult("l1", 100, 120.0, 1.9069),
+        CalibrationResult("l2", 50, None, None),
+    ]
+    rows = counts_logic.geh_rows(results)
+    assert rows[0] == {"link_id": "l1", "observado": 100.0,
+                       "modelado": 120.0, "geh": 1.9069,
+                       "geh_max_hora": None}
+    assert rows[1]["modelado"] is None and rows[1]["geh"] is None
+
+
+# --------------------------------------------------------------- mensajes
+
+
+def test_mensaje_conteos_menciona_los_links_ausentes():
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=1.0),
+    ), fmt="counts_v1")
+    text = counts_logic.format_counts_message(
+        counts, 10, ["l9", "l10", "l11", "l12"], "network.xml")
+    assert "1 estación" in text and "10 punto" in text
+    assert "4 link(s)" in text and "'l9'" in text and "1 más" in text
+
+
+def test_mensaje_conteos_sin_ausentes_es_breve():
+    counts = CountsData(stations=(CountStation(link_id="l1", total=1.0),))
+    text = counts_logic.format_counts_message(counts, 1, [])
+    assert "no están en la red" not in text
+    assert "1 punto" in text
+
+
+def test_mensaje_calibracion_con_geh():
+    report = {
+        "links": 4, "matched": 3, "unmatched": 1, "ok": 2, "revisar": 1,
+        "malo": 0, "pct_ok": 66.666, "mean_geh": 2.5, "max_geh": 7.0,
+        "worst_link": "l3", "scale": "diario", "coverage": 24,
+        "hourly_links": 0, "max_hourly_geh": None,
+        "evaluated": 3, "partial": 0,
+    }
+    text = counts_logic.format_calibration_message(
+        report, os.path.join("salida", "output_links.csv"), "car")
+    assert "output_links.csv" in text and "vol_car" in text
+    assert "66.7 %" in text and "peor 7.00 (l3)" in text
+    assert "1 sin volumen" in text
+    assert "GEH diario" in text and "fuente diaria" in text
+    assert "cobertura 24/24 h" in text and "GEH diario < 5" in text
+
+
+def test_mensaje_calibracion_horario_parcial():
+    report = {"links": 1, "matched": 1, "unmatched": 0, "ok": 0,
+              "revisar": 0, "malo": 0, "pct_ok": 0.0, "mean_geh": None,
+              "max_geh": None, "worst_link": "", "scale": "horario",
+              "coverage": 13, "hourly_links": 1, "max_hourly_geh": 6.3,
+              "evaluated": 0, "partial": 1}
+    text = counts_logic.format_calibration_message(
+        report, "1.linkstats.txt", hourly_source=True)
+    assert "GEH máximo horario" in text and "fuente horaria" in text
+    assert "cobertura 13/24 h" in text and "peor hora 6.30" in text
+    # No es «sin volumen»: el link está en linkstats y se pinta por su hora.
+    assert "1 con volumen simulado" in text
+    assert "sin volumen" not in text
+
+
+def test_mensaje_conteos_menciona_avisos():
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=1.0),
+    ), fmt="counts_v2", warnings=("l9 omitida: sin volúmenes",))
+    text = counts_logic.format_counts_message(counts, 1, [], "network.xml")
+    assert "Aviso: l9 omitida" in text
+
+
+def test_existing_dir(tmp_path):
+    assert counts_logic.existing_dir(str(tmp_path)) == str(tmp_path)
+    file_path = tmp_path / "proyecto.qgs"
+    file_path.write_text("x", encoding="utf-8")
+    assert counts_logic.existing_dir(str(file_path)) == str(tmp_path)
+    assert counts_logic.existing_dir("", str(tmp_path / "nada" / "x")) is None
+
+
+def test_constantes_de_persistencia():
+    assert counts_logic.COUNTS_GPKG.endswith(".gpkg")
+    assert counts_logic.CALIBRATION_GPKG.endswith(".gpkg")
+    assert counts_logic.COUNTS_GPKG != counts_logic.CALIBRATION_GPKG
+
+
+def test_volumes_are_hourly():
+    from matsimkit.calibration import LinkVolumes
+
+    assert counts_logic.volumes_are_hourly(
+        LinkVolumes(daily={"l1": 1}, hourly={"l1": {1: 1}}))
+    assert not counts_logic.volumes_are_hourly(LinkVolumes(daily={"l1": 1}))
+
+
+def test_load_volumes_lee_output_links(tmp_path):
+    path = tmp_path / "output_links.csv"
+    path.write_text("link,vol_car\nl1,1000\n", encoding="utf-8")
+    volumes = counts_logic.load_volumes(str(path))
+    assert volumes.daily == {"l1": 1000.0}
+    assert volumes.mode == "car"

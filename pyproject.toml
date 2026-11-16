@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "matsimkit"
-version = "0.1.0"
-description = "Nucleo Python para editar y validar escenarios MATSim: I/O round-trip, validacion, GeoPackage (Fase F1)."
+version = "0.2.0"
+description = "Nucleo Python para editar, validar y calibrar escenarios MATSim: I/O round-trip, validacion, GeoPackage, conteos y GEH (F1/F4)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }

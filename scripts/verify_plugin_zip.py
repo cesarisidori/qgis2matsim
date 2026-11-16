@@ -8,7 +8,7 @@ al activar el plugin:
 1. ``qgis2matsim`` importa desde el árbol extraído y expone ``classFactory``.
 2. ``metadata.txt`` parsea y la versión del ZIP coincide con el nombre.
 3. ``classFactory(iface)`` construye ``MatsimPlugin``, ``initGui()`` registra
-   las 4 acciones, el menú ``&MATSim`` y los iconos de toolbar; la acción del
+   las 7 acciones, el menú ``&MATSim`` y los iconos de toolbar; la acción del
    panel crea el dock de validación y la de ejecución el dock de simulación
    (2 docks con sus objectName) y ``unload()`` lo deja todo limpio (sin
    excepciones y sin elementos huérfanos, incluidos ambos docks).
@@ -240,13 +240,16 @@ def verify(zip_path: Path) -> int:
                 "qgis2matsimExport",
                 "qgis2matsimValidate",
                 "qgis2matsimRun",
+                "qgis2matsimCounts",
+                "qgis2matsimCalibrate",
+                "qgis2matsimRestoreStyle",
             }
-            if len(actions) != 4 or object_names != expected_actions:
+            if len(actions) != 7 or object_names != expected_actions:
                 return _fail(
-                    "initGui() no registró las 4 acciones esperadas: "
+                    "initGui() no registró las 7 acciones esperadas: "
                     f"{sorted(object_names)}"
                 )
-            if len(iface.menu_actions) != 4:
+            if len(iface.menu_actions) != 7:
                 return _fail(
                     f"initGui() registró {len(iface.menu_actions)} entradas de menú"
                 )
@@ -256,12 +259,12 @@ def verify(zip_path: Path) -> int:
                     "initGui() registró el menú "
                     f"{sorted(menu_names)}; se espera ['&MATSim']"
                 )
-            if len(iface.toolbar_actions) != 4:
+            if len(iface.toolbar_actions) != 7:
                 return _fail(
                     "initGui() registró "
                     f"{len(iface.toolbar_actions)} iconos de toolbar"
                 )
-            print("OK initGui: 4 acciones, menú MATSim y 4 iconos")
+            print("OK initGui: 7 acciones, menú MATSim y 7 iconos")
 
             validate_action = next(
                 (action for action in actions

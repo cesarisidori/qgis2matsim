@@ -1,9 +1,12 @@
 # matsimkit — núcleo F1
 
-Núcleo Python (MIT) para editar y validar escenarios MATSim sobre base GIS.
+Núcleo Python (MIT) para editar, validar y calibrar escenarios MATSim sobre base GIS.
 **F1**: I/O con round-trip, modelo, grafo, validación (SARIF), storage GeoPackage,
-sesión y CLI. Sin QGIS (F2) y sin ejecución de MATSim en el núcleo: la
-simulación la lanza el plugin por subproceso (F3).
+sesión y CLI. F4 añade conteos (`read_counts`: counts.xml v1/v2 y CSV) y
+calibración (`geh`, `calibrate`, `read_link_volumes`: `output_links.csv`,
+`linkstats.txt` y eventos) con regla de COBERTURA: el GEH diario exige un
+conteo de 24 h; con conteo parcial solo se compara hora a hora. Sin QGIS (F2) y sin ejecución de MATSim en el
+núcleo: la simulación la lanza el plugin por subproceso (F3).
 
 ## Instalar
 
@@ -37,6 +40,9 @@ Exit codes de `validate`: `0` sin findings ≥ warn (waived no cuentan) · `1` e
 | transitSchedule (v1/v2) | ✔ | ✔ (stops/líneas) | ✔ | R0/R1/R2 |
 | config (v1/v2) | ✔ | ✔ (params) | ✔ | R0/R1/R2 |
 | households/vehicles/transit_vehicles/counts (XSD) | retención fiel | ✘ | passthrough verbatim | R0 |
+
+Los conteos se leen además con `matsimkit.counts.read_counts` (v1/v2 y CSV),
+fuera del modelo de escenario: el export sigue siendo passthrough verbatim.
 
 - **R0**: export sin edición ⇒ bytes idénticos (incl. `.gz`/`.zst`).
 - **R1**: con edición, releer = mismo modelo + cambios; MATSim parsea sin warnings nuevos.

@@ -71,6 +71,8 @@ REQUIRED_FILES = (
     "run_logic.py",
     "tasks.py",
     "layers.py",
+    "counts_logic.py",
+    "counts_layers.py",
     "panel.py",
     "run_panel.py",
     "dialog_import.ui",

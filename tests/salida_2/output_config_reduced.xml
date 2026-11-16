@@ -5,6 +5,8 @@
 		<!-- Default=1000. Last Iteration of a simulation. -->
 		<param name="lastIteration" value="10" />
 		<param name="outputDirectory" value="C:\Cesar\00_PROYECTOS_GIT\matsim_plugin\qgis2matsim\tests\salida_2" />
+		<!-- Possible values: failIfDirectoryExists,overwriteExistingFiles,deleteDirectoryIfExists -->
+		<param name="overwriteFiles" value="deleteDirectoryIfExists" />
 	</module>
 	<module name="network" >
 		<param name="inputNetworkFile" value="network.xml" />

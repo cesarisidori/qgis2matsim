@@ -4,14 +4,19 @@ Detección por extensión y, como respaldo, magic bytes (IOUtils.java de matsim-
 acepta .gz/.bz2/.zst; eqasim emite output_events.xml.zst).
 - .gz y .bz2: stdlib.
 - .zst: requiere `zstandard` (extra `fast`); sin él, error con mensaje claro.
+  La lectura es STREAMING (`io.BufferedReader` sobre el descompresor) y cruza
+  frames concatenadas (`read_across_frames=True`): un `cat a.zst b.zst` no se
+  trunca. Los errores de descompresión se traducen a `OSError` con el archivo
+  en el mensaje (un .zst corrupto no llega como excepción de `zstandard`).
 Hard deps = stdlib: este módulo nunca debe importar nada no-stdlib en el import.
 """
 from __future__ import annotations
 
 import bz2
 import gzip
+import io
 import os
-from typing import BinaryIO, Callable, ContextManager, Iterator
+from typing import BinaryIO, ContextManager, Iterator
 
 GZ_MAGIC = b"\x1f\x8b"
 BZ2_MAGIC = b"BZh"
@@ -49,37 +54,73 @@ def _peek_magic(path: str, n: int = 8) -> bytes:
         return fh.read(n)
 
 
-def _zstd_reader(raw: BinaryIO) -> Callable[[int], bytes]:
-    try:
-        import zstandard  # type: ignore
-    except ImportError:  # pragma: no cover - test force_importa_cubierta aparte
-        raise CompressUnavailable(
-            "Compresión .zst requiere el paquete 'zstandard' (pip install matsimkit[fast])."
-        )
-    dec = zstandard.ZstdDecompressor().stream_reader(raw)
-    return dec.read
+class _ZstdStream(io.RawIOBase):
+    """Stream binario de un `.zst` que traduce los errores de zstandard.
+
+    `readinto` es lo único que necesita `io.BufferedReader`; cualquier
+    `ZstdError` (frame corrupta, truncada, parámetros no soportados) se
+    convierte en `OSError` con la ruta, de modo que la capa de arriba muestre
+    un error accionable y no «Error inesperado».
+    """
+
+    def __init__(self, fh: BinaryIO, path: str) -> None:
+        self._fh = fh
+        self._path = path
+        try:
+            import zstandard  # type: ignore
+        except ImportError:  # pragma: no cover - cubierto por test aparte
+            self._fh.close()
+            raise CompressUnavailable(
+                "Compresión .zst requiere el paquete 'zstandard' "
+                "(pip install matsimkit[fast]).")
+        self._zstd_error = zstandard.ZstdError
+        try:
+            self._reader = zstandard.ZstdDecompressor().stream_reader(
+                fh, read_across_frames=True)
+        except TypeError:  # zstandard antiguo sin el parámetro
+            self._reader = zstandard.ZstdDecompressor().stream_reader(fh)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        try:
+            data = self._reader.read(len(buffer))
+        except self._zstd_error as exc:
+            raise OSError(
+                f"No se pudo descomprimir {self._path}: {exc}") from exc
+        count = len(data)
+        buffer[:count] = data
+        return count
+
+    def close(self) -> None:
+        try:
+            self._reader.close()
+        except Exception:  # noqa: BLE001 - cerrar nunca debe enmascarar el flujo
+            pass
+        finally:
+            self._fh.close()
+            super().close()
 
 
 def open_binary(path: str) -> ContextManager[BinaryIO]:
-    """Abre un archivo de escenario para lectura binaria transparente."""
+    """Abre un archivo de escenario para lectura binaria transparente.
+
+    `.zst` devuelve un `io.BufferedReader` real (streaming, no `BytesIO`).
+    """
     kind = detect_kind(path)
     if kind == "gz":
         return gzip.open(path, "rb")
     if kind == "bz2":
         return bz2.open(path, "rb")
     if kind == "zst":
-        fh = open(path, "rb")
+        raw = open(path, "rb")
         try:
-            reader = _zstd_reader(fh)
-            # Wrapper mínimo tipo archivo
-            import io as _io
-
-            data = reader(-1)
-            fh.close()
-            return _io.BytesIO(data)  # simple: .zst en F1 se carga entero en memoria
+            stream = _ZstdStream(raw, path)
         except Exception:
-            fh.close()
+            raw.close()
             raise
+        return io.BufferedReader(stream)
     return open(path, "rb")
 
 

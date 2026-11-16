@@ -28,7 +28,7 @@ Campos obligatorios para plugins.qgis.org (todos presentes y no vacíos):
 | `qgisMinimumVersion` | `3.28` |
 | `description` | descripción de una línea (importar/validar/exportar MATSim) |
 | `about` | descripción larga con el motor matsimkit |
-| `version` | `0.5.1` |
+| `version` | `0.6.0` |
 | `author` | `Cesar Sidori` |
 | `email` | `cesarisidori@gmail.com` |
 | `repository` | `https://github.com/cesarisidori/qgis2matsim` |
@@ -42,7 +42,7 @@ Campos recomendados/ya presentes:
 - `license=GPL-2.0-or-later`.
 - `tags=transport,planning,matsim,traffic`, `category=Vector`,
   `hasProcessingProvider=no`.
-- `experimental=True` para la 0.5.1 (ver §7).
+- `experimental=True` para la 0.6.0 (ver §7).
 
 Comprobación automática: `scripts/package_plugin.py --check` exige los ocho
 campos obligatorios y que la versión de dentro del ZIP coincida con el nombre
@@ -161,7 +161,7 @@ $env:PYTHONPATH = "C:\Program Files\QGIS 3.40.10\apps\qgis-ltr\python"
 
 El script descomprime en un temporal, apunta `QGIS_PLUGINPATH` al directorio
 padre, importa `qgis2matsim`, comprueba `classFactory`, parsea `metadata.txt`,
-verifica las 4 acciones/menú `&MATSim`/toolbar, dispara las acciones de dock
+verifica las 7 acciones/menú `&MATSim`/toolbar, dispara las acciones de dock
 (crean exactamente 2 docks: `qgis2matsimValidationDock` y
 `qgis2matsimRunDock`) y ejercita `unload()` con un
 `iface` stub (sin acciones, menú, iconos ni docks colgados; `unload()`

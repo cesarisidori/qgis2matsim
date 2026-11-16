@@ -1,0 +1,5 @@
+# Generado por QGIS2MATSim (F3.2). Ábrelo con SimWrapper
+# (https://simwrapper.app) apuntando a esta carpeta.
+title: 'Red de MATSim'
+description: 'Red de la simulación importada con QGIS2MATSim. El visor de volúmenes de SimWrapper usa las coordenadas del config de salida.'
+network: 'output_network.xml.zst'

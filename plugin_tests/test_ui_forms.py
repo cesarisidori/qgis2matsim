@@ -7,7 +7,8 @@ guarda como propiedad y `uic` la traduce a
 modo que `setupUi` lanzaba `AttributeError` al abrir el diálogo.
 
 Los tests de Qt requieren QGIS/PyQGIS: sin él se saltan (`importorskip`) para
-que `python -m pytest -q plugin_tests` siga verde en CI. Con QGIS (headless,
+que `python -m pytest -q plugin_tests` siga verde en CI. La `QgsApplication`
+headless es la fixture `qgis_app` de `conftest.py` (una por sesión). Con QGIS (headless,
 `QT_QPA_PLATFORM=offscreen`) instancian los diálogos y el dock reales,
 comprueban que `setupUi` no falla y que el estiramiento de la última columna se
 aplica desde Python con `horizontalHeader().setStretchLastSection(True)`.
@@ -29,47 +30,6 @@ FORMS = ("dialog_import.ui", "dialog_export.ui", "dialog_config.ui",
 for _path in (REPO / "src", PLUGIN_ROOT):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
-
-
-def _require_qgis():
-    pytest.importorskip("qgis.PyQt", reason="requiere QGIS/PyQGIS instalado")
-    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
-
-
-def _qgis_prefix():
-    """Prefijo de instalación de QGIS para `QgsApplication.setPrefixPath`."""
-    prefix = os.environ.get("QGIS_PREFIX_PATH", "")
-    if prefix and os.path.isdir(prefix):
-        return prefix
-    import qgis
-
-    candidate = Path(qgis.__file__).resolve().parents[2]
-    if (candidate / "resources").is_dir():
-        return str(candidate)
-    return ""
-
-
-@pytest.fixture(scope="module")
-def qgis_app():
-    """`QgsApplication` headless compartida por los tests de widgets."""
-    _require_qgis()
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from qgis.PyQt.QtWidgets import QApplication
-    from qgis.core import QgsApplication
-
-    existing = QApplication.instance()
-    if existing is not None:
-        yield existing
-        return
-    prefix = _qgis_prefix()
-    if prefix:
-        QgsApplication.setPrefixPath(prefix, True)
-    app = QgsApplication([], True)
-    app.initQgis()
-    try:
-        yield app
-    finally:
-        app.exitQgis()
 
 
 def test_forms_do_not_declare_table_stretch_property():

@@ -1,22 +1,37 @@
-"""Clase principal del plugin QGIS2MATSim (F3.1).
+"""Clase principal del plugin QGIS2MATSim (F4).
 
-Registra cuatro acciones (importar, exportar, panel de validación y ejecución
-de la simulación), un submenú MATSim en el menú Plugins y los iconos de la
-toolbar de plugins. Importar abre `ImportDialog`; exportar abre `ExportDialog`;
-el panel de validación y el dock de ejecución son `QDockWidget` persistentes que
-alternan con su acción (sin diálogo).
+Registra SIETE acciones en el menú `&MATSim` y en la toolbar: importar,
+exportar, panel de validación, ejecución de la simulación, «Cargar Conteos»,
+«Ver Calibración» y «Restaurar simbología». Importar/exportar abren sus
+diálogos; validación y ejecución son `QDockWidget` persistentes; las tres de
+calibración trabajan sobre la capa de red (conteos, GEH y restauración del
+estilo previo). `readProject` avisa si un proyecto guardado tiene estilo de
+calibración sin datos GEH (tabla no persistida).
 """
 
 import os
 
-from qgis.core import Qgis, QgsApplication, QgsMessageLog
-from qgis.PyQt.QtCore import Qt
+from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject,
+                       QgsSettings)
+from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction
+from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMessageBox
 
+from .counts_layers import (apply_geh_style, build_geh_table,
+                            create_counts_layer, find_network_layer,
+                            join_geh_layer, layer_midpoints,
+                            layers_with_stale_geh_style, persist_layer,
+                            restore_previous_style)
+from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
+                           KEY_COUNTS, KEY_COUNTS_DIR, counts_rows,
+                           existing_dir, find_network_source,
+                           find_volume_source, format_calibration_message,
+                           format_counts_message, geh_rows, load_volumes,
+                           network_midpoints, volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
-from .import_logic import warmup_pyproj
+from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
+from .run_logic import KEY_EXPORT_OUT_DIR, KEY_RUN_CONFIG, KEY_RUN_OUTPUT
 from .run_panel import RunPanel, cancel_active_run
 
 MENU_NAME = "&MATSim"
@@ -25,6 +40,19 @@ DOCK_OBJECT_NAME = "qgis2matsimValidationDock"
 VALIDATE_ACTION = "qgis2matsimValidate"
 RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
 RUN_ACTION = "qgis2matsimRun"
+COUNTS_ACTION = "qgis2matsimCounts"
+CALIBRATE_ACTION = "qgis2matsimCalibrate"
+RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
+
+#: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
+#: aceptan: XML/CSV/TXT/TSV y .gz/.bz2/.zst/.zstd).
+COUNTS_FILTER = (
+    "Conteos (*.xml *.csv *.txt *.tsv "
+    "*.xml.gz *.xml.bz2 *.xml.zst *.xml.zstd "
+    "*.csv.gz *.csv.bz2 *.csv.zst *.csv.zstd "
+    "*.txt.gz *.txt.bz2 *.txt.zst *.txt.zstd "
+    "*.tsv.gz *.tsv.bz2 *.tsv.zst *.tsv.zstd);;"
+    "Todos los archivos (*)")
 
 
 class MatsimPlugin:
@@ -40,6 +68,7 @@ class MatsimPlugin:
         self.validation_dock = None
         self.run_dock = None
         self.about_to_quit_connected = False
+        self.project_read_connected = False
 
     def initGui(self):
         """Crea las acciones, el menú y los iconos de toolbar."""
@@ -52,6 +81,7 @@ class MatsimPlugin:
         if warning:
             QgsMessageLog.logMessage(warning, "QGIS2MATSim", Qgis.Warning)
         self._connect_about_to_quit()
+        self._connect_project_read()
         icon_path = os.path.join(self.plugin_dir, "icon.png")
         self.actions = [
             self._create_action(
@@ -80,6 +110,24 @@ class MatsimPlugin:
                 icon_path,
                 checkable=True,
             ),
+            self._create_action(
+                "Cargar Conteos",
+                COUNTS_ACTION,
+                self._load_counts,
+                icon_path,
+            ),
+            self._create_action(
+                "Ver Calibración",
+                CALIBRATE_ACTION,
+                self._show_calibration,
+                icon_path,
+            ),
+            self._create_action(
+                "Restaurar simbología de la red",
+                RESTORE_STYLE_ACTION,
+                self._restore_network_style,
+                icon_path,
+            ),
         ]
         for action in self.actions:
             self.iface.addPluginToMenu(MENU_NAME, action)
@@ -88,6 +136,7 @@ class MatsimPlugin:
     def unload(self):
         """Elimina menú, toolbar, diálogos y conexiones creados por initGui()."""
         self._disconnect_about_to_quit()
+        self._disconnect_project_read()
         for action in self.actions:
             slot = self.slots.pop(action.objectName(), None)
             if slot is not None:
@@ -166,6 +215,45 @@ class MatsimPlugin:
             except (TypeError, RuntimeError):
                 pass
         self.about_to_quit_connected = False
+
+    def _connect_project_read(self):
+        """Avisa tras abrir un proyecto con estilo GEH pero sin tabla unida."""
+        project = QgsProject.instance()
+        if project is None:
+            return
+        try:
+            project.readProject.connect(self._on_project_read)
+            self.project_read_connected = True
+        except (TypeError, RuntimeError):
+            self.project_read_connected = False
+
+    def _disconnect_project_read(self):
+        project = QgsProject.instance()
+        if project is not None and self.project_read_connected:
+            try:
+                project.readProject.disconnect(self._on_project_read)
+            except (TypeError, RuntimeError):
+                pass
+        self.project_read_connected = False
+
+    def _on_project_read(self, *_args):
+        """Diferido: los joins se restauran después de leer el proyecto."""
+        QTimer.singleShot(0, self._warn_stale_geh_style)
+
+    def _warn_stale_geh_style(self):
+        """Mensaje accionable si el mapa quedaría gris por falta de tabla GEH."""
+        try:
+            stale = layers_with_stale_geh_style(QgsProject.instance())
+        except Exception as exc:  # noqa: BLE001 - nunca romper la carga
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Warning)
+            return
+        if not stale:
+            return
+        text = ("El proyecto tiene estilo de calibración sin datos GEH en: "
+                + ", ".join(stale)
+                + ". Vuelve a ejecutar «Ver Calibración» para repintar.")
+        QgsMessageLog.logMessage(text, "QGIS2MATSim", Qgis.Warning)
+        self.iface.messageBar().pushWarning("QGIS2MATSim", text)
 
     def _on_about_to_quit(self):
         """Cierre de QGIS: cancela el dock y cualquier ejecución registrada."""
@@ -275,3 +363,292 @@ class MatsimPlugin:
             if self.export_dialog is not None:
                 self.export_dialog.deleteLater()
                 self.export_dialog = None
+
+    # ------------------------------------------------------ calibración F4
+
+    def _network_search_dirs(self, settings) -> list[str]:
+        """Carpetas donde buscar red/volúmenes si no hay capa de red activa.
+
+        Salida y config de la última corrida (F3) y el directorio del último
+        export (F2.2). De cada valor se toma el directorio si es un archivo.
+        """
+        directories = []
+        for key in (KEY_RUN_OUTPUT, KEY_RUN_CONFIG, KEY_EXPORT_OUT_DIR):
+            value = settings.value(key, "", type=str)
+            if not value:
+                continue
+            directories.append(value if os.path.isdir(value)
+                                else os.path.dirname(value))
+        return directories
+
+    def _persistence_base(self, settings) -> str | None:
+        """Carpeta donde persistir conteos/calibración como GeoPackage.
+
+        Se prefiere la salida de la última corrida; después la carpeta del
+        proyecto, el export y el config. Devuelve ``None`` si ninguna existe
+        (se trabajará con capas de memoria y se avisará).
+        """
+        project = QgsProject.instance()
+        home = project.homePath() or ""
+        project_file = project.fileName() or ""
+        return existing_dir(
+            settings.value(KEY_RUN_OUTPUT, "", type=str),
+            home or project_file,
+            settings.value(KEY_EXPORT_OUT_DIR, "", type=str),
+            settings.value(KEY_RUN_CONFIG, "", type=str),
+        )
+
+    def _confirm_network_layer(self, layer) -> bool:
+        """Pregunta antes de usar como red una capa que solo tiene ``id``."""
+        try:
+            answer = QMessageBox.question(
+                self.iface.mainWindow(), "QGIS2MATSim",
+                f"La capa «{layer.name()}» tiene un campo de id pero no "
+                "señales de red MATSim (capacity/freespeed/from_id/to_id). "
+                "¿Usarla como red para la calibración?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            return answer == QMessageBox.Yes
+        except Exception:  # noqa: BLE001 - sin diálogo se falla cerrado
+            return False
+
+    def _load_counts(self, _checked=False):
+        """«Cargar Conteos»: counts.xml/CSV → capa de puntos «Conteos»."""
+        try:
+            from matsimkit import read_counts
+
+            settings = QgsSettings()
+            last_dir = settings.value(KEY_COUNTS_DIR, "", type=str)
+            path, _selected = QFileDialog.getOpenFileName(
+                self.iface.mainWindow(), "Cargar conteos (counts.xml o CSV)",
+                last_dir, COUNTS_FILTER)
+            if not path:
+                return
+            counts = read_counts(path)
+
+            project = QgsProject.instance()
+            layer, _field = find_network_layer(
+                self.iface, project, confirm=self._confirm_network_layer)
+            note = ""
+            if layer is not None:
+                midpoints, _id_field = layer_midpoints(layer)
+                crs = layer.crs()
+                network_source = layer.name()
+                if not crs.isValid():
+                    note = (" La red no tiene CRS válido: la capa «Conteos» se "
+                            "crea sin CRS y los puntos usan sus coordenadas.")
+            else:
+                source = find_network_source(self._network_search_dirs(settings))
+                if source is None:
+                    self.iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        "No hay red para situar los conteos: activa la capa de "
+                        "links (campo id) o ejecuta/exporta un escenario con "
+                        "network.xml u output_network.xml.")
+                    return
+                midpoints = network_midpoints(source)
+                crs = project.crs()
+                canvas = self.iface.mapCanvas()
+                if (not crs.isValid()) and canvas is not None:
+                    crs = canvas.mapSettings().destinationCrs()
+                network_source = source
+                if crs.isValid():
+                    note = (f" La red XML no declara CRS: los puntos usan el "
+                            f"CRS del proyecto ({crs.authid()}).")
+                else:
+                    note = (" La red XML no declara CRS y el proyecto no tiene "
+                            "CRS: los puntos se dibujan con coordenadas crudas.")
+
+            rows, missing = counts_rows(counts, midpoints)
+            if not rows:
+                sample = ", ".join(repr(link) for link in missing[:5])
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"Ningún link del conteo ({sample}) existe en la red: "
+                    "revisa que los loc_id/refId sean ids de link de MATSim.")
+                return
+
+            layer = create_counts_layer(project, rows, crs)
+            base = self._persistence_base(settings)
+            if base:
+                persisted = persist_layer(
+                    project, layer, os.path.join(base, COUNTS_GPKG),
+                    layer.name())
+                if persisted is None:
+                    note += (" No se pudo persistir «Conteos» como GeoPackage: "
+                             "al reabrir el proyecto la capa no estará.")
+            settings.setValue(KEY_COUNTS, path)
+            settings.setValue(KEY_COUNTS_DIR, os.path.dirname(path))
+            message = format_counts_message(
+                counts, len(rows), missing, network_source) + note
+            if missing:
+                self.iface.messageBar().pushWarning("QGIS2MATSim", message)
+            else:
+                self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "cargar los conteos")
+
+    def _show_calibration(self, _checked=False):
+        """«Ver Calibración»: calcula el GEH de la última corrida y lo pinta.
+
+        Lee los conteos de la última acción «Cargar Conteos» y los volúmenes
+        simulados de la salida registrada por el dock de ejecución
+        (`QGIS2MATSim/run/output`). Etiqueta la escala (diario vs máximo
+        horario) y la cobertura; sin capa de red, conteos o volúmenes no se
+        pinta nada y el mensaje dice exactamente qué falta.
+        """
+        try:
+            from matsimkit import calibrate, read_counts
+            from matsimkit.calibration import summary
+
+            settings = QgsSettings()
+            project = QgsProject.instance()
+            layer, target_field = find_network_layer(
+                self.iface, project, confirm=self._confirm_network_layer)
+            if layer is None or not target_field:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No hay capa de red activa con campo de id de link (id/"
+                    "link_id): activa la capa «MATSim links» importada o "
+                    "exportada antes de ver la calibración.")
+                return
+
+            counts_path = settings.value(KEY_COUNTS, "", type=str)
+            if not counts_path or not os.path.isfile(counts_path):
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No hay conteos cargados: ejecuta antes «Cargar Conteos».")
+                return
+
+            output_dir = settings.value(KEY_RUN_OUTPUT, "", type=str)
+            volume_source = find_volume_source(output_dir) if output_dir else None
+            if volume_source is None:
+                for directory in self._network_search_dirs(settings):
+                    volume_source = find_volume_source(directory)
+                    if volume_source is not None:
+                        break
+            if volume_source is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No encuentro volúmenes simulados: se busca output_links.csv "
+                    "(o .csv.gz/.csv.zst), ITERS/it.N/N.linkstats.txt y "
+                    "output_events.xml en la carpeta de salida de la última "
+                    f"corrida ({output_dir or 'sin registrar'}). Ejecuta la "
+                    "simulación con el dock «Ejecución MATSim» o indica su salida.")
+                return
+
+            counts = read_counts(counts_path)
+            volumes = load_volumes(volume_source)
+            results = calibrate(counts, volumes)
+            report = summary(results)
+            if not results:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim", "Los conteos no tienen links que comparar.")
+                return
+            if report["evaluated"] == 0 and report["hourly_links"] == 0:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"Ningún link del conteo se puede comparar con "
+                    f"{os.path.basename(volume_source)}: o no están en el "
+                    "archivo, o el conteo es diario de 0/0 y no hay GEH que "
+                    "calcular. Revisa los ids de link y los volúmenes.")
+                return
+
+            table = build_geh_table(project, geh_rows(results), layer,
+                                    target_field)
+            if table is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No se pudo crear la tabla de calibración (GEH).")
+                return
+            base = self._persistence_base(settings)
+            if base:
+                persisted = persist_layer(
+                    project, table, os.path.join(base, CALIBRATION_GPKG),
+                    table.name())
+                if persisted is None:
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        "No se pudo persistir la tabla de calibración: al "
+                        "reabrir el proyecto el mapa quedará gris. Vuelve a "
+                        "ejecutar «Ver Calibración».")
+                else:
+                    table = persisted
+
+            if not join_geh_layer(layer, table, target_field):
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    f"No se pudo unir la tabla de GEH a «{layer.name()}»: "
+                    f"ningún valor de link_id coincide con el campo "
+                    f"«{target_field}». Comprueba que la capa es la red de la "
+                    "corrida y que sus ids son los de MATSim.")
+                return
+            apply_geh_style(layer)
+            message = format_calibration_message(
+                report, volume_source, volumes.mode,
+                volumes_are_hourly(volumes))
+            self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+            if report["scale"] == "horario":
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"Conteo parcial (cobertura {report['coverage']}/24 h): no "
+                    "hay GEH diario; el mapa pinta el máximo horario "
+                    "(geh_max_hora) y la tabla conserva el desglose por hora.")
+            elif report["partial"] and not volumes_are_hourly(volumes):
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"{report['partial']} link(s) con conteo parcial no se "
+                    "comparan contra el volumen diario; usa linkstats.txt o "
+                    "completa esas estaciones a 24 h.")
+            if report["unmatched"]:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"{report['unmatched']} link(s) del conteo no están en "
+                    f"{os.path.basename(volume_source)}: quedan en gris "
+                    "(sin GEH).")
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "calcular la calibración")
+
+    def _restore_network_style(self, _checked=False):
+        """Devuelve a la capa de red el estilo guardado antes del GEH."""
+        try:
+            layer, _field = find_network_layer(
+                self.iface, QgsProject.instance(),
+                confirm=self._confirm_network_layer)
+            if layer is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "No hay capa de red activa para restaurar la simbología.")
+                return
+            if restore_previous_style(layer):
+                self.iface.messageBar().pushSuccess(
+                    "QGIS2MATSim",
+                    f"Simbología previa restaurada en «{layer.name()}».")
+            else:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"«{layer.name()}» no tiene una simbología guardada por "
+                    "QGIS2MATSim (aún no se aplicó la calibración o ya se "
+                    "restauró).")
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"No se pudo restaurar la simbología: {exc}")
+
+    def _report_calibration_error(self, exc, action: str):
+        """Mensaje accionable de un fallo de F4 (nunca se traga el detalle)."""
+        try:
+            from matsimkit.calibration import CalibrationError
+            from matsimkit.compress import CompressUnavailable
+            from matsimkit.counts import CountsError
+        except ImportError:
+            text = f"{MISSING_DEPENDENCY_MSG} ({exc})"
+        else:
+            known = (CompressUnavailable, CountsError, CalibrationError,
+                     CalibrationWorkError)
+            if isinstance(exc, known):
+                text = str(exc)
+            else:
+                QgsMessageLog.logMessage(
+                    f"{type(exc).__name__}: {exc}", "QGIS2MATSim", Qgis.Critical)
+                text = f"Error inesperado al {action}: {exc}"
+        self.iface.messageBar().pushCritical("QGIS2MATSim", text)

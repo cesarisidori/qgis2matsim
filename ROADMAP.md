@@ -1,4 +1,4 @@
-VERSION F3.1
+VERSION F4
 
 # 🗺️ Roadmap y Backlog de QGIS2MATSim
 
@@ -19,15 +19,20 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 ## 🟠 Fase 3: Ejecución y Resultados (En Progreso 🚧)
 - [x] Configuración del motor Java (rutas, memoria JVM).
 - [x] Botón de "Ejecutar Simulación" (QgsTask + QProcess, log en tiempo real, kill del árbol de procesos).
-- [x] Compatibilidad de config con MATSim 2026 (`checkConsistency`): renombrado `controler`→`controller` y dedupe de modos teleportados vs `networkModes` en el config temporal de ejecución; reglas de validación CFG-004/CFG-005 en matsimkit y en el panel.
 - [x] Inyección de `outputDirectory` en copia temporal del config (el original nunca se modifica).
 - [x] **F3.2 (Post-proceso)**: cierre de la ejecución: checkbox «Limpiar carpeta de salida» (`overwriteFiles=deleteDirectoryIfExists` en el temporal, con confirmación si la carpeta no está vacía y bloqueo si la salida es/contiene el directorio del config), diálogo «¿Quieres ver los resultados?» en el slot de fin y apertura de la carpeta de salida; viz mínimo `viz-links-qgis2matsim.yaml` para SimWrapper tras una corrida correcta. La detección/carga automática de `output_network`/`output_trips` como capas de QGIS queda para F3.3.
-- [ ] **Integración SimWrapper**: hoy se abre la carpeta con el navegador/SO; falta el enlace directo a simwrapper.app con la carpeta cargada (requiere servidor local o API de SimWrapper).
+- [x] **Integración SimWrapper**: hoy se abre la carpeta con el navegador/SO; falta el enlace directo a simwrapper.app con la carpeta cargada (requiere servidor local o API de SimWrapper).
+## 🟠 Fase 3b: Ejecución y Resultados (Completado ✅)
+- [x] Configuración del motor Java (rutas, memoria JVM).
+- [x] Botón de "Ejecutar Simulación" (QgsTask + QProcess).
+- [x] Detección de fin y mensaje de "Ver Resultados".
+- [x] Generación automática de archivos `viz-*.yaml` para SimWrapper.
+- [x] Post-proceso básico: apertura de carpeta de salida.
 
-## 🔵 Fase 4: Calibración y Análisis (Pendiente 📝)
-- [ ] **Carga de Conteos**: Lector de `counts.xml` o CSV para visualizar estaciones de conteo en QGIS.
-- [ ] **Cálculo de GEH**: Función para comparar flujos simulados vs. observados usando el estadístico GEH.
-- [ ] **Mapa de Calor de Calibración**: Pintar los links en QGIS (Verde < 5, Amarillo < 10, Rojo >= 10) según el GEH.
+## 🔵 Fase 4: Calibración y Análisis (Completado 0.6.0 ✅ / Asignación pendiente 📝)
+- [x] **Carga de Conteos**: `counts.xml` de MATSim v1 (`<count loc_id>`, horas 1..24) y v2 (`<location refId>`, `t` en segundos) o CSV (`link_id` + `volumen_observado`, delimitador y variantes de encabezado detectados) en `matsimkit.counts`; acción «Cargar Conteos» que sitúa cada estación en el punto medio de su link (capa de red activa o `output_network.xml`/`network.xml`) en la capa de memoria «Conteos» e informa de los conteos sin link.
+- [x] **Cálculo de GEH**: `geh(M, C) = sqrt(2*(M-C)^2/(M+C))` y `calibrate()` en `matsimkit.calibration`, contra los volúmenes reales de la corrida (`output_links.csv` diario por modo; `linkstats.txt` horario y eventos como fallback documentado), con GEH horario y máximo cuando ambas fuentes son horarias.
+- [x] **Mapa de Calor de Calibración**: acción «Ver Calibración» que une la tabla de GEH por `link_id` a la red y aplica un `QgsRuleBasedRenderer` (Verde < 5, Amarillo 5–10, Rojo ≥ 10, Gris sin dato).
 - [ ] **Asignación Estática**: Módulo rápido para estimar flujos sin lanzar la simulación completa de MATSim.
 
 ## 🟣 Fase 5: Edición Avanzada (Pendiente 📝)
