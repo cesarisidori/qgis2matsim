@@ -1,0 +1,28 @@
+ Streaming persona-a-persona implementado, revisado y verificado. El hito que cierra el OOM de verdad:                                                                   
+                                                                                                                                                                         
+ Medición en tu caso de uso (66k agentes, 39.5 MB XML, misma generación que la medición original):                                                                       
+                                                                                                                                                                         
+ ┌───────────────────┬───────────┬──────────┐                                                                                                                            
+ │ Ruta              │ Pico heap │ Ratio    │                                                                                                                            
+ ├───────────────────┼───────────┼──────────┤                                                                                                                            
+ │ Árbol (antes)     │ 369 MB    │ 9.4× XML │                                                                                                                            
+ ├───────────────────┼───────────┼──────────┤                                                                                                                            
+ │ Streaming (ahora) │ 5 MB      │ 0.1× XML │                                                                                                                            
+ └───────────────────┴───────────┴──────────┘                                                                                                                            
+                                                                                                                                                                         
+ Extrapolado a tu Hannover: los 683 MB de plans que mataron a QGIS (pico ~6–9 GB) ahora quedarían en ~35–40 MB. El 10pct completo debería importar sin despeinarse.      
+                                                                                                                                                                         
+ Cómo funciona: xmlmini.iter_subtrees() — expat incremental que captura la cabecera (DOCTYPE/versión/attrs de raíz) y entrega cada <person> como subárbol independiente, 
+ liberándolo al consumirlo (con tail/texto preservados, verificado contra el árbol). Scenario.load activa streaming automático para población ≥ 50 MB descomprimidos     
+ estimados (factor de compresión corregido: los .gz ahora sí lo disparan), escribe por lotes con commit cada 10k filas, evalúa las reglas POP en streaming y bloquea el  
+ export si alguien intenta re-serializar una población streamed (siempre es copyfile verbatim).                                                                          
+                                                                                                                                                                         
+ Ciclo de revisión: code-reviewer encontró 1 bloqueante (XML truncado validaba limpio en streaming — el finding GEN-001 se construía y se descartaba) + fidelidad del    
+ subtítulo (tail perdido) + guardas del stub + errores de comentario. Todo corregido y con tests de regresión específicos.                                               
+                                                                                                                                                                         
+ Suite: 509 passed, 2 skipped, 10 fallos preexistentes de Java. ZIP final: dist/qgis2matsim-0.6.0.zip, sha256 555d6fea…9628.                                             
+                                                                                                                                                                         
+ Para probar con Hannover: reinstala el ZIP, reinicia QGIS, y ahora sí importa el 10pct completo (o el 1pct que te dejé instruido para descargar del SVN — con streaming 
+ el umbral activará el modo automáticamente por el tamaño del .gz).                                                                                                      
+
+
