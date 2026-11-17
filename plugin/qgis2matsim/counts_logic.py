@@ -188,27 +188,14 @@ def network_midpoints(path: str) -> dict[str, tuple[float, float]]:
 
 
 def canonical_link_id(value) -> str:
-    """Id de link canónico: sin espacios y sin decimales falsos.
+    """Id de link canónico (fuente única: `matsimkit.calibration`).
 
-    QGIS guarda ids enteros en campos double (1.0) y los CSV pueden traer
-    1.0: ambos deben casear con "1". Un número no entero se reescribe igual
-    a ambos lados (1.10 → 1.1); no-string no numérico → str strippeado.
+    Se reexporta con import perezoso porque el plugin debe arrancar aunque
+    matsimkit no esté instalado; la semántica no se duplica aquí.
     """
-    if value is None:
-        return ""
-    text = str(value).strip()
-    if not text:
-        return ""
-    try:
-        number = float(text)
-    except (TypeError, ValueError):
-        return text
-    if not number.is_integer():
-        return str(number)
-    try:  # enteros largos: int(text) no pierde dígitos como el float
-        return str(int(text))
-    except ValueError:
-        return str(int(number))
+    from matsimkit.calibration import canonical_link_id as _canonical
+
+    return _canonical(value)
 
 
 def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]]):
@@ -239,11 +226,16 @@ def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]])
 
 
 def geh_rows(results) -> list[dict]:
-    """Filas de la capa de calibración: link, volúmenes, GEH y peor hora."""
+    """Filas de la capa de calibración: link, volúmenes, GEH y peor hora.
+
+    El ``link_id`` sale CANÓNICO (``"1.0"`` → ``"1"``) para que el join de la
+    tabla GEH contra la capa de red compare los mismos ids que la capa
+    «Conteos» (que también pasa por `canonical_link_id`).
+    """
     rows = []
     for result in results:
         rows.append({
-            "link_id": result.link_id,
+            "link_id": canonical_link_id(result.link_id),
             "observado": float(result.observed),
             "modelado": None if result.modelled is None else float(result.modelled),
             "geh": None if result.geh is None else float(result.geh),

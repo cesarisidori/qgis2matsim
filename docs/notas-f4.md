@@ -200,7 +200,10 @@ valor diario). `summary()` devuelve links, matched/unmatched, clases,
    - parcial + fuente horaria ⇒ éxito etiquetado «GEH máximo horario» y aviso
      de cobertura.
 5. Tabla «Calibración GEH» con `link_id`, `observado`, `modelado`, `geh`,
-   `geh_max_hora`; se persiste como `qgis2matsim_calibracion.gpkg` antes de
+   `geh_max_hora`. El `link_id` sale CANÓNICO (`canonical_link_id`: `"1.0"` →
+   `"1"`), igual que en la capa «Conteos», para que el join case con el id de
+   la red aunque el CSV traiga decimales. Se persiste como
+   `qgis2matsim_calibracion.gpkg` antes de
    unirla (así el join sobrevive a reabrir el proyecto). Si no se puede
    persistir, se conserva la capa de memoria y se avisa.
 6. `link_id` se crea con el TIPO del campo de id de la red (string/integer/

@@ -151,6 +151,17 @@ def test_geh_rows_redondea_a_flotantes():
     assert rows[1]["modelado"] is None and rows[1]["geh"] is None
 
 
+def test_geh_rows_emite_el_link_id_canonico():
+    """Un conteo con ``1.0`` debe dejar ``1`` en la tabla GEH (join con la red)."""
+    results = [
+        CalibrationResult("1.0", 100, 120.0, 1.9069),
+        CalibrationResult("2.0", 50, 60.0, 1.29),
+        CalibrationResult("3.0", 0, 0.0, 0.0),
+    ]
+    rows = counts_logic.geh_rows(results)
+    assert [row["link_id"] for row in rows] == ["1", "2", "3"]
+
+
 # --------------------------------------------------------------- mensajes
 
 

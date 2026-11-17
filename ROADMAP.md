@@ -29,11 +29,10 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [x] Generación automática de archivos `viz-*.yaml` para SimWrapper.
 - [x] Post-proceso básico: apertura de carpeta de salida.
 
-## 🔵 Fase 4: Calibración y Análisis (Completado 0.6.0 ✅ / Asignación pendiente 📝)
+## 🔵 Fase 4: Calibración y Análisis (Completada 0.6.0 ✅)
 - [x] **Carga de Conteos**: `counts.xml` de MATSim v1 (`<count loc_id>`, horas 1..24) y v2 (`<location refId>`, `t` en segundos) o CSV (`link_id` + `volumen_observado`, delimitador y variantes de encabezado detectados) en `matsimkit.counts`; acción «Cargar Conteos» que sitúa cada estación en el punto medio de su link (capa de red activa o `output_network.xml`/`network.xml`) en la capa de memoria «Conteos» e informa de los conteos sin link.
 - [x] **Cálculo de GEH**: `geh(M, C) = sqrt(2*(M-C)^2/(M+C))` y `calibrate()` en `matsimkit.calibration`, contra los volúmenes reales de la corrida (`output_links.csv` diario por modo; `linkstats.txt` horario y eventos como fallback documentado), con GEH horario y máximo cuando ambas fuentes son horarias.
-- [x] **Mapa de Calor de Calibración**: acción «Ver Calibración» que une la tabla de GEH por `link_id` a la red y aplica un `QgsRuleBasedRenderer` (Verde < 5, Amarillo 5–10, Rojo ≥ 10, Gris sin dato).
-- [ ] **Asignación Estática**: Módulo rápido para estimar flujos sin lanzar la simulación completa de MATSim.
+- [x] **Mapa de Calor de Calibración**: acción «Ver Calibración» que une la tabla de GEH por `link_id` a la red y aplica un `QgsRuleBasedRenderer` (Verde < 5, Amarillo 5–10, Rojo ≥ 10, Gris sin dato). Los ids de link se canonicalizan en todo el flujo (`canonical_link_id`): conteos con `1`, `1.0` o espacios casan con la red y el join de GEH funciona con campos de texto o numéricos.
 
 ## 🟣 Fase 5: Edición Avanzada (Pendiente 📝)
 - [ ] **Generador de Reportes de Calibración**: HTML autocontenido con gráficos (observado vs modelado por link, distribución de GEH, peores horas/links), similar al que produce el plugin 02Route 3D. Fuente: los datos que ya calcula `matsimkit.calibration` (`CalibrationResult`) y los conteos de `matsimkit.counts`.
@@ -42,6 +41,7 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 
 ## 💡 Ideas Sueltas / Mejoras Futuras
+- [ ] **Asignación Estática**: Módulo rápido para estimar flujos sin lanzar la simulación completa de MATSim (movida de F4 al cerrarse la fase).
 - [ ] Descompresión automática de archivos `.zst` generados por MATSim para compatibilidad con herramientas antiguas.
 - [x] Generación automática de archivos `viz-*.yaml` para SimWrapper tras la simulación (mínimo verificado: red; los paneles de trips/events dependen de los CSV que produce el contrib de SimWrapper).
 - [ ] Soporte para diferentes versiones del DTD de MATSim (v4, v5).

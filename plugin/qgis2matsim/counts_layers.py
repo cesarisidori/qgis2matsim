@@ -171,14 +171,16 @@ def layer_midpoints(layer):
     field = network_id_field(layer)
     if field is None:
         return {}, None
-    # Solo el id: `attributes()[0]` es el valor del único campo del subset.
-    request = QgsFeatureRequest().setSubsetOfAttributes([field], layer.fields())
+    # `attributes()` es POSICIONAL: siempre devuelve la lista completa del
+    # esquema (rellena con None lo no pedido por el subset), no la comprime.
+    # En un GeoPackage importado el PRIMER campo es el `fid` autoincremental,
+    # así que `attributes()[0]` no es el id (con subset por nombre vale None).
+    # Se lee por NOMBRE de campo, que funciona igual en memory y en OGR.
+    request = QgsFeatureRequest().setSubsetOfAttributes([field],
+                                                        layer.fields())
     points: dict[str, tuple[float, float]] = {}
     for feature in layer.getFeatures(request):
-        attributes = feature.attributes()
-        if not attributes:
-            continue
-        link_id = canonical_link_id(attributes[0])
+        link_id = canonical_link_id(feature[field])
         if not link_id:
             continue
         geometry = feature.geometry()

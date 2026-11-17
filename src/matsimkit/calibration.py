@@ -74,6 +74,7 @@ __all__ = [
     "FULL_DAY_HOURS",
     "geh",
     "geh_class",
+    "canonical_link_id",
     "calibrate",
     "summary",
     "read_link_volumes",
@@ -626,8 +627,40 @@ def _coverage_error(partial: dict[str, dict[int, float]]) -> CalibrationError:
         "completa el conteo a 24 h.")
 
 
+def canonical_link_id(value) -> str:
+    """Id de link canónico: sin espacios y sin decimales falsos.
+
+    QGIS guarda ids enteros en campos double (``1.0``) y los CSV pueden traer
+    ``1.0``: ambos deben casar con ``"1"``. Un número no entero se reescribe
+    igual a ambos lados (``1.10`` → ``1.1``); un id no numérico se devuelve
+    tal cual, solo sin espacios (``" link-1 "`` → ``"link-1"``). Los enteros
+    largos se convierten con ``int(text)`` para no perder dígitos al pasar por
+    ``float``.
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return text
+    if not number.is_integer():
+        return str(number)
+    try:  # enteros largos: int(text) no pierde dígitos como el float
+        return str(int(text))
+    except ValueError:
+        return str(int(number))
+
+
 def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResult]:
     """Compara cada link con conteo contra su volumen simulado.
+
+    Los ids se comparan canónicamente (`canonical_link_id`): un conteo con
+    ``"1.0"`` casa con el link ``"1"`` del volumen (y al revés) tanto en el
+    total diario como en el desglose horario. El ``link_id`` del resultado
+    conserva el valor original del conteo.
 
     La cobertura es POR LINK: el GEH diario se calcula para cada link cuyo
     conteo cubre las 24 h (o es un valor diario explícito), aunque otro link
@@ -645,21 +678,30 @@ def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResul
     observed = counts.observed_by_link()
     observed_hourly = counts.hourly_by_link()
     hourly_source = bool(volumes.hourly)
+    # Un solo índice canónico de los volúmenes: "1.0" (conteo/CSV/QGIS double)
+    # casa con "1" (red) y viceversa, también en las claves del desglose
+    # horario. El resultado conserva el link_id original del conteo.
+    daily_keys = {canonical_link_id(key): key for key in volumes.daily}
+    hourly_keys = {canonical_link_id(key): key for key in volumes.hourly}
 
     results: list[CalibrationResult] = []
     partial_comparable: dict[str, dict[int, float]] = {}
     for link_id, total in observed.items():
+        canonical = canonical_link_id(link_id)
         hours = observed_hourly.get(link_id)
         coverage = len(hours) if hours else 24
         complete = hours is None or coverage == 24
-        modelled = volumes.volume(link_id)
+        daily_key = daily_keys.get(canonical)
+        modelled = None if daily_key is None else volumes.daily[daily_key]
         daily = None
         if modelled is not None and complete:
             # 0/0 no es una calibración: se deja como «sin dato», no verde.
             if modelled + total > 0:
                 daily = geh(modelled, total)
         hourly: list[tuple[int, float]] = []
-        simulated_hours = volumes.hourly_for(link_id)
+        hourly_key = hourly_keys.get(canonical)
+        simulated_hours = ({} if hourly_key is None
+                           else volumes.hourly[hourly_key])
         if hours and simulated_hours:
             for hour in sorted(hours):
                 if hour not in simulated_hours:

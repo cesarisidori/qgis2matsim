@@ -12,7 +12,8 @@ import gzip
 import pytest
 
 from matsimkit.calibration import (CalibrationError, LinkVolumes, calibrate,
-                                   geh, geh_class, read_link_volumes, summary,
+                                   canonical_link_id, geh, geh_class,
+                                   read_link_volumes, summary,
                                    volumes_from_events)
 from matsimkit.counts import CountsData, CountStation, read_counts
 
@@ -388,6 +389,77 @@ def test_calibrate_con_counts_xml_completo(tmp_path):
     result = calibrate(read_counts(str(path)),
                        LinkVolumes(daily={"l1": 240.0}))[0]
     assert result.coverage == 24 and result.geh == 0.0
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("1.0", "1"), (" 1.0 ", "1"), ("1", "1"), (1, "1"), (1.0, "1"),
+    ("1.10", "1.1"), ("link-1", "link-1"), (" link-1 ", "link-1"),
+    ("9007199254740993", "9007199254740993"), ("", ""), (None, ""),
+])
+def test_canonical_link_id(value, expected):
+    assert canonical_link_id(value) == expected
+
+
+def test_calibrate_casa_id_double_del_conteo_con_volumen_entero(tmp_path):
+    """El CSV de conteos trae ``1.0`` (doble de QGIS) y el volumen ``1``."""
+    counts_file = tmp_path / "conteos.csv"
+    counts_file.write_text(
+        "link_id,volumen_observado\n1.0,100\n2.0,200\n3.0,300\n",
+        encoding="utf-8")
+    volumes_file = tmp_path / "output_links.csv"
+    volumes_file.write_text(
+        "link,vol_car\n1,100\n2,200\n3,300\n", encoding="utf-8")
+    results = calibrate(read_counts(str(counts_file)),
+                        read_link_volumes(str(volumes_file)))
+    assert [item.link_id for item in results] == ["1.0", "2.0", "3.0"]
+    assert [item.modelled for item in results] == [100.0, 200.0, 300.0]
+    assert [item.geh for item in results] == [0.0, 0.0, 0.0]
+    report = summary(results)
+    assert report["matched"] == 3
+    assert report["evaluated"] == 3
+    assert report["scale"] == "diario"
+
+
+def test_calibrate_casa_id_entero_del_conteo_con_volumen_double(tmp_path):
+    """El caso inverso: el conteo trae ``1`` y el volumen ``1.0``."""
+    counts_file = tmp_path / "conteos.csv"
+    counts_file.write_text(
+        "link_id,volumen_observado\n1,100\n2,200\n3,300\n",
+        encoding="utf-8")
+    volumes_file = tmp_path / "output_links.csv"
+    volumes_file.write_text(
+        "link,vol_car\n1.0,100\n2.0,200\n3.0,300\n", encoding="utf-8")
+    volumes = read_link_volumes(str(volumes_file))
+    assert set(volumes.daily) == {"1.0", "2.0", "3.0"}
+    report = summary(calibrate(read_counts(str(counts_file)), volumes))
+    assert report["matched"] == 3
+    assert report["evaluated"] == 3
+    assert report["max_geh"] == 0.0
+
+
+def test_calibrate_no_toca_ids_alfanumericos(tmp_path):
+    counts_file = tmp_path / "conteos.csv"
+    counts_file.write_text(
+        "link_id,volumen_observado\nlink-1,100\n", encoding="utf-8")
+    volumes = LinkVolumes(daily={"link-1": 120.0}, mode="car")
+    result = calibrate(read_counts(str(counts_file)), volumes)[0]
+    assert result.link_id == "link-1"
+    assert result.modelled == 120.0
+    assert result.geh == pytest.approx(geh(120, 100))
+
+
+def test_calibrate_canoniza_tambien_las_claves_horarias():
+    counts = _counts(CountStation(
+        link_id="7.0", total=30.0, volumes={1: 10.0, 2: 20.0}))
+    volumes = LinkVolumes(
+        daily={"7": 30.0},
+        hourly={"7.0": {1: 10.0, 2: 20.0}},
+    )
+    result = calibrate(counts, volumes)[0]
+    assert result.modelled == 30.0
+    assert result.hourly == ((1, 0.0), (2, 0.0))
+    report = summary([result])
+    assert report["scale"] == "horario" and report["hourly_links"] == 1
 
 
 def test_summary_clasifica_umbrales():
