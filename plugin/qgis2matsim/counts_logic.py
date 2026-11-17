@@ -187,6 +187,30 @@ def network_midpoints(path: str) -> dict[str, tuple[float, float]]:
 # ------------------------------------------------------------------ filas
 
 
+def canonical_link_id(value) -> str:
+    """Id de link canónico: sin espacios y sin decimales falsos.
+
+    QGIS guarda ids enteros en campos double (1.0) y los CSV pueden traer
+    1.0: ambos deben casear con "1". Un número no entero se reescribe igual
+    a ambos lados (1.10 → 1.1); no-string no numérico → str strippeado.
+    """
+    if value is None:
+        return ""
+    text = str(value).strip()
+    if not text:
+        return ""
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return text
+    if not number.is_integer():
+        return str(number)
+    try:  # enteros largos: int(text) no pierde dígitos como el float
+        return str(int(text))
+    except ValueError:
+        return str(int(number))
+
+
 def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]]):
     """Filas de la capa «Conteos» y links del conteo ausentes de la red.
 
@@ -198,13 +222,14 @@ def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]])
     rows = []
     missing: list[str] = []
     for station in counts.stations:
-        point = midpoints.get(station.link_id)
+        link_id = canonical_link_id(station.link_id)
+        point = midpoints.get(link_id)
         if point is None:
-            if station.link_id not in missing:
-                missing.append(station.link_id)
+            if link_id not in missing:
+                missing.append(link_id)
             continue
         rows.append({
-            "link_id": station.link_id,
+            "link_id": link_id,
             "volumen_observado": float(station.total),
             "hora": int(station.hour) if station.hour is not None else 0,
             "x": point[0],

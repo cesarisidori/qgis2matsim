@@ -10,11 +10,17 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
+
+# Intérprete del mensaje de ayuda: en Windows QGIS instala un lanzador propio
+# (`python-qgis.bat`); en Linux y macOS el Python de QGIS es uno más del
+# sistema, así que se usa `python3`.
+_QGIS_PYTHON = "python-qgis.bat" if sys.platform == "win32" else "python3"
 
 # Mensaje de dependencia ausente: accionable, con el intérprete correcto.
 MISSING_DEPENDENCY_MSG = (
     "No se pudo importar matsimkit en el Python de QGIS. "
-    "Instálalo con: python-qgis.bat -m pip install -e <ruta-del-repo>"
+    f"Instálalo con: {_QGIS_PYTHON} -m pip install -e <ruta-del-repo>"
 )
 
 #: CRS de la llamada trivial del warm-up (Lambert-93, el de los escenarios FR).

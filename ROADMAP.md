@@ -36,6 +36,7 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [ ] **Asignación Estática**: Módulo rápido para estimar flujos sin lanzar la simulación completa de MATSim.
 
 ## 🟣 Fase 5: Edición Avanzada (Pendiente 📝)
+- [ ] **Generador de Reportes de Calibración**: HTML autocontenido con gráficos (observado vs modelado por link, distribución de GEH, peores horas/links), similar al que produce el plugin 02Route 3D. Fuente: los datos que ya calcula `matsimkit.calibration` (`CalibrationResult`) y los conteos de `matsimkit.counts`.
 - [ ] **Edición Gráfica**: Poder modificar atributos (capacidad, velocidad) directamente en la tabla de atributos de QGIS y reflejarlos en el XML.
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.

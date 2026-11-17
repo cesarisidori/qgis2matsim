@@ -32,6 +32,11 @@ from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature,
                        QgsVectorLayer, QgsVectorLayerJoinInfo, QgsWkbTypes)
 from qgis.PyQt.QtGui import QColor
 
+try:  # dentro del paquete del plugin
+    from .counts_logic import canonical_link_id
+except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
+    from counts_logic import canonical_link_id
+
 #: Umbrales estándar del GEH, espejo de `matsimkit.calibration` (el plugin
 #: arranca aunque matsimkit no esté instalado; los tests comprueban la igualdad).
 GEH_GOOD = 5.0
@@ -173,7 +178,7 @@ def layer_midpoints(layer):
         attributes = feature.attributes()
         if not attributes:
             continue
-        link_id = str(attributes[0] or "").strip()
+        link_id = canonical_link_id(attributes[0])
         if not link_id:
             continue
         geometry = feature.geometry()
