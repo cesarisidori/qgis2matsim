@@ -29,3 +29,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: pruebas que generan una población sintética grande (~12 MB de XML)",
+]

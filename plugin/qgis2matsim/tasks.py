@@ -8,15 +8,18 @@ el hilo GUI al recibir las señales.
 """
 
 import collections
+import logging
 import os
 import threading
 import time
+import traceback
 
 from qgis.core import Qgis, QgsMessageLog, QgsTask
 from qgis.PyQt.QtCore import QProcess
 
 from .export_logic import do_export
-from .import_logic import _do_import
+from .import_logic import (_do_import, estimated_xml_bytes, gpkg_row_counts,
+                           scenario_xml_bytes, scenario_xml_files)
 from .run_logic import (RunConfigError, build_command, compat_fix_config,
                         ensure_simwrapper_viz, format_command,
                         inject_output_dir, kill_process_tree)
@@ -34,6 +37,63 @@ POSIX_KILL_NOTE = (
     "[cancelación] POSIX: se mata solo el proceso directo (SIGKILL); el árbol "
     "completo (taskkill /T) es exclusivo de Windows, así que los hijos de la "
     "JVM pueden sobrevivir.")
+
+#: Log de importación, junto al GPKG destino (append, con timestamp).
+IMPORT_LOG_NAME = "qgis2matsim_import.log"
+
+
+class _QgsMessageLogHandler(logging.Handler):
+    """Espeja los registros a QgsMessageLog (seguro desde el hilo de trabajo)."""
+
+    def emit(self, record):
+        # Un fallo al formatear o publicar el registro no puede escapar del
+        # handler (rompería `run()` y el contrato de que nunca lanza).
+        try:
+            if record.levelno >= logging.ERROR:
+                level = Qgis.Critical
+            elif record.levelno >= logging.WARNING:
+                level = Qgis.Warning
+            else:
+                level = Qgis.Info
+            QgsMessageLog.logMessage(self.format(record), LOG_TAG, level)
+        except Exception:  # noqa: BLE001 - logging nunca propaga
+            self.handleError(record)
+
+
+def _import_logger(gpkg_path):
+    """Logger de la importación: archivo junto al GPKG + QgsMessageLog.
+
+    Devuelve ``(logger, log_path, handlers)``. Es una instancia propia (sin
+    estado global compartido entre ejecuciones) y el llamador cierra los
+    handlers en ``finally``: en Windows un archivo abierto no se puede
+    reemplazar al reimportar sobre el mismo GPKG. Si el directorio no es
+    escribible queda solo el espejo a QgsMessageLog.
+    """
+    logger = logging.Logger("qgis2matsim.import")
+    logger.setLevel(logging.INFO)
+    handlers = [_QgsMessageLogHandler()]
+    directory = os.path.dirname(os.path.abspath(gpkg_path)) or os.getcwd()
+    log_path = os.path.join(directory, IMPORT_LOG_NAME)
+    try:
+        file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    except OSError as exc:
+        logger.addHandler(handlers[0])
+        logger.warning("No se pudo abrir el log '%s': %s", log_path, exc)
+        return logger, log_path, handlers
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handlers.append(file_handler)
+    for handler in handlers:
+        logger.addHandler(handler)
+    logger.info("Log de importación: %s", log_path)
+    return logger, log_path, handlers
+
+
+def _close_logger(logger, handlers):
+    """Cierra y desengancha los handlers (liberación del archivo de log)."""
+    for handler in handlers:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def _cancel_requested(task, feedback) -> bool:
@@ -53,42 +113,86 @@ class ImportScenarioTask(QgsTask):
     usuario cancela con la carga en marcha, el trabajo termina igualmente y
     `finished_ok` refleja el resultado real para que el diálogo decida qué
     mostrar (nunca se mata el hilo a mitad de escritura del GPKG).
+
+    Cada ejecución deja un rastro en ``qgis2matsim_import.log`` (junto al
+    GPKG destino, append con timestamp) además de en `QgsMessageLog`: inicio
+    con rutas y tamaños, fin con segundos y filas, y traceback completo ante
+    cualquier fallo.
     """
 
-    def __init__(self, scenario_dir, crs, gpkg_path, overwrite, feedback=None):
+    def __init__(self, scenario_dir, crs, gpkg_path, overwrite, feedback=None,
+                 pop_limit=None):
         super().__init__("Importar escenario MATSim", QgsTask.CanCancel)
         self.scenario_dir = scenario_dir
         self.crs = crs
         self.gpkg_path = gpkg_path
         self.overwrite = overwrite
         self.feedback = feedback  # QgsFeedback opcional del diálogo
+        # Mitigación real del pico de parseo (None = todas las personas).
+        self.pop_limit = pop_limit
         self.layers = ()
         self.result_msg = ""
         self.error_msg = ""
         self.finished_ok = None  # None: no llegó a ejecutarse (cancelada antes)
 
     def run(self):  # noqa: D401 - contrato de QgsTask
-        """Trabajo de matsimkit; hilo de trabajo, sin GUI. Nunca lanza."""
+        """Trabajo de matsimkit; hilo de trabajo, sin GUI. Nunca lanza.
+
+        Registra inicio (rutas y tamaños), fin (segundos y filas) y, ante
+        cualquier fallo, el traceback completo en QgsMessageLog y en
+        ``qgis2matsim_import.log`` (append, junto al GPKG destino).
+        """
+        # Respaldo antes de abrir el log: si `_import_logger` falla, el
+        # `except` de abajo necesita un logger vivo y `finished_ok` no puede
+        # quedarse en None (contrato con el diálogo).
+        logger = logging.getLogger(__name__)
+        handlers = []
+        started = time.monotonic()
         try:
+            logger, _log_path, handlers = _import_logger(self.gpkg_path)
             if _cancel_requested(self, self.feedback):
+                logger.info("Importación cancelada antes de empezar.")
                 return False
+            files = scenario_xml_files(self.scenario_dir)
+            total = scenario_xml_bytes(self.scenario_dir)
+            logger.info(
+                "Inicio importación: escenario=%s (%d XML, %.2f MB "
+                "descomprimidos estimados) gpkg=%s crs=%s overwrite=%s "
+                "pop_limit=%s", self.scenario_dir, len(files),
+                total / (1024 * 1024), self.gpkg_path,
+                self.crs or "sin confirmar", bool(self.overwrite),
+                self.pop_limit if self.pop_limit is not None else "sin límite")
+            for name, size in files:
+                logger.info("  %s: %.2f MB (estimado descomprimido)",
+                            name, estimated_xml_bytes(name, size) / (1024 * 1024))
             self.setProgress(0)
             ok, msg, layers = _do_import(
                 self.scenario_dir, self.crs, self.gpkg_path,
-                overwrite=self.overwrite, progress=self.setProgress)
+                overwrite=self.overwrite, progress=self.setProgress,
+                on_error=logger.error, pop_limit=self.pop_limit)
+            elapsed = time.monotonic() - started
             self.finished_ok = bool(ok)
             if ok:
                 self.layers = tuple(layers)
                 self.result_msg = msg
                 self.setProgress(100)
+                counts = gpkg_row_counts(self.gpkg_path)
+                detail = (" filas: " + ", ".join(
+                    f"{table}={rows}" for table, rows in counts.items())
+                    if counts else "")
+                logger.info("Fin importación en %.2fs: %s%s", elapsed, msg, detail)
             else:
                 self.error_msg = msg
+                logger.error("Fin con error en %.2fs: %s", elapsed, msg)
             return bool(ok)
         except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
+            detail = traceback.format_exc()
             self.finished_ok = False
             self.error_msg = f"Error inesperado en la importación: {exc}"
-            QgsMessageLog.logMessage(self.error_msg, LOG_TAG, Qgis.Critical)
+            logger.error("%s\n%s", self.error_msg, detail)
             return False
+        finally:
+            _close_logger(logger, handlers)
 
 
 class ExportScenarioTask(QgsTask):

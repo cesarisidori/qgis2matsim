@@ -13,6 +13,7 @@ from typing import Iterator
 
 from ..model import (ACT_TAGS, ConfigDoc, FacilitiesDoc, NetworkDoc, PopulationDoc,
                      TransitScheduleDoc)
+from .xmlmini import iter_subtrees
 
 
 def _attrs_json(extra: dict[str, str]) -> str:
@@ -111,57 +112,108 @@ def config_rows(doc: ConfigDoc) -> Iterator[tuple[str, dict]]:
             {p.get("name", ""): p.get("value", "") for p in mod.find_all("param")})}
 
 
+def _person_row_block(person_node, roi: tuple[float, float, float, float] | None
+                      ) -> tuple[bool, list[tuple[str, dict]]]:
+    """(¿emitir la persona?, filas plan/activity/leg) de un nodo ``<person>``.
+
+    Única implementación del mapeo persona → filas: la comparten la ruta de
+    árbol (`population_rows`) y la de streaming (`population_rows_stream`), de
+    modo que ambas producen exactamente los mismos dicts e ids.
+
+    Con ``roi`` la persona se emite solo si alguna actividad tiene x e y
+    finitas dentro del bbox; sus filas se devuelven igualmente (el filtro
+    decide sobre la persona, no sobre las actividades).
+    """
+    pid = person_node.get("id", "")
+    plans = list(person_node.find_all("plan"))
+    selected_any = any(p.get("selected") == "yes" for p in plans)
+    emit_person = roi is None
+    rows: list[tuple[str, dict]] = []
+    for index, plan in enumerate(plans):
+        plan_id = f"{pid}#p{index + 1}"
+        rows.append(("plan", {
+            "id": plan_id, "person_id": pid,
+            "selected": "yes" if plan.get("selected") == "yes"
+            else ("no" if selected_any else "unknown"),
+            "attrs_json": _attrs_json({}),
+        }))
+        for child in plan.elems():
+            if child.tag in ACT_TAGS:  # v5 <act>, v6 <activity>
+                x = _coord(child.get("x"))
+                y = _coord(child.get("y"))
+                rows.append(("activity", {
+                    "plan_id": plan_id, "type": child.get("type") or "",
+                    "link_id": child.get("link"), "facility_id": child.get("facility"),
+                    "x": x, "y": y,
+                    "start_time": child.get("start_time") or child.get("startTime") or "",
+                    "end_time": child.get("end_time") or child.get("endTime") or "",
+                    "attrs_json": _attrs_json({}),
+                }))
+                if (roi is not None and math.isfinite(x) and math.isfinite(y)
+                        and _bbox(roi, x, y)):
+                    emit_person = True
+            elif child.tag == "leg":
+                rows.append(("leg", {
+                    "plan_id": plan_id,
+                    "mode": child.get("mode") or "",
+                    "dep_time": child.get("dep_time") or child.get("depTime") or "",
+                    "trav_time": child.get("trav_time") or child.get("travTime") or "",
+                    "attrs_json": _attrs_json({}),
+                }))
+    return emit_person, rows
+
+
+def _rows_from_persons(person_nodes, roi, limit) -> Iterator[tuple[str, dict]]:
+    """Filas de una secuencia de ``<person>`` (árbol o stream), con ROI/límite."""
+    count = 0
+    for person_node in person_nodes:
+        if limit is not None and count >= limit:
+            return
+        emit_person, rows = _person_row_block(person_node, roi)
+        if not emit_person:
+            continue
+        count += 1
+        yield "person", {"id": person_node.get("id", ""), "attrs_json": _attrs_json({})}
+        yield from rows
+
+
 def population_rows(doc: PopulationDoc, roi: tuple[float, float, float, float] | None = None,
                     limit: int | None = None) -> Iterator[tuple[str, dict]]:
-    """Filas de person/plan/activity/leg.
+    """Filas de person/plan/activity/leg desde el árbol del doc.
 
     Coordenadas ausentes o no numéricas quedan como NaN (nunca abortan la
     carga); el ROI solo emite personas con alguna actividad cuyas x e y sean
     finitas y caigan ambas dentro del bbox.
+
+    Un doc cargado en streaming (`streamed=True`) NO tiene árbol: devolver 0
+    filas en silencio ocultaría una población entera. Se lanza el mismo error
+    que `doc.tree`; usa `population_rows_stream`.
     """
-    count = 0
-    for person in doc.persons:
-        pid = person.id
-        if limit is not None and count >= limit:
-            return
-        plans = [p for p in person.node.find_all("plan")]
-        selected_any = any(p.get("selected") == "yes" for p in plans)
-        emit_person = roi is None
-        if roi is not None:
-            emit_person = False
-        rows: list[tuple[str, dict]] = []
-        for plan in plans:
-            plan_id = f"{pid}#p{plans.index(plan) + 1}"
-            rows.append(("plan", {
-                "id": plan_id, "person_id": pid,
-                "selected": "yes" if plan.get("selected") == "yes"
-                else ("no" if selected_any else "unknown"),
-                "attrs_json": _attrs_json({}),
-            }))
-            for child in plan.elems():
-                if child.tag in ACT_TAGS:  # v5 <act>, v6 <activity>
-                    x = _coord(child.get("x"))
-                    y = _coord(child.get("y"))
-                    rows.append(("activity", {
-                        "plan_id": plan_id, "type": child.get("type") or "",
-                        "link_id": child.get("link"), "facility_id": child.get("facility"),
-                        "x": x, "y": y,
-                        "start_time": child.get("start_time") or child.get("startTime") or "",
-                        "end_time": child.get("end_time") or child.get("endTime") or "",
-                        "attrs_json": _attrs_json({}),
-                    }))
-                    if (roi is not None and math.isfinite(x) and math.isfinite(y)
-                            and _bbox(roi, x, y)):
-                        emit_person = True
-                elif child.tag == "leg":
-                    rows.append(("leg", {
-                        "plan_id": plan_id,
-                        "mode": child.get("mode") or "",
-                        "dep_time": child.get("dep_time") or child.get("depTime") or "",
-                        "trav_time": child.get("trav_time") or child.get("travTime") or "",
-                        "attrs_json": _attrs_json({}),
-                    }))
-        if emit_person:
-            count += 1
-            yield "person", {"id": pid, "attrs_json": _attrs_json({})}
-            yield from rows
+    if getattr(doc, "streamed", False):
+        raise doc._streamed_error("`population_rows` no puede recorrerla")
+    # Se recorre el árbol directamente: `doc.persons` materializaría 66k
+    # wrappers que la importación no necesita (y encarecería el pico de RAM).
+    # No es un generador: el error de arriba debe lanzarse al llamar, no al
+    # consumir el iterador.
+    return _rows_from_persons(doc.root.find_all("person"), roi, limit)
+
+
+def population_rows_stream(path: str, roi: tuple[float, float, float, float] | None = None,
+                           limit: int | None = None) -> Iterator[tuple[str, dict]]:
+    """Filas de person/plan/activity/leg leyendo el XML en streaming.
+
+    Idénticas a `population_rows(doc, roi, limit)` (misma función de mapeo),
+    pero sin construir el árbol: cada ``<person>`` se procesa y se suelta. El
+    archivo se cierra también si el consumidor corta por `limit` o abandona el
+    iterador (el generador propaga el cierre al `SubtreeStream`).
+
+    `limit` corta ANTES de consumir la persona que excede el límite: la cola
+    del documento no se parsea y un XML truncado después del corte no se
+    detecta en este recorrido (la ruta de árbol lo habría parseado entero). Para
+    validar el documento completo, llama sin `limit`.
+    """
+    stream = iter_subtrees(path, "person")
+    try:
+        yield from _rows_from_persons(stream, roi, limit)
+    finally:
+        stream.close()

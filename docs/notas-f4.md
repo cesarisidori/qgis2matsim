@@ -276,5 +276,13 @@ acciones, 7 entradas de menú, 7 iconos y el ciclo de vida. matsimkit pasa a
   de overflow (hora 25) que el conteo no puede contener: sesgo conocido,
   documentado y testeado; el GEH horario sí se limita a 1..24.
 - Asignación estática (F4.4) sigue pendiente.
+- Memoria de poblaciones: liberar el árbol tras materializar el GPKG reduce la
+  memoria RETENIDA (444→46 MB medidos); el pico del parseo (~×13 el XML,
+  dominado por `parse_file`) se evita con el streaming persona-a-persona
+  (`iter_subtrees` + `population_rows_stream`, auto >50 MB descomprimidos
+  estimados ×10: el XML comprime ~8×), cuyo pico es O(subtrees cerrados en un
+  bloque de 128 KB + lote de 10k filas). `pop_limit` («Límite de personas»)
+  sigue disponible para recortar el propio GPKG, y el aviso de 50 MB explica
+  ambos modos.
 - Los conteos v2 con varios modos de volumen se reducen a uno (car >
   any_vehicle > primero).

@@ -15,9 +15,9 @@ import os
 import sqlite3
 
 try:  # dentro del paquete del plugin
-    from .import_logic import MISSING_DEPENDENCY_MSG
+    from .import_logic import MISSING_DEPENDENCY_MSG, gpkg_ro_uri
 except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
-    from import_logic import MISSING_DEPENDENCY_MSG
+    from import_logic import MISSING_DEPENDENCY_MSG, gpkg_ro_uri
 
 # Estados reales de `Scenario.export` (session.py); el diálogo los muestra tal cual.
 EXPORT_STATUSES = ("verbatim", "reserialized", "orphan")
@@ -39,7 +39,7 @@ def read_gpkg_source(gpkg_path: str) -> str | None:
         return None
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         row = conn.execute(
             "SELECT value FROM mk_scenario_meta WHERE key = 'scenario:src'").fetchone()
     except sqlite3.Error as exc:
@@ -66,7 +66,7 @@ def read_gpkg_formats(gpkg_path: str) -> tuple[str, ...]:
         return ()
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         rows = conn.execute(
             "SELECT DISTINCT value FROM mk_scenario_meta"
             " WHERE key LIKE 'file:%:format'").fetchall()
@@ -246,7 +246,13 @@ def do_export(gpkg_path, out_dir, formats=None, overwrite=False, progress=None):
         return False, f"Error inesperado de matsimkit: {exc}", None
     finally:
         if sc is not None:
-            sc.close()
+            # El export ya terminó: soltar los árboles de solo lectura evita
+            # retener cientos de MB en sesiones largas de QGIS. No reduce el
+            # pico del parseo (ya pagado en `load`).
+            try:
+                sc._release_unneeded_trees()
+            finally:
+                sc.close()
 
     summary = _summarize(payload, out_dir, json_path)
     counts = summary["counts"]

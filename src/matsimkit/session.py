@@ -18,13 +18,70 @@ import sqlite3
 from typing import Any, Iterable
 
 from . import storage
-from .io import load_file, discover_scenario
+from .io import classify_root, discover_scenario, file_base_name, load_file
 from .io.readers import (config_rows, facilities_rows, network_rows, population_rows,
-                         transit_rows)
+                         population_rows_stream, transit_rows)
 from .io.writers import write_doc
-from .compress import CompressUnavailable
-from .io.xmlmini import MNode, serialize_doc
-from .model import FileInfo, ScenarioMeta, TypedDoc, parse_epsg, sha256_file
+from .compress import CompressUnavailable, detect_kind
+from .io.xmlmini import MNode, ParseError, parse_header, serialize_doc
+from .model import (FileInfo, PopulationDoc, ScenarioMeta, TypedDoc, parse_epsg,
+                    sha256_file)
+
+#: Umbral (MB descomprimidos ESTIMADOS) del modo automático de streaming de
+#: población: por encima, el árbol completo (~×13 el XML) no cabe con holgura y
+#: se materializa persona a persona.
+STREAM_POPULATION_MB = 50.0
+
+#: Factor de expansión para estimar el descomprimido de un XML comprimido a
+#: partir de `st_size`. El population de MATSim comprime ~8× (medido), así que
+#: ×3 SUBESTIMABA el tamaño real y activaba el streaming tarde; ×10 sobreestima
+#: ligeramente (~25%) y es el lado conservador del error: preferimos activar el
+#: streaming antes que descubrir el OOM durante el parseo.
+XML_EXPANSION_FACTOR = 10.0
+
+#: Filas por lote al materializar una población en streaming. El cap es por
+#: FILAS, no por personas: un plan denso (muchos planes/actividades/legs por
+#: persona) multiplica las filas de un lote de personas y dispararía el pico de
+#: los buffers. Cada lote se escribe con `executemany` y se hace commit, de modo
+#: que la transacción pendiente (y el rollback journal de sqlite) queda acotada.
+STREAM_BATCH_ROWS = 10000
+
+#: Tablas que escribe la población (para descartar filas si el XML falla a
+#: mitad de stream).
+_POPULATION_TABLES = ("mk_persons", "mk_plans", "mk_activities", "mk_legs")
+
+
+def estimated_uncompressed_bytes(path: str) -> int:
+    """Tamaño DESCOMPRIMIDO estimado del XML (sin abrirlo para descomprimir).
+
+    Para ``.xml`` es el tamaño exacto; para ``.gz/.bz2/.zst`` el tamaño
+    comprimido por `XML_EXPANSION_FACTOR` (conservador).
+    """
+    size = max(0, int(os.path.getsize(path)))
+    if detect_kind(path) is None:
+        return size
+    return int(size * XML_EXPANSION_FACTOR)
+
+
+def should_stream_population(path: str, enabled: bool | None = None,
+                             limit_mb: float | None = None) -> bool:
+    """Decide si un archivo de población se materializa en streaming.
+
+    ``enabled`` explícito gana (``True``/``False``); ``None`` activa el modo
+    automático por tamaño: descomprimido estimado > ``limit_mb`` (por defecto
+    `STREAM_POPULATION_MB`, leído en la llamada para que sea configurable).
+    Un stat fallido no activa streaming (el parseo posterior reportará el error
+    real). Es una función pura salvo el `stat`: la usan `Scenario.load` y los
+    tests, sin depender del diálogo del plugin.
+    """
+    if enabled is not None:
+        return bool(enabled)
+    if limit_mb is None:
+        limit_mb = STREAM_POPULATION_MB
+    try:
+        return estimated_uncompressed_bytes(path) > limit_mb * 1024 * 1024
+    except OSError:
+        return False
 
 
 class ExportBlocked(RuntimeError):
@@ -54,6 +111,25 @@ def _existing_gpkg_state(path: str) -> tuple[int, int]:
         conn.close()
 
 
+def _journal_has_person_edits(journal: str | None) -> bool:
+    """¿El journal trae ediciones de persona? (requieren los nodos del árbol).
+
+    Un journal inexistente/ilegible o sin `mk_journal` devuelve False: el error
+    real (si lo hay) lo reporta el replay posterior con su mensaje habitual.
+    """
+    if not journal:
+        return False
+    conn = storage.open_gpkg(journal)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM mk_journal WHERE entity_type = 'person'").fetchone()
+        return bool(row and row[0])
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
 class Scenario:
     def __init__(self, src: str | None, meta: ScenarioMeta) -> None:
         self.src = src
@@ -64,6 +140,8 @@ class Scenario:
         self.gpkg_path: str | None = None
         self.conn: sqlite3.Connection | None = None
         self.journal_report: dict | None = None  # {"applied": n, "ignored": [...]}
+        #: True si la población se materializó en streaming (sin árbol).
+        self.streamed_population = False
 
     # ---------------------------------------------------------------- load
 
@@ -72,7 +150,8 @@ class Scenario:
              roi: tuple[float, float, float, float] | None = None,
              pop_limit: int | None = None,
              journal: str | None = None,
-             overwrite: bool = False) -> "Scenario":
+             overwrite: bool = False,
+             stream_population: bool | None = None) -> "Scenario":
         """Carga el escenario y, opcionalmente, materializa `out_gpkg`.
 
         Protección del GPKG de sesión: si `out_gpkg` ya existe y `overwrite` es
@@ -82,10 +161,77 @@ class Scenario:
         `overwrite=True` (CLI `--overwrite`), porque incluso sin journal puede
         contener capas de otro origen. Con `overwrite=True` el GPKG se recrea
         desde cero y su journal/findings empiezan vacíos.
+
+        Streaming de población (`stream_population`): en vez de construir el
+        árbol completo (`parse_stream`, pico ≈×13 el XML) las personas se leen
+        una a una (`xmlmini.iter_subtrees`) y sus filas se escriben por lotes de
+        `STREAM_BATCH_ROWS` filas (no de personas: un plan denso multiplica las
+        filas), con commit por lote para acotar la transacción pendiente (sqlite
+        no usa WAL aquí). El modo se decide con `should_stream_population`:
+        ``None`` (auto) lo activa si el descomprimido estimado supera
+        `STREAM_POPULATION_MB`; ``True``/``False`` lo fuerzan. Sin `out_gpkg`
+        no hay filas que escribir, pero el modo sigue aplicando: el stream se
+        DRENA al cargar para detectar un XML truncado (iterar y descartar; con
+        `pop_limit` se corta en ese límite y la cola no se valida, a diferencia
+        de la ruta de árbol). Con `journal` la excepción es population: si
+        contiene ediciones de persona el replay necesita los nodos y el modo
+        auto se desactiva (el explícito ``True`` lanza `ValueError`); un journal
+        que solo edita network/facilities/transit/config NO impide el streaming.
+        Tras cargar en streaming, `self.docs["population"]` es un
+        `PopulationDoc` stub con solo la cabecera (xml-decl/DOCTYPE/atributos de
+        la raíz) y ``streamed=True``: `doc.tree`/`doc.root`/`doc.persons` y
+        `population_rows(doc)` lanzan `RuntimeError` (no se re-parsea, sería el
+        mismo pico OOM). El export R0 de population copia el original (nunca
+        `serialize_doc` del stub) y la validación POP recorre el archivo en
+        streaming.
+
+        Tras materializar `out_gpkg`, los docs de solo lectura (`population` y
+        los `RawDoc`: households/vehicles/counts) sueltan su árbol: no son
+        editables y su export R0 copia el archivo original, así que el árbol
+        solo costaba RAM. Se re-parsea si se vuelve a pedir (`doc.tree`).
+
+        Aviso de alcance: sin streaming, este release NO reduce el pico del
+        parseo (el árbol ya se pagó al cargar): reduce la memoria RETENIDA tras
+        el GPKG. Con streaming activo el árbol de population nunca se construye
+        y el pico baja a O(subtrees cerrados en un bloque de 128 KB + lote de
+        `STREAM_BATCH_ROWS` filas), no a O(1): el parser entrega un lote por
+        bloque y los buffers agrupan filas antes del `executemany`.
         """
+        # El replay de ediciones de población exige los nodos del árbol; el
+        # resto de ediciones (network/facilities/transit/config) no toca
+        # population. Con entradas de persona el streaming se desactiva (auto)
+        # o es un error explícito.
+        person_journal = bool(journal) and _journal_has_person_edits(journal)
+        if person_journal and stream_population is True:
+            raise ValueError(
+                "stream_population=True no admite un journal con ediciones de "
+                "población: el replay necesita los nodos del árbol. Exporta esas "
+                "ediciones antes o usa stream_population=False")
+        stream_probe = stream_population is not False and not person_journal
+
         meta = ScenarioMeta()
         sc = cls(src, meta)
         for path in discover_scenario(src):
+            if stream_probe:
+                try:
+                    pop_doc = sc._try_stream_population(path, stream_population)
+                except OSError as exc:
+                    # sha256_file/getsize/PopulationDoc viven fuera del try del
+                    # stream: un fallo de E/S debe ir a parse_errors, no escapar
+                    # de `load`.
+                    sc.parse_errors.append((os.path.basename(path), str(exc)))
+                    continue
+                if pop_doc is not None:
+                    sc.docs["population"] = pop_doc
+                    if out_gpkg is None:
+                        # Sin GPKG nadie recorre el stream: `load` solo leyó la
+                        # cabecera y un XML truncado pasaría como válido.
+                        # Drenarlo aquí detecta el truncamiento en la carga
+                        # (mismo contrato que la ruta de árbol/GPKG). Con
+                        # `pop_limit` se corta en el límite y la cola no se
+                        # valida (ver docstring de population_rows_stream).
+                        sc._drain_population_stream(pop_limit)
+                    continue
             try:
                 doc = load_file(path, meta)
             except CompressUnavailable as exc:
@@ -109,6 +255,10 @@ class Scenario:
                 sc.docs[doc.info.name] = doc
             else:
                 sc.docs[doc.format] = doc
+        # La marca depende del doc que quedó como population (si otro archivo la
+        # sobrescribe, la materialización usa el árbol de ese último). Sin
+        # `out_gpkg` cada doc streamed ya se drenó al crearse (arriba).
+        sc.streamed_population = bool(getattr(sc.docs.get("population"), "streamed", False))
         sc.skipped.sort()
         sc._resolve_crs(crs)
         if journal:
@@ -121,6 +271,61 @@ class Scenario:
         if out_gpkg:
             sc._build_gpkg(out_gpkg, roi, pop_limit, overwrite=overwrite)
         return sc
+
+    def _try_stream_population(self, path: str,
+                               enabled: bool | None) -> PopulationDoc | None:
+        """¿Es `path` una población que debe cargarse en streaming? Si sí, su doc.
+
+        Sondea solo la cabecera (`parse_header`): xml-decl, DOCTYPE y root tag.
+        Cualquier fallo del sondeo devuelve ``None`` para que `load_file`
+        reporte el error por la vía normal (ParseError/CompressUnavailable),
+        sin duplicar aquí el manejo. El `FileInfo` se construye igual que en
+        `load_file` para que meta/export no distingan ambas rutas.
+        """
+        try:
+            header = parse_header(path)
+        except Exception:  # noqa: BLE001 - el fallo real lo reporta load_file
+            return None
+        if classify_root(header.root_tag or "") != "population":
+            return None
+        if not should_stream_population(path, enabled):
+            return None
+        info = FileInfo(
+            path=os.path.abspath(path),
+            name=file_base_name(path),
+            format="population",
+            kind=detect_kind(path),
+            schema_version=header.schema_version(),
+            sha256=sha256_file(path),
+            size=os.path.getsize(path),
+        )
+        self.meta.files[info.name] = info
+        return PopulationDoc(header.to_tree(), info, streamed=True)
+
+    def _drain_population_stream(self, pop_limit: int | None) -> None:
+        """Recorre el stream sin escribir filas para validar el XML completo.
+
+        Sin `out_gpkg` nadie consume el stream tras `load`: solo se leyó la
+        cabecera. Drenarlo aquí detecta un XML truncado en la carga (mismo
+        contrato que la ruta de árbol) y deja el escenario como si el archivo
+        no hubiera parseado: entrada en `parse_errors`, sin doc population, sin
+        `FileInfo` y `streamed_population=False`.
+
+        Con `pop_limit` el recorrido se corta en ese límite y NO valida la cola
+        del documento (la ruta de árbol sí lo parseó entero); es el mismo corte
+        que hace `population_rows_stream`.
+        """
+        doc = self.docs.get("population")
+        if not isinstance(doc, PopulationDoc) or not doc.streamed:
+            return
+        try:
+            for _kind, _row in population_rows_stream(doc.info.path, limit=pop_limit):
+                pass
+        except (ParseError, OSError) as exc:
+            self.parse_errors.append((doc.info.name, str(exc)))
+            self.meta.files.pop(doc.info.name, None)
+            self.docs.pop("population", None)
+            self.streamed_population = False
 
     def _resolve_crs(self, crs_arg: str | None) -> None:
         cfg = self.docs.get("config")
@@ -162,8 +367,32 @@ class Scenario:
         self.conn = storage.init_gpkg(out_gpkg, srs_id=srs_id, crs_wkt=crs_wkt,
                                       crs_name=crs_name)
         self._fill_gpkg(roi, pop_limit)
+        self._release_unneeded_trees()
         self._write_meta()
         self.conn.commit()
+
+    def _release_unneeded_trees(self) -> None:
+        """Suelta los árboles de solo lectura ya materializados en el GPKG.
+
+        `population` (y los formatos no interpretados: households, vehicles,
+        counts) no son editables y su export R0 es `shutil.copyfile` del
+        original, nunca `serialize_doc(doc.tree)`. Tras `_fill_gpkg` el árbol
+        solo ocupa RAM (≈×13 el tamaño del XML; medido por tracemalloc); si el
+        mismo Scenario se re-lee, `TypedDoc.tree` lo re-parsea del original y
+        la caché se reconstruye. Los docs editables
+        (network/facilities/transit/config) se conservan: su export
+        re-serializa desde el árbol.
+
+        En modo streaming el árbol de population nunca existió: aquí solo se
+        suelta el stub de cabecera y `PopulationDoc.tree` NO lo re-parsea
+        (lanzaría el mismo pico OOM que se evitó).
+
+        No reduce el pico del parseo (ya ocurrió en `load`): reduce la memoria
+        retenida (medido 444 MB → 46 MB en el caso de ~103 MB de population).
+        """
+        for doc in self.docs.values():
+            if doc.releasable:
+                doc.release_tree()
 
     def _fill_gpkg(self, roi, pop_limit) -> None:
         conn = self.conn
@@ -218,24 +447,93 @@ class Scenario:
                              (row["id"], row["attrs_json"]))
         pop = self.docs.get("population")
         if isinstance(pop, TypedDoc) and pop.format == "population":
-            for kind, row in population_rows(pop, roi=roi, limit=pop_limit):
-                if kind == "person":
-                    storage.insert_feature(conn, "mk_persons", row["id"],
-                                           {"id": row["id"], "attrs_json": "{}"})
-                elif kind == "plan":
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mk_plans(id, person_id, selected) VALUES (?,?,?)",
-                        (row["id"], row["person_id"], row["selected"]))
-                elif kind == "activity":
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mk_activities(plan_id, type, link_id, facility_id, x, y,"
-                        " start_time, end_time) VALUES (?,?,?,?,?,?,?,?)",
-                        (row["plan_id"], row["type"], row["link_id"], row["facility_id"],
-                         row["x"], row["y"], row["start_time"], row["end_time"]))
-                else:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mk_legs(plan_id, mode, dep_time, trav_time) VALUES (?,?,?,?)",
-                        (row["plan_id"], row["mode"], row["dep_time"], row["trav_time"]))
+            if pop.streamed:
+                self._fill_population_stream(pop, roi, pop_limit)
+            else:
+                self._insert_population_rows(pop, roi, pop_limit)
+
+    def _insert_population_rows(self, pop, roi, pop_limit) -> None:
+        """Filas de person/plan/activity/leg desde el árbol ya cargado."""
+        conn = self.conn
+        for kind, row in population_rows(pop, roi=roi, limit=pop_limit):
+            if kind == "person":
+                storage.insert_feature(conn, "mk_persons", row["id"],
+                                       {"id": row["id"], "attrs_json": "{}"})
+            elif kind == "plan":
+                conn.execute(
+                    "INSERT OR IGNORE INTO mk_plans(id, person_id, selected) VALUES (?,?,?)",
+                    (row["id"], row["person_id"], row["selected"]))
+            elif kind == "activity":
+                conn.execute(
+                    "INSERT OR IGNORE INTO mk_activities(plan_id, type, link_id, facility_id, x, y,"
+                    " start_time, end_time) VALUES (?,?,?,?,?,?,?,?)",
+                    (row["plan_id"], row["type"], row["link_id"], row["facility_id"],
+                     row["x"], row["y"], row["start_time"], row["end_time"]))
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO mk_legs(plan_id, mode, dep_time, trav_time) VALUES (?,?,?,?)",
+                    (row["plan_id"], row["mode"], row["dep_time"], row["trav_time"]))
+
+    #: SQL/columnas de la materialización en streaming (orden = columnas).
+    _POP_SQL = {
+        "person": ("INSERT OR IGNORE INTO mk_persons(id, attrs_json) VALUES (?,?)",
+                   ("id", "attrs_json")),
+        "plan": ("INSERT OR IGNORE INTO mk_plans(id, person_id, selected) VALUES (?,?,?)",
+                 ("id", "person_id", "selected")),
+        "activity": ("INSERT OR IGNORE INTO mk_activities(plan_id, type, link_id,"
+                     " facility_id, x, y, start_time, end_time) VALUES (?,?,?,?,?,?,?,?)",
+                     ("plan_id", "type", "link_id", "facility_id", "x", "y",
+                      "start_time", "end_time")),
+        "leg": ("INSERT OR IGNORE INTO mk_legs(plan_id, mode, dep_time, trav_time)"
+                " VALUES (?,?,?,?)",
+                ("plan_id", "mode", "dep_time", "trav_time")),
+    }
+
+    def _fill_population_stream(self, pop, roi, pop_limit) -> None:
+        """Materializa una población leyendo el XML persona a persona.
+
+        Pico O(lote de filas + subtrees cerrados en un bloque): nunca se
+        construye el árbol. Los buffers se vacían con `executemany` y commit al
+        alcanzar `STREAM_BATCH_ROWS` filas (no personas: un plan denso
+        multiplica las filas), de modo que la transacción pendiente no crece
+        con la población entera. Si el XML falla a mitad de stream, las filas ya
+        escritas se descartan (el GPKG queda como si el archivo no hubiera
+        parseado, igual que la ruta de árbol) y el error se registra en
+        `parse_errors`; el doc stub desaparece para que la validación no intente
+        releer un archivo roto.
+        """
+        conn = self.conn
+        buffers: dict[str, list[tuple]] = {kind: [] for kind in self._POP_SQL}
+        buffered = 0
+        rows = population_rows_stream(pop.info.path, roi=roi, limit=pop_limit)
+        try:
+            for kind, row in rows:
+                _sql, fields = self._POP_SQL[kind]
+                buffers[kind].append(tuple(row[f] for f in fields))
+                buffered += 1
+                if buffered >= STREAM_BATCH_ROWS:
+                    self._flush_population_buffers(buffers)
+                    conn.commit()
+                    buffered = 0
+            self._flush_population_buffers(buffers)
+        except (ParseError, OSError) as exc:
+            for table in _POPULATION_TABLES:
+                conn.execute(f"DELETE FROM {table}")
+            conn.commit()
+            self.parse_errors.append((pop.info.name, str(exc)))
+            self.meta.files.pop(pop.info.name, None)
+            self.docs.pop("population", None)
+            self.streamed_population = False
+        finally:
+            rows.close()
+
+    def _flush_population_buffers(self, buffers: dict[str, list[tuple]]) -> None:
+        for kind, batch in buffers.items():
+            if not batch:
+                continue
+            sql, _fields = self._POP_SQL[kind]
+            self.conn.executemany(sql, batch)
+            batch.clear()
 
     def _write_meta(self) -> None:
         conn = self.conn
@@ -265,7 +563,9 @@ class Scenario:
         elif fmt == "facilities":
             entity = next((e for e in doc.facilities if e.id == entity_id), None)
         elif fmt == "population":
-            entity = next((e for e in doc.persons if e.id == entity_id), None)
+            # En streaming no hay nodos de persona que editar (población read-only).
+            entity = None if getattr(doc, "streamed", False) else next(
+                (e for e in doc.persons if e.id == entity_id), None)
         elif fmt == "transitSchedule":
             entity = doc.stops.get(entity_id) or next(
                 (l for l in doc.lines if l.id == entity_id), None)
@@ -412,6 +712,12 @@ class Scenario:
                 doc = self.docs.get(info.format) or self.docs.get(info.name)
                 if doc is None:
                     raise ExportBlocked(f"archivo editado sin doc: {info.name}")
+                if getattr(doc, "streamed", False):
+                    # El stub solo tiene la cabecera: serializarlo emitiría
+                    # <population/> como si fuera el documento completo.
+                    raise ExportBlocked(
+                        f"{info.name}: población cargada en streaming sin árbol; "
+                        "no se puede re-serializar un documento editado")
                 data = serialize_doc(doc.tree)
                 if _same_document(data, _original_bytes(info.path)):
                     # el contenido final coincide con el original: passthrough R0

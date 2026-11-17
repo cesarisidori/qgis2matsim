@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+import traceback
+from pathlib import Path
 
 # Intérprete del mensaje de ayuda: en Windows QGIS instala un lanzador propio
 # (`python-qgis.bat`); en Linux y macOS el Python de QGIS es uno más del
@@ -27,6 +29,187 @@ MISSING_DEPENDENCY_MSG = (
 WARMUP_CRS = "EPSG:2154"
 
 _SPATIAL_TABLES = ("mk_facilities", "mk_links", "mk_nodes", "mk_stops")
+
+#: Umbral de confirmación: a partir de aquí el XML (ya descomprimido/estimado)
+#: puede agotar la RAM de QGIS. Es el MISMO umbral con el que
+#: `matsimkit.session.STREAM_POPULATION_MB` activa el streaming de población,
+#: así que lo que este aviso anticipa es lo que la importación hará.
+LARGE_IMPORT_MB = 50.0
+
+#: Relación medida pico-asignaciones-Python / tamaño-XML con tracemalloc (×9-13
+#: según el tamaño; el repro de 39.5 MB daba ≈527 MB, ×13). El pico real de una
+#: importación lo domina `parse_file`; esto solo estima el aviso, no promete
+#: nada. No se usa `ru_maxrss`: incluye el baseline del proceso y no es fiable.
+MEMORY_FACTOR = 13.0
+
+#: Factor para estimar el tamaño DESCOMPRIMIDO de un XML solo a partir del
+#: tamaño comprimido (`st_size`). Descomprimir de verdad para saberlo es justo
+#: lo que el aviso intenta evitar. El population XML de MATSim comprime ~8×
+#: (medido), así que ×3 SUBESTIMABA el descomprimido y colaba escenarios
+#: grandes por debajo del umbral. ×10 sobreestima ligeramente (~25%): es el
+#: lado conservador, igual que `session.XML_EXPANSION_FACTOR`.
+COMPRESSED_EXPANSION_FACTOR = 10.0
+
+#: Tablas cuyo recuento se registra al terminar la importación.
+_COUNTED_TABLES = ("mk_persons", "mk_plans", "mk_activities", "mk_legs",
+                   "mk_nodes", "mk_links", "mk_facilities", "mk_stops")
+
+
+def gpkg_ro_uri(gpkg_path) -> str:
+    """URI sqlite de solo lectura con la ruta escapada (`?`/`#` incluidos).
+
+    `file:{ruta}?mode=ro` se rompe con `?` o `#` en el nombre: sqlite corta la
+    ruta y acaba abriendo otra base (o ninguna) devolviendo vacío en silencio.
+    """
+    return Path(os.path.abspath(gpkg_path)).as_uri() + "?mode=ro"
+
+
+def _scenario_xml_suffixes() -> tuple[str, ...]:
+    """Sufijos canónicos de `matsimkit.io` (única fuente), sin duplicarlos.
+
+    Import perezoso: el plugin debe cargar aunque matsimkit no esté instalado.
+    Sin matsimkit no hay escenario que medir (la importación fallará con el
+    mensaje de dependencia), así que la tupla vacía es correcta.
+    """
+    try:
+        from matsimkit.io import XML_SUFFIXES
+    except ImportError:
+        return ()
+    return XML_SUFFIXES
+
+
+def compression_kind(name) -> str | None:
+    """'gz' | 'bz2' | 'zst' según el sufijo del archivo, o ``None``."""
+    low = (name or "").lower()
+    if low.endswith(".gz"):
+        return "gz"
+    if low.endswith(".bz2"):
+        return "bz2"
+    if low.endswith(".zst") or low.endswith(".zstd"):
+        return "zst"
+    return None
+
+
+def estimated_xml_bytes(name, size) -> int:
+    """Tamaño DESCOMPRIMIDO estimado de un XML de escenario.
+
+    Para `.xml` devuelve `size` exacto. Para `.gz/.bz2/.zst` solo se conoce el
+    tamaño comprimido y se aplica ``COMPRESSED_EXPANSION_FACTOR`` (×10: el XML
+    de MATSim comprime ~8×, así que sobreestima ligeramente en vez de
+    subestimar). No abre el archivo.
+    """
+    size = max(0, int(size))
+    if compression_kind(name) is None:
+        return size
+    return int(size * COMPRESSED_EXPANSION_FACTOR)
+
+
+def scenario_xml_files(scenario_dir) -> list[tuple[str, int]]:
+    """``(nombre, bytes)`` de los XML de primer nivel del escenario.
+
+    ``bytes`` es el tamaño en disco (comprimido si lo está); el aviso de RAM
+    usa `estimated_xml_bytes`. Pura (sin Qt ni matsimkit a nivel de módulo): la
+    usan el aviso de tamaño y el log de la importación. Una ruta ausente o
+    ilegible devuelve ``[]``; un `stat()` fallido (symlink roto, permisos) se
+    ignora solo para esa entrada. Nunca lanza.
+    """
+    suffixes = _scenario_xml_suffixes()
+    if not suffixes:
+        return []
+    try:
+        with os.scandir(scenario_dir) as entries:
+            candidates = [entry for entry in entries
+                          if entry.name.lower().endswith(suffixes)]
+    except (OSError, TypeError):
+        return []
+    files = []
+    for entry in candidates:
+        try:
+            if not entry.is_file():
+                continue
+            files.append((entry.name, entry.stat().st_size))
+        except OSError:
+            continue  # esa entrada no es medible; las demás sí
+    return sorted(files)
+
+
+def scenario_xml_bytes(scenario_dir) -> int:
+    """Tamaño DESCOMPRIMIDO estimado de los XML (0 si no se puede leer)."""
+    return sum(estimated_xml_bytes(name, size)
+               for name, size in scenario_xml_files(scenario_dir))
+
+
+def parse_pop_limit(text) -> int | None:
+    """Texto del diálogo → ``pop_limit`` de matsimkit.
+
+    Vacío/``None`` ⇒ ``None`` (sin límite); entero ≥ 1 ⇒ ese entero. Cualquier
+    otra cosa lanza `ValueError` con un mensaje para el usuario.
+    """
+    if text is None:
+        return None
+    text = str(text).strip()
+    if not text:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError(
+            "El límite de personas debe ser un número entero ≥ 1 "
+            "(vacío = sin límite).") from None
+    if value < 1:
+        raise ValueError("El límite de personas debe ser ≥ 1 (vacío = sin límite).")
+    return value
+
+
+def large_import_warning(scenario_dir, limit_mb: float = LARGE_IMPORT_MB) -> str | None:
+    """Aviso de RAM para escenarios grandes, o ``None`` si no supera el umbral.
+
+    El tamaño se decide sobre una estimación del DESCOMPRIMIDO (ver
+    `estimated_xml_bytes`): un `.xml.gz` de 10 MB puede ser un XML de ~80 MB y
+    no puede colarse por debajo del umbral. La decisión vive aquí (pura,
+    testeable); la capa Qt solo pinta el ``QMessageBox`` y, si el usuario
+    acepta, lanza la tarea.
+
+    A partir del mismo umbral, `Scenario.load` materializa la población en
+    streaming (persona a persona, sin construir su árbol): el aviso lo anticipa
+    para que el usuario sepa que la importación será más lenta y con menos RAM,
+    y que la validación de población se evalúa al vuelo sobre el stream.
+    """
+    total = scenario_xml_bytes(scenario_dir)
+    if total <= limit_mb * 1024 * 1024:
+        return None
+    megabytes = total / (1024 * 1024)
+    gigas = total * MEMORY_FACTOR / (1024 ** 3)
+    return (f"El XML es grande (~{megabytes:.0f} MB descomprimidos); la "
+            f"importación puede consumir ~{gigas:.1f} GB de RAM. ¿Continuar?\n\n"
+            f"Si el population supera ~{limit_mb:.0f} MB descomprimidos se usará "
+            "streaming persona a persona (menos RAM: el árbol completo no se "
+            "construye); la validación de población se evalúa al vuelo sobre el "
+            "stream.\n\n"
+            "Alternativa: limita las personas con «Límite de personas» del "
+            "diálogo (o `pop_limit` en la API) antes de materializar el "
+            "GeoPackage.")
+
+
+def gpkg_row_counts(gpkg_path) -> dict[str, int]:
+    """Filas de las tablas C3 presentes en el GPKG (vacío si no se puede leer)."""
+    counts: dict[str, int] = {}
+    if not gpkg_path or not os.path.exists(gpkg_path):
+        return counts
+    try:
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
+    except sqlite3.Error:
+        return counts
+    try:
+        for table in _COUNTED_TABLES:
+            try:
+                counts[table] = int(
+                    conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            except sqlite3.Error:
+                continue
+    finally:
+        conn.close()
+    return counts
 
 
 def warmup_pyproj() -> str | None:
@@ -80,7 +263,7 @@ def gpkg_spatial_layers(gpkg_path: str) -> tuple[str, ...]:
         return ()
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         rows = conn.execute(
             "SELECT table_name FROM gpkg_contents WHERE data_type = 'features'"
             " ORDER BY table_name").fetchall()
@@ -116,7 +299,8 @@ def _notify(progress, value: int) -> None:
         progress(value)
 
 
-def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None):
+def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None,
+               on_error=None, pop_limit=None):
     """Ejecuta ``Scenario.load`` y resume el resultado.
 
     Args:
@@ -126,6 +310,20 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None):
         gpkg_path: ruta del GeoPackage a crear.
         overwrite: recrea el GPKG si ya existe (``--overwrite`` de la CLI).
         progress: callable opcional ``int -> None`` para pasos gruesos.
+        on_error: callable opcional ``str -> None`` que recibe el traceback
+            completo (``traceback.format_exc()``) de cualquier excepción
+            catalogada o no (la tarea lo escribe en su log; la UI solo ve el
+            mensaje corto).
+        pop_limit: máximo de personas a materializar (``None`` = todas). Es la
+            mitigación real del pico de RAM del parseo: se corta ANTES de
+            construir las filas del GPKG.
+
+    La población se materializa en streaming (sin árbol completo) de forma
+    automática cuando su XML descomprimido estimado supera
+    ``matsimkit.session.STREAM_POPULATION_MB`` (50 MB, ×10 en comprimidos): no
+    hay UI nueva para eso y `large_import_warning` ya lo anticipa con el mismo
+    umbral. `sc.streamed_population` indica si se usó; el mensaje de éxito lo
+    refleja.
 
     Returns:
         ``(ok, mensaje, capas)``: ``ok`` indica éxito completo; ``mensaje`` es
@@ -150,22 +348,33 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None):
     except ImportError as exc:
         return False, f"{MISSING_DEPENDENCY_MSG} ({exc})", ()
 
+    def _report_error() -> None:
+        """Entrega el traceback completo del `except` en curso al log."""
+        if on_error is not None:
+            on_error(traceback.format_exc())
+
     _notify(progress, 10)
     try:
         sc = Scenario.load(scenario_dir, out_gpkg=gpkg_path, crs=crs or None,
-                           overwrite=bool(overwrite))
+                           pop_limit=pop_limit, overwrite=bool(overwrite))
     except FileExistsError as exc:
+        _report_error()
         return False, (f"El GeoPackage destino ya existe: {exc} "
                        "Marca 'Reemplazar GPKG existente' para recrearlo."), ()
     except ParseError as exc:
+        _report_error()
         return False, f"Error de parseo XML: {exc}", ()
     except ExportBlocked as exc:
+        _report_error()
         return False, f"matsimkit bloqueó la operación: {exc}", ()
     except OSError as exc:
+        _report_error()
         return False, f"Error de E/S: {exc}", ()
     except (ValueError, sqlite3.Error) as exc:
+        _report_error()
         return False, f"Error al crear el GeoPackage: {exc}", ()
     except Exception as exc:  # noqa: BLE001 - límite con una dependencia externa
+        _report_error()
         return False, f"Error inesperado de matsimkit: {exc}", ()
 
     try:
@@ -181,6 +390,9 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None):
 
         layers = gpkg_spatial_layers(gpkg_path)
         mensaje = f"Escenario importado en '{gpkg_path}'."
+        if sc.streamed_population:
+            mensaje += (" Población importada en streaming (sin árbol en memoria; "
+                        "menos RAM en poblaciones grandes).")
         if sc.skipped:
             omitidos = ", ".join(name for name, _err in sc.skipped)
             mensaje += f" Archivos no interpretados (passthrough): {omitidos}."

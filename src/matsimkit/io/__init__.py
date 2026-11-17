@@ -16,7 +16,7 @@ SCENARIO_FILENAMES = (
 
 from ..model import DOCTYPE_BASE, LAST_VERSIONS as LAST_VERSION  # re-export compat (K1)
 
-_XML_SUFFIXES = (".xml", ".xml.gz", ".xml.bz2", ".xml.zst")
+XML_SUFFIXES = (".xml", ".xml.gz", ".xml.bz2", ".xml.zst")
 
 
 def classify_root(root_tag: str) -> str:
@@ -74,7 +74,7 @@ def discover_scenario(src: str) -> list[str]:
     out = []
     for entry in sorted(os.listdir(src)):
         low = entry.lower()
-        if any(low.endswith(s) for s in _XML_SUFFIXES):
+        if any(low.endswith(s) for s in XML_SUFFIXES):
             out.append(os.path.join(src, entry))
     if not out:
         raise FileNotFoundError(f"no hay archivos XML de escenario en {src}")

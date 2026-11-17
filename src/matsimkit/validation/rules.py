@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import math
 
-from ..model import ACT_TAGS
+from ..model import ACT_TAGS, Entity
+from ..io.xmlmini import ParseError
 from . import Finding, Rule, ValidationCtx
 
 REGISTRY: list[Rule] = []
@@ -68,6 +69,13 @@ def _plan_acts(plan) -> list:
 def gen001(ctx: ValidationCtx, params: dict):
     for name, err in ctx.extra_errors:
         yield Finding("GEN-001", "error", f"{name}: {err}", "file", name)
+    # Una población en streaming no se parseó al cargar (solo su cabecera): el
+    # recorrido POP relee el archivo y, si está truncado, guarda el fallo bajo
+    # GEN-001 en `_collect_pop_findings`. Sin esto el finding se construía y se
+    # descartaba (`_pop_findings` solo publica claves POP), y un XML roto
+    # validaba limpio. El diccionario está cacheado: las reglas POP lo reusan.
+    if getattr(ctx.doc("population"), "streamed", False):
+        yield from _pop_findings(ctx, "GEN-001")
 
 
 @rule("GEN-002", "info", "Módulos/raíces XML desconocidos retenidos (RawExtension) — revisar antes de editar.")
@@ -532,114 +540,152 @@ def _valid_modes(ctx: ValidationCtx) -> set[str]:
 
 @rule("POP-001", "error", "Plan con secuencia actividad/leg inválida (alternancia rota o vacío).")
 def pop001(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    for person in doc.persons:
-        for plan in person.node.find_all("plan"):
-            kinds = []
-            for c in plan.elems():
-                if c.tag in ACT_TAGS:
-                    kinds.append("activity")
-                elif c.tag == "leg":
-                    kinds.append("leg")
-            if not kinds:
-                yield Finding("POP-001", "error",
-                              f"plan vacío de '{person.id}'", "person", person.id)
-                continue
-            bad = any(kinds[i] == kinds[i + 1] for i in range(len(kinds) - 1))
-            if bad or kinds[0] != "activity" or kinds[-1] != "activity":
-                yield Finding("POP-001", "error",
-                              f"plan de '{person.id}' con secuencia inválida", "person", person.id)
+    yield from _pop_findings(ctx, "POP-001")
 
 
 @rule("POP-002", "error", "Persona sin <plan>.")
 def pop002(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    for person in doc.persons:
-        if person.node.find("plan") is None:
-            yield Finding("POP-002", "error", f"persona '{person.id}' sin plan",
-                          "person", person.id)
+    yield from _pop_findings(ctx, "POP-002")
 
 
 @rule("POP-003", "warn", "Actividad sin link, sin facility y sin coordenadas.")
 def pop003(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    for person in doc.persons:
-        for plan in person.node.find_all("plan"):
-            for act in _plan_acts(plan):
-                if act.get("link") or act.get("facility"):
-                    continue
-                # coordenadas no finitas (NaN/Inf) o no numéricas = sin ubicación
-                if (_float_or_none(act.get("x")) is not None
-                        and _float_or_none(act.get("y")) is not None):
-                    continue
-                yield Finding("POP-003", ctx.severity_of(_find("POP-003")),
-                              f"actividad '{act.get('type')}' de '{person.id}' sin ubicación",
-                              "person", person.id)
+    yield from _pop_findings(ctx, "POP-003")
 
 
 @rule("POP-004", "error", "Leg sin mode.")
 def pop004(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    for person in doc.persons:
-        for plan in person.node.find_all("plan"):
-            for leg in plan.find_all("leg"):
-                if not leg.get("mode"):
-                    yield Finding("POP-004", "error",
-                                  f"leg de '{person.id}' sin mode", "person", person.id)
+    yield from _pop_findings(ctx, "POP-004")
 
 
 @rule("POP-005", "warn", "Leg mode fuera de la unión modos red + config.", params={})
 def pop005(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    valid = _valid_modes(ctx)
-    if not valid:
-        return
-    for person in doc.persons:
-        for plan in person.node.find_all("plan"):
-            for leg in plan.find_all("leg"):
-                m = leg.get("mode")
-                if m and m not in valid:
-                    yield Finding("POP-005", ctx.severity_of(_find("POP-005")),
-                                  f"leg mode '{m}' no está en red+config", "person", person.id)
+    yield from _pop_findings(ctx, "POP-005")
 
 
 @rule("POP-006", "warn", "Primera actividad sin endTime cuando el plan continúa. [SUPUESTO]")
 def pop006(ctx: ValidationCtx, params: dict):
-    doc = ctx.doc("population")
-    if doc is None:
-        return
-    for person in doc.persons:
-        for plan in person.node.find_all("plan"):
-            acts = _plan_acts(plan)
-            if acts and len([c for c in plan.elems()]) > 1:
-                first = acts[0]
-                if not first.get("end_time") and not first.get("endTime"):
-                    yield Finding("POP-006", ctx.severity_of(_find("POP-006")),
-                                  f"'{person.id}' primera actividad sin endTime",
-                                  "person", person.id)
+    yield from _pop_findings(ctx, "POP-006")
 
 
 @rule("POP-007", "info", "Resumen de población cargada (N personas, planes seleccionados).")
 def pop007(ctx: ValidationCtx, params: dict):
+    yield from _pop_findings(ctx, "POP-007")
+
+
+def _population_person_nodes(ctx: ValidationCtx):
+    """Personas de la población como `Entity`, desde el árbol o desde el stream.
+
+    Todas las reglas POP son por persona, así que una población cargada en
+    streaming (`PopulationDoc.streamed`, sin árbol) se recorre igual que una
+    materializada: `iter_subtrees` relee el XML persona a persona. Un solo
+    recorrido alimenta las 7 reglas (ver `_collect_pop_findings`).
+    """
     doc = ctx.doc("population")
     if doc is None:
         return
-    persons = len(doc.persons)
-    selected = sum(1 for p in doc.persons
-                   if any(x.get("selected") == "yes" for x in p.node.find_all("plan")))
-    yield Finding("POP-007", "info",
-                  f"población: {persons} personas, {selected} con plan seleccionado",
-                  "population", None)
+    if getattr(doc, "streamed", False):
+        from ..io.xmlmini import iter_subtrees
+
+        stream = iter_subtrees(doc.info.path, "person")
+        try:
+            for node in stream:
+                yield Entity(node, node.get("id", ""))
+        finally:
+            stream.close()
+        return
+    yield from doc.persons
+
+
+def _collect_pop_findings(ctx: ValidationCtx) -> dict[str, list[Finding]]:
+    """Evalúa POP-001..007 en UN recorrido de la población.
+
+    Devuelve ``{rule_id: findings}``; cada regla publica su sublista vía
+    `_pop_findings`. No hay comprobaciones que necesiten el documento completo
+    (todas son por persona), de modo que el resultado es idéntico con árbol y
+    con streaming: ninguna se omite en modo streaming.
+
+    Si el recorrido en streaming falla (XML truncado, E/S), el diccionario se
+    reduce a una única clave ``GEN-001``: `gen001` la publica (es el único
+    consumidor de esa clave) y el exit code sube a error.
+    """
+    out: dict[str, list[Finding]] = {}
+    doc = ctx.doc("population")
+    if doc is None:
+        return out
+
+    def add(rid: str, message: str, entity_id, entity_type: str = "person") -> None:
+        out.setdefault(rid, []).append(Finding(
+            rid, ctx.severity_of(_find(rid)), message, entity_type, entity_id))
+
+    valid = _valid_modes(ctx)
+    total = selected_count = 0
+    try:
+        for person in _population_person_nodes(ctx):
+            total += 1
+            plans = list(person.node.find_all("plan"))
+            if any(p.get("selected") == "yes" for p in plans):
+                selected_count += 1
+            if not plans:
+                add("POP-002", f"persona '{person.id}' sin plan", person.id)
+                continue
+            for plan in plans:
+                kinds: list[str] = []
+                for c in plan.elems():
+                    if c.tag in ACT_TAGS:
+                        kinds.append("activity")
+                    elif c.tag == "leg":
+                        kinds.append("leg")
+                if not kinds:
+                    add("POP-001", f"plan vacío de '{person.id}'", person.id)
+                else:
+                    bad = any(kinds[i] == kinds[i + 1] for i in range(len(kinds) - 1))
+                    if bad or kinds[0] != "activity" or kinds[-1] != "activity":
+                        add("POP-001", f"plan de '{person.id}' con secuencia inválida",
+                            person.id)
+                acts = _plan_acts(plan)
+                for act in acts:
+                    if act.get("link") or act.get("facility"):
+                        continue
+                    # coordenadas no finitas (NaN/Inf) o no numéricas = sin ubicación
+                    if (_float_or_none(act.get("x")) is not None
+                            and _float_or_none(act.get("y")) is not None):
+                        continue
+                    add("POP-003",
+                        f"actividad '{act.get('type')}' de '{person.id}' sin ubicación",
+                        person.id)
+                for leg in plan.find_all("leg"):
+                    m = leg.get("mode")
+                    if not m:
+                        add("POP-004", f"leg de '{person.id}' sin mode", person.id)
+                    elif valid and m not in valid:
+                        add("POP-005", f"leg mode '{m}' no está en red+config",
+                            person.id)
+                if acts and len(list(plan.elems())) > 1:
+                    first = acts[0]
+                    if not first.get("end_time") and not first.get("endTime"):
+                        add("POP-006", f"'{person.id}' primera actividad sin endTime",
+                            person.id)
+    except (ParseError, OSError) as exc:
+        # La población ya parseó en `load`: un fallo al releerla en streaming se
+        # reporta UNA vez como GEN-001, no como 7 warnings de regla.
+        out.clear()
+        out.setdefault("GEN-001", []).append(Finding(
+            "GEN-001", ctx.severity_of(_find("GEN-001")),
+            f"{doc.info.name}: {exc}", "file", doc.info.name))
+        return out
+    add("POP-007", f"población: {total} personas, {selected_count} con plan seleccionado",
+        None, entity_type="population")
+    return out
+
+
+def _pop_findings(ctx: ValidationCtx, rid: str):
+    """Findings de una regla POP, calculados por `_collect_pop_findings` (cacheado)."""
+    cache = ctx.cache
+    key = "pop_findings"
+    if key not in cache:
+        cache[key] = _collect_pop_findings(ctx)
+    return cache[key].get(rid, ())
 
 
 # ---------------------------------------------------------------- PT

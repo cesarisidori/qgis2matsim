@@ -14,10 +14,11 @@ from qgis.PyQt import uic
 from qgis.PyQt.QtCore import QProcess, Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QListWidgetItem,
-                                 QTableWidgetItem)
+                                 QMessageBox, QTableWidgetItem)
 
 from .export_logic import read_gpkg_formats, validate_export_paths
-from .import_logic import validate_gpkg_target
+from .import_logic import (large_import_warning, parse_pop_limit,
+                           validate_gpkg_target)
 from .layers import add_gpkg_layers, remove_gpkg_layers
 from .run_logic import (DEFAULT_MAIN_CLASS, KEY_EXPORT_OUT_DIR, RunConfig,
                         java_version_summary, load_toolchain, save_toolchain,
@@ -123,6 +124,7 @@ class ImportDialog(QDialog, FORM_CLASS):
         self.scenarioDirWidget.fileChanged.connect(self._update_controls)
         self.gpkgWidget.fileChanged.connect(self._update_controls)
         self.overwriteCheck.toggled.connect(self._update_controls)
+        self.popLimitEdit.textChanged.connect(self._update_controls)
         self.buttonBox.accepted.connect(self._start_import)
         self.buttonBox.rejected.connect(self.reject)
         self._update_controls()
@@ -172,13 +174,18 @@ class ImportDialog(QDialog, FORM_CLASS):
         if error:
             self._show_status(error)
             return False
+        try:
+            parse_pop_limit(self.popLimitEdit.text())
+        except ValueError as exc:
+            self._show_status(str(exc))
+            return False
         self._show_status("")
         return True
 
     def _update_controls(self):
         running = self._task is not None
         for widget in (self.scenarioDirWidget, self.gpkgWidget, self.crsWidget,
-                       self.overwriteCheck):
+                       self.overwriteCheck, self.popLimitEdit):
             widget.setEnabled(not running)
         ok_button = self.buttonBox.button(QDialogButtonBox.StandardButton.Ok)
         cancel_button = self.buttonBox.button(QDialogButtonBox.StandardButton.Cancel)
@@ -194,7 +201,23 @@ class ImportDialog(QDialog, FORM_CLASS):
         gpkg_path = self.gpkgWidget.filePath().strip()
         crs = self.crsWidget.crs()
         crs_authid = crs.authid() if crs.isValid() else ""
+        # Antes del aviso: si el usuario declina continuar, la selección hecha
+        # no debe perderse al siguiente intento.
         self._save_settings(scenario_dir, gpkg_path, crs_authid)
+
+        # Límite de seguridad: el XML se expande ≈13× en RAM (tracemalloc). El
+        # umbral y el texto viven en import_logic (puros); aquí solo se pinta.
+        warning = large_import_warning(scenario_dir)
+        if warning:
+            answer = QMessageBox.question(
+                self, "Escenario grande", warning,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return  # el diálogo sigue abierto, sin tocar el GPKG ni el log
+            QgsMessageLog.logMessage(
+                f"Importación grande confirmada: {scenario_dir}",
+                LOG_TAG, Qgis.Warning)
 
         # P1: liberar el dataset OGR antes de que el hilo haga os.remove
         # (Windows bloquea el archivo si sigue abierto) y avisar del refresco.
@@ -214,8 +237,10 @@ class ImportDialog(QDialog, FORM_CLASS):
             self.iface.messageBar().pushWarning(LOG_TAG, warning)
 
         self._feedback = QgsFeedback()  # sin parent: la tarea la mantiene viva
+        pop_limit = parse_pop_limit(self.popLimitEdit.text())
         task = ImportScenarioTask(scenario_dir, crs_authid or None, gpkg_path,
-                                  self.overwriteCheck.isChecked(), self._feedback)
+                                  self.overwriteCheck.isChecked(), self._feedback,
+                                  pop_limit=pop_limit)
         self._task = task
         task.progressChanged.connect(self._on_progress)
         task.taskCompleted.connect(self._on_task_completed)

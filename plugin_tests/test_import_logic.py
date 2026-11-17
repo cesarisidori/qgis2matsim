@@ -11,6 +11,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = REPO / "plugin" / "qgis2matsim"
 FIXTURES = REPO / "tests" / "fixtures"
@@ -25,6 +27,7 @@ _SPEC.loader.exec_module(import_logic)
 
 _do_import = import_logic._do_import
 gpkg_spatial_layers = import_logic.gpkg_spatial_layers
+parse_pop_limit = import_logic.parse_pop_limit
 validate_gpkg_target = import_logic.validate_gpkg_target
 
 ESPATIALES = ("mk_facilities", "mk_links", "mk_nodes", "mk_stops")
@@ -97,6 +100,37 @@ def test_import_parse_error_no_se_reporta_como_exito(tmp_path):
     # matsimkit materializa el GPKG antes de comprobar parse_errors: se avisa
     # de que quedó incompleto en vez de borrarlo por nuestra cuenta.
     assert gpkg.exists()
+
+
+def test_import_pop_limit_limita_personas(tmp_path):
+    """B1.3: el límite llega hasta Scenario.load y recorta ANTES del GPKG."""
+    gpkg = tmp_path / "limitado.gpkg"
+    ok, msg, layers = _do_import(str(FIXTURES / "scenario_min"), "EPSG:2154",
+                                 str(gpkg), pop_limit=1)
+
+    assert ok is True, msg
+    assert layers == ESPATIALES
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        personas = conn.execute("SELECT COUNT(*) FROM mk_persons").fetchone()[0]
+        planes = conn.execute("SELECT COUNT(*) FROM mk_plans").fetchone()[0]
+    finally:
+        conn.close()
+    assert personas == 1
+    assert planes == 1
+
+
+def test_parse_pop_limit_vacio_es_sin_limite():
+    assert parse_pop_limit("") is None
+    assert parse_pop_limit(None) is None
+    assert parse_pop_limit("   ") is None
+    assert parse_pop_limit(" 7 ") == 7
+
+
+@pytest.mark.parametrize("texto", ["0", "-1", "abc", "1.5", "1e3"])
+def test_parse_pop_limit_rechaza_invalidos(texto):
+    with pytest.raises(ValueError):
+        parse_pop_limit(texto)
 
 
 def test_validaciones_de_entrada(tmp_path):

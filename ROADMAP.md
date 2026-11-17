@@ -40,7 +40,8 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 
-## 💡 Ideas Sueltas / Mejoras Futuras
+## 💡 Ideas Suellas / Mejoras Futuras
+- [x] **Streaming de población**: parseo persona-a-persona sin retener el `MiniTree` completo (`xmlmini.iter_subtrees` + `readers.population_rows_stream`, auto >50 MB descomprimidos): el pico medido es O(persona + lote) en vez de ×13 el XML. Ver `docs/notas-f1.md` y `tests/test_stream_population.py`.
 - [ ] **Asignación Estática**: Módulo rápido para estimar flujos sin lanzar la simulación completa de MATSim (movida de F4 al cerrarse la fase).
 - [ ] Descompresión automática de archivos `.zst` generados por MATSim para compatibilidad con herramientas antiguas.
 - [x] Generación automática de archivos `viz-*.yaml` para SimWrapper tras la simulación (mínimo verificado: red; los paneles de trips/events dependen de los CSV que produce el contrib de SimWrapper).

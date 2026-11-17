@@ -48,6 +48,23 @@ fuera del modelo de escenario: el export sigue siendo passthrough verbatim.
 - **R1**: con edición, releer = mismo modelo + cambios; MATSim parsea sin warnings nuevos.
 - **R2**: diff canónico (elemento a elemento, atributos ordenados) = solo cambios.
 - CRS sin confirmar → sin capas espaciales en el GPKG y export bloqueado (CRS-001).
+- Memoria de poblaciones grandes: un population estimado >50 MB descomprimidos
+  (×10 para `.gz/.bz2/.zst`: el XML de MATSim comprime ~8×) se materializa
+  **en streaming persona a persona** (`xmlmini.iter_subtrees`,
+  `readers.population_rows_stream`) haya o no GPKG de destino: el árbol completo
+  (~×13 el XML) nunca se construye. El pico es O(subtrees cerrados en un bloque
+  de 128 KB + lote de 10k filas), no O(persona): el parser entrega un lote por
+  bloque y los buffers de filas se vacían con `executemany`. Sin GPKG el stream
+  se drena al cargar para detectar un XML truncado; con `pop_limit` el corte en
+  ese límite no valida la cola del documento. El stub de population cargado en
+  streaming no se re-parsea (lanzaría el mismo pico): `doc.tree`/`doc.root`/
+  `doc.persons` y `population_rows(doc)` lanzan `RuntimeError`, su export R0
+  copia el original y las reglas POP-001..007 (más el GEN-001 de un stream roto)
+  se evalúan sobre el stream en un único recorrido. En modo árbol (poblaciones
+  menores o `stream_population=False`) se mantiene la liberación del árbol de
+  solo lectura (medido 444 → 46 MB retenidos). El diálogo avisa del umbral y
+  explica el streaming; cada importación deja `qgis2matsim_import.log` junto al
+  GPKG (inicio, fin y traceback completo de los fallos).
 - Reglas F1: NET-001..008, FAC-001..005, CFG-001..005, GEN-001..002, CRS-001..002,
   POP-001..007, PT-001..006. Overrides: `matsimkit.rules.json` (JSON, no YAML).
 

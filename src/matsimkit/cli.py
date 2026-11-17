@@ -99,7 +99,10 @@ def cmd_validate(args) -> int:
         print(f"ERROR interno: {exc}", file=sys.stderr)
         return 3
     finally:
-        sc.close()
+        try:
+            sc._release_unneeded_trees()
+        finally:
+            sc.close()
 
 
 def _validate_from_gpkg(args) -> Scenario:
@@ -164,9 +167,14 @@ def cmd_export(args) -> int:
         return 3
     finally:
         try:
-            sc.close()
+            sc
         except NameError:
             pass
+        else:
+            try:
+                sc._release_unneeded_trees()
+            finally:
+                sc.close()
 
 
 def _formats_or_none(text: str | None):

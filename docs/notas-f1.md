@@ -16,9 +16,26 @@ no tiene el tag `2026.0` localmente (shallow + fetch de tags sin red) →
 - CDATA se re-serializa escapado (semánticamente idéntico; R0 no aplica a archivos
   editados porque son passthrough). Entidades se expanden y re-escapan en UTF-8.
 - DOCTYPE con internal subset no soportado (no aparece en MATSim).
-- **Desvío**: "descartar subtrees procesados" (streaming de poblaciones grandes)
-  queda pendiente F4; el parseo es incremental pero retiene el árbol. Los
-  fixtures son pequeños; populations reales ÎdF = memoria completa.
+- **Streaming de poblaciones** (antes diferido, ya implementado):
+  `xmlmini.iter_subtrees` entrega un `<person>` por vez con pyexpat incremental
+  (bloques de 128 KB configurables 64-256 KB; el lote de subtrees retenidos por
+  bloque acota el pico, no el subtree máximo), `.gz/.bz2/.zst` vía
+  `compress.open_binary`, mismas `ParseError`, y captura la cabecera al vuelo
+  (xml-decl, DOCTYPE, atributos de la raíz, EOL/trailing sobre bytes crudos).
+  El subtree conserva text/tail completos (incluido el tail entre `</person>` y
+  el siguiente hijo de la raíz), igual que el árbol. `readers.population_rows_stream`
+  comparte la función de mapeo con `population_rows`, así que las filas son
+  idénticas. `Scenario.load(stream_population=None|True|False)` materializa
+  mk_persons/mk_plans/mk_activities/mk_legs por lotes de FILAS (commit cada 10k
+  filas: un plan denso multiplica las filas) y deja un `PopulationDoc` stub sin
+  árbol que NO se re-parsea (`tree`/`root`/`persons` y `population_rows` lanzan;
+  el export de un editado se bloquea). Auto si el descomprimido estimado
+  (>50 MB, ×10 en comprimidos: el XML comprime ~8×) supera el umbral; sin
+  `out_gpkg` el stream se drena al cargar para detectar un XML truncado.
+  POP-001..007 son por persona: se evalúan sobre el stream en un único
+  recorrido y producen los mismos findings (ninguna se omite en streaming); un
+  fallo del stream emite GEN-001 (no valida limpio). Export de population sigue
+  siendo passthrough R0 (copyfile).
 - **Desvío**: overrides de reglas en JSON (`matsimkit.rules.json`), no YAML:
   pyyaml no es stdlib ni está en extras.
 - **Desvío**: CLI con argparse (stdlib), no typer; typer queda en extras para F2.
@@ -85,8 +102,8 @@ con (a) reparseo con nuestro expat del export y (b) comparación canónica R2.
 
 - F2: plugin QGIS (qgis_adapter inyecta QgsCoordinateTransform; undo/redo desde
   mk_journal; edición population/PT completa).
-- F4: run real por subproceso, streaming de poblaciones grandes con descarte de
-  subtrees, verificación con jar MATSim 2026.0, checkout/tag de referencia.
+- F4: run real por subproceso, verificación con jar MATSim 2026.0,
+  checkout/tag de referencia.
 
 ## Cierre F1 (2026-11-13)
 

@@ -30,10 +30,10 @@ from datetime import datetime, timezone
 
 try:  # dentro del paquete del plugin
     from .export_logic import GpkgReadError, read_gpkg_source
-    from .import_logic import MISSING_DEPENDENCY_MSG
+    from .import_logic import MISSING_DEPENDENCY_MSG, gpkg_ro_uri
 except ImportError:  # pruebas: directorio del plugin en sys.path
     from export_logic import GpkgReadError, read_gpkg_source
-    from import_logic import MISSING_DEPENDENCY_MSG
+    from import_logic import MISSING_DEPENDENCY_MSG, gpkg_ro_uri
 
 # Mismo orden que `matsimkit.validation.SEV_ORDER` (solo para ordenar la tabla).
 SEVERITY_ORDER = {"info": 0, "warn": 1, "error": 2}
@@ -94,7 +94,7 @@ def _scenario_meta(gpkg_path):
     """`scenario:src`, CRS y su confirmación, leídos del GPKG."""
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         rows = conn.execute("SELECT key, value FROM mk_scenario_meta").fetchall()
     except sqlite3.Error as exc:
         if "no such table" in str(exc).lower():
@@ -115,7 +115,7 @@ def _persisted_waivers(gpkg_path):
     """Fingerprints waived en `mk_findings` (waivers aplicados por la CLI)."""
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         rows = conn.execute(
             "SELECT fingerprint, justification FROM mk_findings WHERE waived = 1"
         ).fetchall()
@@ -131,7 +131,7 @@ def _last_run(gpkg_path):
     """ISO de la última revalidación persistida (``None`` si no hay marca)."""
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         row = conn.execute(
             "SELECT value FROM mk_scenario_meta WHERE key = ?",
             (LAST_RUN_META_KEY,)).fetchone()
@@ -306,7 +306,7 @@ def load_findings(gpkg_path):
     if src is None:
         return False, _not_matsimkit_message(gpkg_path), []
     try:
-        conn = sqlite3.connect(f"file:{gpkg_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(gpkg_ro_uri(gpkg_path), uri=True)
         try:
             try:
                 rows = conn.execute(
@@ -450,7 +450,12 @@ def revalidate(gpkg_path, overrides=None, progress=None, rules_path=None):
         return False, f"Error inesperado al validar el escenario: {exc}", None
     finally:
         if scenario is not None:
-            scenario.close()
+            # Los findings ya son datos planos: el árbol solo ocuparía RAM
+            # mientras el diálogo/panel siga abierto (no reduce el pico previo).
+            try:
+                scenario._release_unneeded_trees()
+            finally:
+                scenario.close()
 
     items = [_finding_to_dict(f) for f in findings]
     summary = summarize(items)
