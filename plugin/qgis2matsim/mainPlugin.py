@@ -1,14 +1,15 @@
-"""Clase principal del plugin QGIS2MATSim (F4/F5.1).
+"""Clase principal del plugin QGIS2MATSim (F4/F5).
 
-Registra OCHO acciones en el menú `&MATSim` y en la toolbar: importar,
+Registra NUEVE acciones en el menú `&MATSim` y en la toolbar: importar,
 exportar, panel de validación, ejecución de la simulación, «Cargar Conteos»,
-«Ver Calibración», «Reporte de Calibración» y «Restaurar simbología».
-Importar/exportar abren sus diálogos; validación y ejecución son
-`QDockWidget` persistentes; las de calibración trabajan sobre la capa de red
-(conteos, GEH y restauración del estilo previo), salvo el reporte, que solo
-necesita conteos y volúmenes y escribe un HTML autocontenido.
-`readProject` avisa si un proyecto guardado tiene estilo de calibración sin
-datos GEH (tabla no persistida).
+«Ver Calibración», «Reporte de Calibración», «Registrar ediciones de red» y
+«Restaurar simbología». Importar/exportar abren sus diálogos; validación y
+ejecución son `QDockWidget` persistentes; las de calibración trabajan sobre
+la capa de red (conteos, GEH y restauración del estilo previo), salvo el
+reporte, que solo necesita conteos y volúmenes; «Registrar ediciones de
+red» journaliza los cambios sin confirmar de la capa «MATSim links» en el
+GPKG de sesión y los confirma. `readProject` avisa si un proyecto guardado
+tiene estilo de calibración sin datos GEH (tabla no persistida).
 """
 
 import os
@@ -33,6 +34,8 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
                            load_volumes, network_midpoints,
                            volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
+from .edit_logic import (format_rejections, layer_gpkg_path,
+                         link_edit_rows)
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
 from .report_logic import REPORT_FILENAME, build_calibration_report
@@ -48,7 +51,9 @@ RUN_ACTION = "qgis2matsimRun"
 COUNTS_ACTION = "qgis2matsimCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
 REPORT_ACTION = "qgis2matsimReport"
+EDIT_ACTION = "qgis2matsimEditNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
+
 #: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
 #: aceptan: XML/CSV/TXT/TSV y .gz/.bz2/.zst/.zstd).
 COUNTS_FILTER = (
@@ -131,6 +136,12 @@ class MatsimPlugin:
                 "Reporte de Calibración",
                 REPORT_ACTION,
                 self._export_calibration_report,
+                icon_path,
+            ),
+            self._create_action(
+                "Registrar ediciones de red",
+                EDIT_ACTION,
+                self._register_network_edits,
                 icon_path,
             ),
             self._create_action(
@@ -689,6 +700,116 @@ class MatsimPlugin:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "generar el reporte")
+
+
+    def _register_network_edits(self, _checked=False):
+        """«Registrar ediciones de red»: buffer de «MATSim links» → journal.
+
+        El usuario edita capacity/freespeed/length/modes en la tabla de
+        atributos de la capa «MATSim links» (mk_links del GPKG de sesión);
+        esta acción journaliza los cambios SIN CONFIRMAR en el mismo GPKG
+        (`Scenario.edit_session`: solo parsea la red, no el escenario
+        entero) y confirma la capa para que la tabla quede sincronizada. El
+        export ya aplica el journal como siempre (R2: solo los cambios).
+        Topología e id se rechazan con motivo; la geometría no existe en el
+        XML de red y solo se avisa.
+        """
+        try:
+            layer = self.iface.activeLayer()
+            gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
+            if layer is None or gpkg is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "Activa la capa «MATSim links» del GPKG importado antes "
+                    "de registrar ediciones (la capa activa no es de un "
+                    "GeoPackage de sesión).")
+                return
+            buffer = layer.editBuffer()
+            if buffer is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    f"«{layer.name()}» no está en edición: activa «Conmutar "
+                    "edición», cambia capacity/freespeed/length/modes en la "
+                    "tabla de atributos y vuelve a ejecutar «Registrar "
+                    "ediciones de red».")
+                return
+            changed = buffer.changedAttributeValues()
+            if not changed:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"«{layer.name()}» no tiene cambios sin guardar que "
+                    "registrar.")
+                return
+            if buffer.changedGeometries():
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "La capa tiene geometrías movidas: el XML de red se "
+                    "define por nodos (from/to), no por geometría, y esos "
+                    "cambios NO viajan al journal.")
+
+            fields = layer.fields()
+            names = {index: fields.at(index).name()
+                     for index in range(fields.count())}
+            plain = {fid: {names[index]: value
+                           for index, value in per_field.items()}
+                     for fid, per_field in changed.items()}
+            link_ids = {}
+            for fid in plain:
+                feature = layer.getFeature(fid)
+                link_ids[fid] = feature["id"] if feature.isValid() else None
+            entries, rejected = link_edit_rows(plain, link_ids)
+            if not entries:
+                detail = format_rejections(rejected)
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "Ningún cambio es de un atributo registrable "
+                    "(capacity/freespeed/length/modes)."
+                    + (f" Rechazos: {detail}" if detail else ""))
+                return
+
+            from matsimkit import Scenario
+
+            sc = Scenario.edit_session(gpkg)
+            try:
+                failed = [entry for entry in entries
+                          if not sc.edit_attr("network", entry["link_id"],
+                                              entry["attr"], entry["value"])]
+                if not failed:
+                    sc.conn.commit()
+            finally:
+                sc.close()
+            if failed:
+                links = ", ".join(sorted({entry["link_id"]
+                                          for entry in failed}))
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    f"No se pudo registrar {len(failed)} cambio(s): el link "
+                    f"no existe en la red ({links}). El resto SÍ quedó "
+                    "registrado, pero la capa NO se confirmó: corrige el id "
+                    "y reintenta.")
+                return
+            if not layer.commitChanges():
+                errors = "; ".join(layer.commitErrors() or ["sin detalle"])
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"Registrados {len(entries)} cambio(s) en el journal del "
+                    f"GPKG, pero QGIS no pudo confirmar la capa ({errors}): "
+                    "la tabla mk_links quedó desincronizada. Confirma la "
+                    "capa a mano; NO reimportes sin confirmar (reimportar "
+                    "recrea el GPKG y perdería el journal).")
+                return
+            message = (f"Registrados {len(entries)} cambio(s) de "
+                       f"{len({entry['link_id'] for entry in entries})} "
+                       "link(s) en el journal: el export los aplicará (solo "
+                       "esos cambios) y la capa quedó confirmada.")
+            detail = format_rejections(rejected)
+            if detail:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim", f"{message} Rechazos: {detail}")
+            else:
+                self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "registrar las ediciones de red")
 
     def _restore_network_style(self, _checked=False):
         """Devuelve a la capa de red el estilo guardado antes del GEH."""

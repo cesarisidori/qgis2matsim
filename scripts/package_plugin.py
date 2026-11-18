@@ -79,6 +79,7 @@ REQUIRED_FILES = (
     "counts_layers.py",
     "panel.py",
     "report_logic.py",
+    "edit_logic.py",
     "dialog_import.ui",
     "dialog_export.ui",
     "dialog_config.ui",

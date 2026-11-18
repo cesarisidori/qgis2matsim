@@ -28,9 +28,6 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 - **SimWrapper directo**: abrir `simwrapper.app` con la carpeta cargada exige
   servirla (SimWrapper no abre `file://` arbitrario) o usar su API; hoy solo
   se abre la carpeta con el navegador/SO. (`docs/notas-f3.md`)
-
-## Validación y núcleo (F1/F4)
-
 - **Compatibilidad con MATSim real**: el DoD «MATSim parsea sin warnings
   nuevos» se aproxima con reparseo propio y diff canónico R2; el parseo con
   JAR real (`matsimkit doctor --matsim-jar`) sigue `[SUPUESTO]`, y el clone
@@ -40,9 +37,7 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   alternativas cuando hay bypass entre `to(link_prev)` y
   `from(link_actual)`; y un stop sin `linkRefId` resoluble se omite sin
   diagnóstico. (`docs/auditoria-f1.md`)
-- **Escapado de caracteres de control**: `_ESC_ATTR` (`xmlmini.py`) no escapa
-  `\n`/`\r`/`\t`; un atributo editado con esos caracteres cambia de valor al
-  releer (corrupción silenciosa). (`docs/auditoria-f1.md`)
+
 - **Numeración de planes O(n²)**: `readers.py` usa `plans.index(plan)+1`
   (dependiente de identidad de objeto); POP-006 cuenta todos los hijos del
   plan y un `<attributes>` basta para un falso positivo. (`docs/auditoria-f1.md`)
@@ -63,6 +58,21 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 - **CSV/TSV de volúmenes en memoria**: se cargan enteros (bytes + texto +
   `StringIO`); aceptado para redes medianas. Eventos/`.zst` sí tienen
   streaming puro. (`docs/notas-f4.md`)
+
+
+## Edición de red (F5.2)
+
+- **`permlanes` sin columna**: el esquema C3 de `mk_links` no expone
+  `permlanes`; editar carriles desde la tabla exige añadir la columna
+  (cambio de `network_rows` + esquema, con reimport para verla).
+- **Topología no editable**: `id`/`from`/`to` se rechazan (el journal
+  localiza entidades por id; renombrar o recablear en sitio no tiene
+  semántica de replay). Un editor de topología real necesita entradas
+  delete/add en el journal.
+- **Sin undo/redo del journal**: `mk_journal` guarda before/after por
+  operación, pero no hay API de reversión: una edición registrada y
+  confirmada solo se deshace editando el valor de vuelta (queda en el
+  historial). Una acción «Deshacer ediciones» revertiría por group_id.
 
 ## Infraestructura y tests
 

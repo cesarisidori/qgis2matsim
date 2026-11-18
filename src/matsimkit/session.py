@@ -272,6 +272,81 @@ class Scenario:
             sc._build_gpkg(out_gpkg, roi, pop_limit, overwrite=overwrite)
         return sc
 
+    @classmethod
+    def edit_session(cls, gpkg: str) -> "Scenario":
+        """Sesión de edición sobre un GPKG existente (F5.2), sin recrear nada.
+
+        Parsea SOLO los archivos ``network`` registrados en ``mk_scenario_meta``
+        (el resto del escenario no se toca: facilities/población pueden pesar
+        cientos de MB y esta sesión no los edita), abre el GPKG en escritura,
+        reaplica sobre el árbol las entradas del journal de red (link/node) y
+        deja la conexión viva: `edit_attr` journaliza en el MISMO GPKG y el
+        export posterior (``load(..., journal=...)``) lo aplica igual que
+        siempre. Las entradas de otros formatos no se reaplican aquí (sus docs
+        no están cargados): nada se pierde, siguen en el journal y el export
+        las reaplica con el escenario completo.
+
+        `journal_report` queda como ``{"applied": n, "deferred": m}``, donde
+        ``deferred`` cuenta las entradas de otros formatos que esta sesión no
+        tocó (no son errores).
+
+        Raises:
+            FileNotFoundError: el GPKG no existe.
+            ValueError: no es un GPKG de matsimkit, no registra ninguna red
+                con ruta existente o la red registrada no parsea.
+        """
+        conn = storage.open_gpkg(gpkg)
+        try:
+            src = storage.get_meta(conn, "scenario:src") or ""
+            rows = conn.execute(
+                "SELECT key FROM mk_scenario_meta"
+                " WHERE key LIKE '%:format' AND value = 'network'").fetchall()
+            paths = []
+            for (key,) in rows:
+                path = storage.get_meta(conn, f"{key[:-7]}:path")
+                if path and os.path.exists(path):
+                    paths.append(path)
+            if not paths:
+                raise ValueError(
+                    f"el GPKG '{gpkg}' no registra ningún archivo network con "
+                    "ruta existente (¿se movió el escenario desde "
+                    f"'{src or '?'}'?): reimporta el escenario y reintenta.")
+            meta = ScenarioMeta()
+            sc = cls(src, meta)
+            for path in paths:
+                try:
+                    doc = load_file(path, meta)
+                except Exception as exc:  # ParseError/IO: sin red no hay edición
+                    raise ValueError(
+                        f"no se pudo parsear la red '{path}': {exc}") from exc
+                sc.docs[doc.format] = doc
+        except sqlite3.Error as exc:
+            conn.close()
+            raise ValueError(
+                f"'{gpkg}' no es un GeoPackage de matsimkit "
+                f"(falta mk_scenario_meta): {exc}") from exc
+        except Exception:
+            conn.close()
+            raise
+        sc.gpkg_path = gpkg
+        sc.conn = conn
+        # Replay de las entradas de red del journal (link/node); el resto
+        # (person/facility/transitLine/module) queda para el export.
+        applied = 0
+        deferred = 0
+        for entry in storage.journal_read(conn):
+            if _JOURNAL_FORMATS.get(entry["entity_type"]) != "network":
+                deferred += 1
+                continue
+            try:
+                reason = sc._replay_entry(entry)
+            except Exception as exc:  # noqa: BLE001 - una entrada corrupta no aborta
+                reason = f"error al reaplicar: {exc}"
+            if reason is None:
+                applied += 1
+        sc.journal_report = {"applied": applied, "deferred": deferred}
+        return sc
+
     def _try_stream_population(self, path: str,
                                enabled: bool | None) -> PopulationDoc | None:
         """¿Es `path` una población que debe cargarse en streaming? Si sí, su doc.

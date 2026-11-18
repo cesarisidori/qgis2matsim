@@ -43,7 +43,13 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
       peores links, peores horas y tabla completa ordenada por GEH
       descendente sin descartar links sin volumen ni conteos parciales.
       Entregado en 0.7.0.
-- [ ] **Edición Gráfica**: Poder modificar atributos (capacidad, velocidad) directamente en la tabla de atributos de QGIS y reflejarlos en el XML.
+- [x] **Edición Gráfica** (F5.2, entregado en 0.8.0): acción «Registrar
+      ediciones de red»: cambia capacity/freespeed/length/modes en la tabla
+      de atributos de QGIS (capa «MATSim links») y el journal del GPKG los
+      aplica al XML al exportar (R2: solo esos cambios), con la nueva API
+      `Scenario.edit_session` que parsea solo la red. Pendiente dentro de
+      este ítem: permlanes (sin columna en el esquema C3), topología
+      (from/to/id) y undo/redo del journal (ver BACKLOG.md).
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 
