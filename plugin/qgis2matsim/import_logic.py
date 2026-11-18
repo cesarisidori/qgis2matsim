@@ -234,8 +234,11 @@ def warmup_pyproj() -> str | None:
     reporta como aviso y el plugin sigue cargando.
 
     Returns:
-        ``None`` si pyproj está inicializado o no está disponible (el plugin
-        funciona sin él); un mensaje de aviso si la inicialización falló.
+        ``None`` si pyproj está inicializado y sin conflicto, o no está
+        disponible (el plugin funciona sin él); un mensaje de aviso si la
+        inicialización falló o si pyproj mezcla versiones de PROJ (la causa
+        típica del ``access violation``: pip reemplazó el PROJ data/runtime
+        contra el que pyproj fue compilado).
     """
     try:
         from matsimkit.crs import get_backend
@@ -249,7 +252,32 @@ def warmup_pyproj() -> str | None:
     except Exception as exc:  # noqa: BLE001 - nunca debe impedir cargar el plugin
         return (f"pyproj no se pudo inicializar en el hilo principal "
                 f"({type(exc).__name__}: {exc}); las reglas de CRS pueden fallar.")
-    return None
+    return _proj_version_warning()
+
+
+def _proj_version_warning() -> str | None:
+    """Aviso si pyproj usa un PROJ distinto del que fue compilado.
+
+    ``__proj_version__`` es la versión de PROJ **instalada** (la que el pip
+    wheel trae o la que arrastró otra dependencia) y
+    ``__proj_compiled_version__`` la contra la que pyproj se compiló. Si
+    difieren, pyproj carga ``proj.db``/símbolos de una versión y los usa
+    contra otra: en QGIS eso se manifiesta como ``access violation`` en el
+    primer uso desde un hilo. El remedio documentado de pyproj es reinstalar
+    con ``--only-binary=:all:`` para no degradar su PROJ binario.
+    """
+    import pyproj
+
+    version = str(getattr(pyproj, "__proj_version__", "") or "")
+    compiled = str(getattr(pyproj, "__proj_compiled_version__", "") or "")
+    if not version or not compiled or version == compiled:
+        return None
+    return (
+        "pyproj mezcla versiones de PROJ: instalada "
+        f"{version} contra compilada {compiled}. Puede provocar access "
+        "violation en QGIS: reinstalá pyproj sin arrastrar su PROJ "
+        "(pip install --only-binary=:all: pyproj)."
+    )
 
 
 def gpkg_spatial_layers(gpkg_path: str) -> tuple[str, ...]:

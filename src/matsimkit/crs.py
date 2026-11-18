@@ -14,9 +14,12 @@ entran a la vez (QgsTask en segundo plano + GUI) pueden provocar un
 ``Windows fatal exception: access violation`` dentro de pyproj. El lock cubre
 solo el bloque pyproj (crear ``CRS``/``Transformer``, ``to_epsg``,
 ``to_wkt``, ``transform``), nunca I/O ni trabajo largo: el hilo que espera
-solo aguanta una llamada corta de CRS. Vive aquí, en el backend, y no en el
-plugin, porque las reglas de validación (p.ej. CRS-002) corren en el core y
-también pueden ejecutarse desde la CLI en otros procesos/hilos.
+solo aguanta una llamada corta de CRS. El ``Transformer`` es **por hilo**
+(``threading.local``): pyproj no comparte sus objetos nativos entre hilos,
+se reutiliza por par (src, dst) para no construirlo en cada punto. Vive aquí,
+en el backend, y no en el plugin, porque las reglas de validación (p.ej.
+CRS-002) corren en el core y también pueden ejecutarse desde la CLI en otros
+procesos/hilos.
 """
 from __future__ import annotations
 
@@ -25,6 +28,19 @@ from typing import Protocol
 
 #: Serializa pyproj porque PROJ no es thread-safe en QGIS (ver docstring).
 _PYPROJ_LOCK = threading.Lock()
+
+#: Cache de ``Transformer`` por hilo: los objetos nativos de pyproj no se
+#: comparten entre hilos; dentro de uno se reutiliza por par (src, dst).
+_TRANSFORMER_LOCAL = threading.local()
+
+
+def _thread_transformers() -> dict:
+    """Dict de ``Transformer`` del hilo actual (clave ``(src, dst)``)."""
+    cache = getattr(_TRANSFORMER_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _TRANSFORMER_LOCAL.cache = cache
+    return cache
 
 
 class CrsError(RuntimeError):
@@ -69,7 +85,11 @@ class PyprojBackend:
 
     def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
         with _PYPROJ_LOCK:
-            tr = self._pyproj.Transformer.from_crs(src, dst, always_xy=True)
+            key = (src, dst)
+            tr = _thread_transformers().get(key)
+            if tr is None:
+                tr = self._pyproj.Transformer.from_crs(src, dst, always_xy=True)
+                _thread_transformers()[key] = tr
             tx, ty = tr.transform(x, y)
         return float(tx), float(ty)
 

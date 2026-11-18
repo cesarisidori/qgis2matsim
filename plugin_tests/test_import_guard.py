@@ -8,6 +8,7 @@ import importlib.util
 import os
 import sqlite3
 import sys
+import pytest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -119,6 +120,10 @@ def test_gpkg_row_counts_tolera_ausente_y_roto(tmp_path):
     assert gpkg_row_counts(str(roto)) == {}
 
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="`?` es ilegal en rutas de Windows/NTFS: el archivo "
+                           "del fixture no se puede crear; el caso solo existe "
+                           "en sistemas POSIX.")
 def test_gpkg_row_counts_escapa_ruta_con_signos(tmp_path):
     """M10: `?`/`#` en la ruta no pueden truncar la URI de solo lectura."""
     gpkg = tmp_path / "a?b#c.gpkg"
