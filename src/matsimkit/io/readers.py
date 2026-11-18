@@ -112,6 +112,30 @@ def config_rows(doc: ConfigDoc) -> Iterator[tuple[str, dict]]:
             {p.get("name", ""): p.get("value", "") for p in mod.find_all("param")})}
 
 
+def _person_attrs(person_node) -> dict[str, str]:
+    """Atributos de persona que la sesión materializa en ``mk_persons.attrs_json``.
+
+    Hoy solo ``subpopulation``: es el que necesita el replanning del config y el
+    enriquecimiento del export. Los demás atributos del plan no se consultan y
+    no se duplican en el GPKG.
+
+    MATSim escribe ``<attribute name="subpopulation">`` dentro de
+    ``<attributes>``; algunas poblaciones eqasim usan el atributo del propio
+    ``<person>``. Vacío/ausente ⇒ subpoblación implícita (sin entrada).
+    """
+    value = person_node.get("subpopulation")
+    if not (value and value.strip()):
+        holder = person_node.find("attributes")
+        value = None
+        if holder is not None:
+            for attribute in holder.find_all("attribute"):
+                if attribute.get("name") == "subpopulation":
+                    value = attribute.text
+                    break
+    value = (value or "").strip()
+    return {"subpopulation": value} if value else {}
+
+
 def _person_row_block(person_node, roi: tuple[float, float, float, float] | None
                       ) -> tuple[bool, list[tuple[str, dict]]]:
     """(¿emitir la persona?, filas plan/activity/leg) de un nodo ``<person>``.
@@ -173,7 +197,8 @@ def _rows_from_persons(person_nodes, roi, limit) -> Iterator[tuple[str, dict]]:
         if not emit_person:
             continue
         count += 1
-        yield "person", {"id": person_node.get("id", ""), "attrs_json": _attrs_json({})}
+        yield "person", {"id": person_node.get("id", ""),
+                         "attrs_json": _attrs_json(_person_attrs(person_node))}
         yield from rows
 
 

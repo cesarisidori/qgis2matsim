@@ -17,7 +17,7 @@ import shutil
 import sqlite3
 from typing import Any, Iterable
 
-from . import storage
+from . import config_enrich, storage
 from .io import classify_root, discover_scenario, file_base_name, load_file
 from .io.readers import (config_rows, facilities_rows, network_rows, population_rows,
                          population_rows_stream, transit_rows)
@@ -458,7 +458,8 @@ class Scenario:
         for kind, row in population_rows(pop, roi=roi, limit=pop_limit):
             if kind == "person":
                 storage.insert_feature(conn, "mk_persons", row["id"],
-                                       {"id": row["id"], "attrs_json": "{}"})
+                                       {"id": row["id"],
+                                        "attrs_json": row["attrs_json"]})
             elif kind == "plan":
                 conn.execute(
                     "INSERT OR IGNORE INTO mk_plans(id, person_id, selected) VALUES (?,?,?)",
@@ -691,8 +692,17 @@ class Scenario:
     # ---------------------------------------------------------------- export
 
     def export(self, out_dir: str, formats: Iterable[str] | None = None,
-               overwrite: bool = False, conn: sqlite3.Connection | None = None) -> dict:
-        """Export con passthrough R0 + reserialize de editados + export.json."""
+               overwrite: bool = False, conn: sqlite3.Connection | None = None,
+               enrich: bool = True) -> dict:
+        """Export con passthrough R0 + reserialize de editados + export.json.
+
+        Con ``enrich`` (por defecto) el config YA ESCRITO se post-procesa
+        (`config_enrich`): activityParams de los tipos de actividad de los
+        planes, estrategias de replanning por subpoblación, countsScaleFactor y
+        avisos de modos no ruteados. Solo se tocan los huecos que MATSim exige
+        (idempotente); lo aplicado se reporta en ``payload["enriched"]`` y un
+        config que deja de ser byte-idéntico al input pasa a ``"reserialized"``.
+        """
         if not self.meta.crs_confirmed:
             raise ExportBlocked(
                 "CRS-001: CRS no confirmado; export bloqueado. Use --crs EPSG:XXXX en load.")
@@ -743,6 +753,10 @@ class Scenario:
         }
         if self.journal_report is not None:
             payload["journal"] = self.journal_report
+        if enrich:
+            enriched = self._enrich_config(out_dir, entries, conn)
+            if enriched:
+                payload["enriched"] = enriched
         with open(os.path.join(out_dir, "export.json"), "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
         if conn is not None:
@@ -751,6 +765,41 @@ class Scenario:
         return payload
 
     # ---------------------------------------------------------------- helpers
+
+    def _enrich_config(self, out_dir: str, entries: list[dict],
+                       conn: sqlite3.Connection | None) -> list[str]:
+        """Post-proceso del config ya escrito (`config_enrich`); [] si no hay config.
+
+        El config puede haber salido verbatim (passthrough) o reserializado; en
+        ambos casos se reescribe solo si el enriquecido cambió el XML, y entonces
+        la entrada de `export.json` pasa a ``"reserialized"`` sin sha256/tamaño
+        (ya no describen los bytes escritos).
+
+        La sesión que aporta tipos/subpoblaciones/modos es la que se pasa a
+        `export` o, en su defecto, el GPKG de esta sesión (`self.conn`). Si el
+        GPKG no cubre las tres categorías, los hechos se completan con el árbol
+        de la población ya cargado (sin re-leer el XML) o, si está liberado o en
+        streaming, con una pasada acotada sobre el archivo de planes (ver
+        `config_enrich.collect_facts`).
+        """
+        entry = next((e for e in entries if e.get("format") == "config"), None)
+        if entry is None or entry.get("status") not in ("verbatim", "reserialized"):
+            return []
+        path = os.path.join(out_dir, entry["file"])
+        if not os.path.exists(path):
+            return []
+        session = conn if conn is not None else self.conn
+        population = self.docs.get("population")
+        population_path = getattr(getattr(population, "info", None), "path", None)
+        facts = config_enrich.collect_facts(session, population_path, population)
+        enriched, changed = config_enrich.enrich_config_file(path, facts, session)
+        if changed:
+            info = self.meta.files.get(entry["file"])
+            entry.update({"status": "reserialized",
+                          "schema_version": getattr(info, "schema_version", None)})
+            entry.pop("sha256", None)
+            entry.pop("size", None)
+        return enriched
 
     def close(self) -> None:
         if self.conn is not None:

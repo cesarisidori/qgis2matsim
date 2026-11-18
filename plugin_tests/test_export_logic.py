@@ -3,8 +3,11 @@
 `export_logic.do_export` replica el flujo de `matsimkit export`: lee el
 escenario origen del GPKG de sesión, carga con `journal=gpkg`, exporta y resume
 `export.json`. Los fixtures son los de la suite F1, así que el resultado
-contrastado es el comportamiento real de `session.py` (sin ediciones ⇒
-verbatim; con journal ⇒ reserialized).
+contrastado es el comportamiento real de `session.py`: sin ediciones el
+passthrough es verbatim, salvo el config, que el export completa a propósito
+(`matsimkit.config_enrich`: activityParams/estrategias/countsScaleFactor); con
+journal, reserialized. `test_export_sin_nada_que_enriquecer_es_verbatim` fija
+el caso en que el enriquecimiento no tiene nada que añadir.
 """
 
 import importlib.util
@@ -38,15 +41,72 @@ validate_export_paths = export_logic.validate_export_paths
 from matsimkit import Scenario, storage  # noqa: E402 - tras fijar sys.path
 
 
-def _load_session(tmp_path, crs="EPSG:2154", name="sesion.gpkg"):
+def _load_session(tmp_path, crs="EPSG:2154", name="sesion.gpkg", src=SCENARIO):
     """GPKG de sesión real (mismo camino que el diálogo de importación)."""
     gpkg = tmp_path / name
-    sc = Scenario.load(str(SCENARIO), out_gpkg=str(gpkg), crs=crs)
+    sc = Scenario.load(str(src), out_gpkg=str(gpkg), crs=crs)
     sc.close()
     return gpkg
 
 
+#: Escenario mínimo donde el enriquecimiento del export no tiene nada que
+#: añadir: los dos acttypes ya tienen activityParams, no hay módulo counts, no
+#: hay subpoblaciones y los modos de los legs están en `routing.networkModes`.
+_CONFIG_SIN_PENDIENTES = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">
+<config>
+  <module name="global">
+    <param name="coordinateSystem" value="EPSG:2154"/>
+  </module>
+  <module name="routing">
+    <param name="networkModes" value="car"/>
+  </module>
+  <module name="scoring">
+    <parameterset type="scoringParameters">
+      <parameterset type="activityParams">
+        <param name="activityType" value="home"/>
+        <param name="typicalDuration" value="43200"/>
+      </parameterset>
+      <parameterset type="activityParams">
+        <param name="activityType" value="work"/>
+        <param name="typicalDuration" value="28800"/>
+      </parameterset>
+    </parameterset>
+  </module>
+</config>
+"""
+
+_POPULATION_SIN_PENDIENTES = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
+<population>
+  <person id="p1">
+    <plan selected="yes">
+      <activity type="home" x="100.0" y="200.5" end_time="08:15:00" link="l1"/>
+      <leg mode="car" dep_time="08:15:00" trav_time="00:10:00"/>
+      <activity type="work" x="500.0" y="200.5" start_time="08:25:00" link="l3"/>
+    </plan>
+  </person>
+</population>
+"""
+
+
+def _minimal_scenario(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.xml").write_text(_CONFIG_SIN_PENDIENTES, encoding="utf-8")
+    (src / "population.xml").write_text(_POPULATION_SIN_PENDIENTES, encoding="utf-8")
+    return src
+
+
 def test_export_sin_ediciones_es_verbatim(tmp_path):
+    """Sin journal el passthrough es verbatim, salvo el config (enriquecido).
+
+    El fixture no declara activityParams para sus acttypes (home/work) ni tiene
+    nada más que completar, así que el export le añade el bloque scoring
+    (`config_enrich`) y `config.xml` queda reserialized SIN ninguna edición. El
+    caso sin nada que enriquecer está en
+    `test_export_sin_nada_que_enriquecer_es_verbatim`.
+    """
     gpkg = _load_session(tmp_path)
     out_dir = tmp_path / "out"
     pasos = []
@@ -60,11 +120,36 @@ def test_export_sin_ediciones_es_verbatim(tmp_path):
         SCENARIO / "network.xml").read_bytes()
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["network.xml"] == "verbatim"
-    assert set(statuses.values()) == {"verbatim"}
-    assert summary["counts"]["verbatim"] == len(summary["files"])
+    assert statuses["config.xml"] == "reserialized"  # enriquecido, no editado
+    assert set(statuses.values()) == {"verbatim", "reserialized"}
+    assert summary["counts"]["reserialized"] == 1
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
+    # el único cambio del config es el que añade el enriquecimiento del export
+    config = (out_dir / "config.xml").read_text(encoding="utf-8")
+    assert 'name="activityType" value="home"' in config
+    assert 'name="activityType" value="work"' in config
     # GPKG sin journal: el replay se ejecuta y no aplica nada.
     assert summary["journal"] == {"applied": 0, "ignored": []}
     assert "verbatim" in msg and "aplicado=0" in msg
+
+
+def test_export_sin_nada_que_enriquecer_es_verbatim(tmp_path):
+    """Sin ediciones NI nada que completar: todos los bytes son del origen."""
+    src = _minimal_scenario(tmp_path)
+    gpkg = _load_session(tmp_path, src=src)
+
+    out_dir = tmp_path / "out"
+    ok, msg, summary = do_export(str(gpkg), str(out_dir))
+
+    assert ok is True, msg
+    statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
+    assert set(statuses) == {"config.xml", "population.xml"}
+    assert set(statuses.values()) == {"verbatim"}
+    assert summary["counts"]["verbatim"] == len(summary["files"])
+    for name in statuses:
+        assert (out_dir / name).read_bytes() == (src / name).read_bytes()
+    assert summary["journal"] == {"applied": 0, "ignored": []}
+    assert "2 archivo(s) (2 verbatim" in msg
 
 
 def test_export_con_journal_reserializa(tmp_path):
@@ -159,7 +244,13 @@ def test_export_ok_aunque_no_se_relea_export_json(tmp_path, monkeypatch):
     assert "Aviso" in msg and "en memoria" in msg
     assert (out_dir / "export.json").exists()
     assert summary["files"]
-    assert summary["counts"]["verbatim"] == len(summary["files"])
+    # El desfase es el enriquecimiento del export: el único archivo que deja de
+    # ser byte-idéntico es config.xml (el fixture no declara activityParams de
+    # home/work), así que 8 verbatim + 1 reserialized = 9 archivos.
+    statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
+    assert statuses["config.xml"] == "reserialized"
+    assert summary["counts"]["reserialized"] == 1
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
 
 
 def test_validaciones_de_entrada(tmp_path):

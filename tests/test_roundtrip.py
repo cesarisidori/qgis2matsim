@@ -16,6 +16,10 @@ def test_r0_scenario_min(tmp_path, fx):
     expat normaliza CRLF/CR a LF al parsear (obligatorio por la spec XML), así
     que xmlmini restituye el estilo EOL original: un documento CRLF (el del
     checkout Windows) se vuelve a serializar byte a byte idéntico.
+
+    ``enrich=False``: el post-proceso del config (activityParams/estrategias,
+    `test_config_enrich.py`) reescribe el config a propósito; aquí se verifica
+    la fidelidad R0 pura del passthrough y del serializador.
     """
     from io import BytesIO
 
@@ -25,7 +29,7 @@ def test_r0_scenario_min(tmp_path, fx):
     src = fx / "scenario_min"
     sc = Scenario.load(str(src), crs="EPSG:2154")
     out = tmp_path / "export"
-    payload = sc.export(str(out))
+    payload = sc.export(str(out), enrich=False)
     for info in sc.meta.files.values():
         assert sha(str(src / os.path.basename(info.path))) == sha(str(out / os.path.basename(info.path))), info.name
     entry = {e["file"]: e for e in payload["files"]}
@@ -58,10 +62,11 @@ def test_r0_scenario_min(tmp_path, fx):
 
 
 def test_r0_comprimido_gz_zst(tmp_path, fx):
+    """R0 byte a byte de .gz/.zst (sin el post-proceso del config: ver R0 arriba)."""
     src = fx / "scenario_min_gz"
     sc = Scenario.load(str(src), crs="EPSG:2154")
     out = tmp_path / "export_gz"
-    payload = sc.export(str(out))
+    payload = sc.export(str(out), enrich=False)
     for info in sc.meta.files.values():
         assert sha(info.path) == sha(str(out / os.path.basename(info.path))), info.name
     statuses = {e["file"]: e["status"] for e in payload["files"]}

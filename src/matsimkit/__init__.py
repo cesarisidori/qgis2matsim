@@ -39,9 +39,10 @@ def validate(scenario_or_src, rules: list[str] | None = None,
                      min_severity=min_severity)
 
 
-def export(scenario: Scenario, out_dir: str, formats=None, overwrite: bool = False):
-    """Export del Scenario (passthrough R0 + reserialize editados)."""
-    return scenario.export(out_dir, formats=formats, overwrite=overwrite)
+def export(scenario: Scenario, out_dir: str, formats=None, overwrite: bool = False,
+           enrich: bool = True):
+    """Export del Scenario (passthrough R0 + reserialize editados + config enriquecido)."""
+    return scenario.export(out_dir, formats=formats, overwrite=overwrite, enrich=enrich)
 
 
 def doctor(matsim_jar: str | None = None, eqasim_dir: str | None = None) -> int:

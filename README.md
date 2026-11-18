@@ -38,13 +38,25 @@ Exit codes de `validate`: `0` sin findings ≥ warn (waived no cuentan) · `1` e
 | population (v5/v6) | ✔ | ✘ (solo lectura+validación) | passthrough | R0 verbatim |
 | facilities (v1/v2) | ✔ | ✔ | ✔ | R0/R1/R2 |
 | transitSchedule (v1/v2) | ✔ | ✔ (stops/líneas) | ✔ | R0/R1/R2 |
-| config (v1/v2) | ✔ | ✔ (params) | ✔ | R0/R1/R2 |
+| config (v1/v2) | ✔ | ✔ (params) | ✔ | R0/R1/R2 (+ enriquecido al exportar) |
 | households/vehicles/transit_vehicles/counts (XSD) | retención fiel | ✘ | passthrough verbatim | R0 |
 
 Los conteos se leen además con `matsimkit.counts.read_counts` (v1/v2 y CSV),
 fuera del modelo de escenario: el export sigue siendo passthrough verbatim.
 
-- **R0**: export sin edición ⇒ bytes idénticos (incl. `.gz`/`.zst`).
+- **R0**: export sin edición ⇒ bytes idénticos (incl. `.gz`/`.zst`). La excepción
+  intencional es el config: al exportar se completa lo que MATSim exige para
+  correr (ver «Config completo al exportar»); `export(..., enrich=False)` da el
+  R0 puro de todos los archivos.
+- **Config completo al exportar** (`config_enrich`, sobre el XML ya escrito,
+  idempotente y reportado en `export.json` → `enriched`): `activityParams` para
+  cada `actType` de los planes (`typicalDuration` = sufijo `_NNNN` en segundos;
+  los tipos sin sufijo numérico, `scoringThisActivityAtAll=false`), estrategias
+  `ChangeExpBeta` para cada subpoblación explícita sin `strategysettings`, y
+  `countsScaleFactor = 1/tasa` cuando hay `inputCountsFile` y la tasa es
+  derivable (`mk_scenario_meta` o `...-Npct...` en el archivo de planes). Los
+  modos de los planes fuera de `routing.networkModes` solo se avisan: cambiar el
+  routing es decisión del usuario. Lo ya declarado nunca se toca ni se duplica.
 - **R1**: con edición, releer = mismo modelo + cambios; MATSim parsea sin warnings nuevos.
 - **R2**: diff canónico (elemento a elemento, atributos ordenados) = solo cambios.
 - CRS sin confirmar → sin capas espaciales en el GPKG y export bloqueado (CRS-001).
