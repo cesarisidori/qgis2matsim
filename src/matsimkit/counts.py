@@ -27,9 +27,14 @@ Formatos verificados contra matsim-libs master (2026.0):
   ``refId`` es el id del link (``Id`` del objeto medido), ``type`` vale
   ``volumes`` (``Measurable.VOLUMES``) o ``velocities``/``passengers``,
   ``interval`` está en SEGUNDOS (3600 horario, 86400 diario; ``Measurable``) y
-  ``t`` es el segundo de inicio del intervalo: ``t=0`` es la hora 1 y
-  ``t=82800`` la hora 24 (``Measurable.setAtHour(hour)`` multiplica la hora
-  0-based por 3600). ``x``/``y`` son opcionales.
+  ``t`` es el segundo del bin: se detectan dos convenciones por archivo. Con
+  algún ``t=0`` el dialecto es de INICIO (``t=0`` abre la hora 1 y
+  ``t=82800`` la 24; ``Measurable.setAtHour(hour)`` multiplica la hora
+  0-based por 3600 — igual que la lectura de MATSim). Si ningún bin abre en
+  ``t=0``, las etiquetas son de FIN de intervalo (pipelines tipo BASt:
+  ``t=3600`` es la hora 1, 00:00–01:00, y ``t=86400`` la 24); se retrocede un
+  intervalo antes de agrupar, lo que da el perfil horario completo y sin
+  desplazar. ``x``/``y`` son opcionales.
 
 - **CSV del plugin**: encabezado con ``link_id`` y ``volumen_observado``
   (variantes razonables, delimitador coma/punto y coma/tab detectado). Una
@@ -341,6 +346,8 @@ def _stations_v2(elements, path: str):
     """
     stations: list[CountStation] = []
     warnings: list[str] = []
+    pairs: list[tuple] = []
+    min_t: int | None = None
     for loc in elements:
         link_id = (loc.get("refId") or "").strip()
         if not link_id:
@@ -352,7 +359,22 @@ def _stations_v2(elements, path: str):
                 f"{path}: estación {link_id!r} omitida: no tiene "
                 '<measurements type="volumes">')
             continue
-        station = _station_from_measurement(measurement, loc, path, link_id)
+        pairs.append((measurement, loc, link_id))
+        for value in measurement.find_all("value"):
+            raw_t = (value.get("t") or "").strip()
+            try:
+                t = int(raw_t)
+            except ValueError:
+                continue
+            min_t = t if min_t is None else min(min_t, t)
+    # Convención de etiquetas del archivo: si ningún bin abre en t=0, las
+    # etiquetas son de FIN de intervalo (pipelines tipo BASt: t=3600 es la
+    # hora 1, 00:00–01:00; t=86400 la 24). Si algún t=0 existe, es el dialecto
+    # de inicio (t=0 abre la hora 1; t=3600 la 2), igual que MATSim.
+    end_labels = min_t is not None and min_t > 0
+    for measurement, loc, link_id in pairs:
+        station = _station_from_measurement(measurement, loc, path, link_id,
+                                            end_labels=end_labels)
         if station is None:
             warnings.append(
                 f"{path}: estación {link_id!r} omitida: "
@@ -385,7 +407,8 @@ def _pick_volume_measurement(loc, path: str, link_id: str):
 
 
 def _station_from_measurement(measurement, loc, path: str,
-                              link_id: str) -> CountStation | None:
+                              link_id: str, end_labels: bool = False
+                              ) -> CountStation | None:
     """Convierte ``<measurements>`` + ``<value t val>`` en estación.
 
     Devuelve ``None`` si el grupo no trae ningún ``<value>`` (no hay
@@ -437,12 +460,24 @@ def _station_from_measurement(measurement, loc, path: str,
             # Intervalo diario o mayor: valor sin desglose horario.
             daily = (daily or 0.0) + number
             continue
-        if start >= SECONDS_PER_DAY:
+        if start > SECONDS_PER_DAY:
             raise CountsError(
-                f"{what}: t={start} fuera del día (0..86399); counts.xml es "
+                f"{what}: t={start} fuera del día (0..86400); counts.xml es "
                 "horario y no pasa de 24 h")
-        # Hora del día 1..24: t=0 abre la hora 1 (Measurable.setAtHour).
+        # Hora del día 1..24. Dialecto de inicio: t=0 abre la hora 1
+        # (Measurable.setAtHour). Dialecto de fin: la etiqueta cierra el bin,
+        # se retrocede un intervalo antes de agrupar (t=3600 → hora 1).
+        if end_labels:
+            start -= interval
+            if start < 0:
+                raise CountsError(
+                    f"{what}: t={start + interval} precede al primer bin "
+                    f"(intervalo {interval} s) con etiquetas de fin")
         hour = start // SECONDS_PER_HOUR + 1
+        if hour > 24:
+            raise CountsError(
+                f"{what}: t={start + interval if end_labels else start} cae "
+                "más allá de las 24 h; counts.xml no cubre el día siguiente")
         volumes[hour] = volumes.get(hour, 0.0) + number
 
     total = sum(volumes.values()) if volumes else (daily or 0.0)

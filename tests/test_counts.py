@@ -393,3 +393,46 @@ def test_counts_gz_truncado_da_error_claro(tmp_path):
     with pytest.raises(CountsError) as info:
         read_counts(str(truncated))
     assert "truncado" in str(info.value)
+
+
+def test_v2_etiquetas_de_fin_estilo_bast(tmp_path):
+    """Archivo con bins etiquetados por fin (BASt): t=3600 es la hora 1.
+
+    Si ningún bin abre en t=0 se interpreta la convención de fin de intervalo:
+    el perfil queda completo (24 h) y sin desplazar una hora.
+    """
+    xml = (
+        '<counts year="2019"><location refId="l1" id="s1" name="A">'
+        '<measurements type="volumes" networkMode="car" interval="3600">'
+        '<value t="3600" val="10"/><value t="7200" val="20"/>'
+        '<value t="61200" val="90"/><value t="86400" val="40"/>'
+        '</measurements></location>'
+        '<location refId="l2"><measurements type="volumes" '
+        'networkMode="car" interval="3600">'
+        '<value t="3600" val="5"/></measurements></location></counts>')
+    path = tmp_path / "bast.xml"
+    path.write_text(xml, encoding="utf-8")
+    data = read_counts_xml(str(path))
+    s1 = data.stations[0]
+    assert sorted(s1.volumes) == [1, 2, 17, 24]
+    assert s1.volumes[1] == 10 and s1.volumes[2] == 20
+    assert s1.volumes[17] == 90 and s1.volumes[24] == 40
+    assert s1.total == 160
+    # Per-file: la segunda estación también se interpreta con la misma
+    # convención aunque solo traiga la primera hora.
+    s2 = data.stations[1]
+    assert s2.volumes == {1: 5}
+
+
+def test_v2_dialecto_inicio_rechaza_t_86400(tmp_path):
+    """Si algún bin abre en t=0, la convención sigue siendo la de inicio."""
+    path = tmp_path / "inicio.xml"
+    path.write_text(
+        '<counts year="2026"><location refId="l1">'
+        '<measurements type="volumes" networkMode="car" interval="3600">'
+        '<value t="0" val="10"/><value t="3600" val="20"/>'
+        '<value t="86400" val="40"/></measurements></location></counts>',
+        encoding="utf-8")
+    with pytest.raises(CountsError) as info:
+        read_counts_xml(str(path))
+    assert "más allá de las 24 h" in str(info.value)
