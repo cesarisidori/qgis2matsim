@@ -17,6 +17,11 @@
   `RunConfig.clean_output` (el task inyecta `overwriteFiles=
   deleteDirectoryIfExists` en la copia temporal) y, tras un cierre correcto,
   pregunta «¿Quieres ver los resultados?» desde el slot de fin (hilo de UI).
+- Memoria: antes de crear el task avisa (heurística declarada, con «¿Lanzar
+  igual?») si `-Xmx` queda por debajo de lo estimado para el ``plans`` o por
+  encima de la RAM libre; un fallo de cálculo solo se registra y la corrida
+  sigue. Al terminar, un fallo OOM-probable llega con diagnóstico y
+  sugerencias desde `run_logic.classify_run_end` y queda en `logView`.
 
 El task retiene el `QProcess` en su propio hilo y usa solo la API bloqueante
 (`waitForReadyRead`/`waitForFinished`): no hay event loop en el hilo de trabajo.
@@ -34,8 +39,9 @@ from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 from .counts_logic import (load_counts_scale, read_counts_scale_factor,
                            save_counts_scale)
 from .dialogs import ConfigDialog, _detach_task
-from .run_logic import (RunConfig, classify_run_end, load_run_paths,
-                        load_toolchain, save_run_paths, validate_run_inputs)
+from .run_logic import (RunConfig, available_ram_mb, classify_run_end,
+                        estimate_scenario_gb, load_run_paths, load_toolchain,
+                        memory_warnings, save_run_paths, validate_run_inputs)
 from .tasks import LOG_MAX_LINES, RunSimulationTask
 
 LOG_TAG = "QGIS2MATSim"
@@ -142,6 +148,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
         self._task = None
         self._log_index = 0
         self._last_output = ""
+        self._memory_notice = ""  # último aviso de memoria mostrado al usuario
         self._timer = QTimer(self)
         self._timer.setInterval(self.LOG_POLL_MS)
         self._timer.timeout.connect(self._poll_log)
@@ -257,7 +264,10 @@ class RunPanel(QDockWidget, FORM_CLASS):
         El task inyecta `outputDirectory` en una copia temporal del config y
         borra la copia al terminar; aquí no se toca el archivo del usuario.
         Con «Limpiar carpeta de salida» marcado se pide confirmación ANTES de
-        crear el task si la carpeta ya tiene contenido (hilo de UI).
+        crear el task si la carpeta ya tiene contenido (hilo de UI), y antes de
+        crear el task se avisa si la memoria JVM parece insuficiente para el
+        escenario o mayor que la RAM libre (`_confirm_memory`; heurística, no
+        bloquea la corrida).
         """
         if self._task is not None:
             return
@@ -286,6 +296,14 @@ class RunPanel(QDockWidget, FORM_CLASS):
         if clean_output and not self._confirm_clean_output(output):
             self._show_status("Ejecución cancelada: no se borra la carpeta "
                               "de salida.")
+            return
+        if not self._confirm_memory(config_path, toolchain.memory_gb):
+            notice = (self._memory_notice or
+                      "la memoria configurada no parece suficiente para este "
+                      "escenario")
+            message = f"Ejecución cancelada: {notice}"
+            self._show_status(message)
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
             return
         run_config = RunConfig(
             java=toolchain.java, jar=toolchain.jar,
@@ -338,6 +356,67 @@ class RunPanel(QDockWidget, FORM_CLASS):
                 f"No se pudo confirmar el borrado de la salida: {exc}",
                 LOG_TAG, Qgis.Critical)
             return False
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _confirm_memory(self, config_path, memory_gb):
+        """Avisa de memoria JVM insuficiente o por encima de la RAM libre.
+
+        Heurística declarada: `estimate_scenario_gb` cuenta los agentes del
+        plans del config y `available_ram_mb` lee la RAM libre con la stdlib
+        (sin psutil). Los dos chequeos son independientes: si la estimación
+        falla se registra y la RAM libre se consulta igual. Si hay avisos se
+        pregunta «¿Lanzar igual?» porque son estimaciones, no medidas; el
+        texto del aviso se guarda en `_memory_notice` para que el aborto del
+        `_start_run` lo recicle. Se ejecuta en el hilo de UI, antes de crear
+        el task, y JAMÁS bloquea una corrida por un fallo de cálculo.
+        """
+        try:
+            estimated_gb, description = estimate_scenario_gb(config_path)
+        except Exception as exc:  # noqa: BLE001 - jamás bloquea la ejecución
+            QgsMessageLog.logMessage(
+                "No se pudo estimar la memoria del escenario "
+                f"({type(exc).__name__}).", LOG_TAG, Qgis.Warning)
+            estimated_gb, description = None, ""
+        # La RAM libre se consulta aunque falle la estimación: son chequeos
+        # independientes y un fallo del primero no debe silenciar el segundo.
+        try:
+            avail_mb = available_ram_mb()
+        except Exception as exc:  # noqa: BLE001 - sin dato no hay aviso
+            QgsMessageLog.logMessage(
+                "No se pudo leer la RAM libre del sistema "
+                f"({type(exc).__name__}).", LOG_TAG, Qgis.Warning)
+            avail_mb = None
+        avisos = memory_warnings(memory_gb, estimated_gb, avail_mb)
+        self._memory_notice = ""
+        if not avisos:
+            return True
+        if estimated_gb is None:
+            head = "Estimación no disponible"
+            head += (f": {description.rstrip('.')}." if description else ".")
+        else:
+            head = f"Estimación del escenario: {description}"
+        if avail_mb is None:
+            libre = "RAM libre: desconocida en esta plataforma."
+        else:
+            libre = f"RAM libre del sistema: {avail_mb} MB."
+        detail = "\n".join(f"- {avisos_texto}" for avisos_texto in avisos)
+        question = (f"{head}\n{libre}\n\n{detail}\n\n"
+                    "¿Lanzar la simulación igual?")
+        self._memory_notice = " ".join(avisos)
+        QgsMessageLog.logMessage(
+            f"{head} {libre} {self._memory_notice}", LOG_TAG, Qgis.Warning)
+        try:
+            parent = (self.iface.mainWindow() if self.iface is not None
+                      else self.window())
+            answer = QMessageBox.warning(
+                parent, "Memoria de la simulación", question,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        except Exception as exc:  # noqa: BLE001 - un diálogo no bloquea la corrida
+            QgsMessageLog.logMessage(
+                f"No se pudo preguntar por la memoria del escenario: {exc}",
+                LOG_TAG, Qgis.Warning)
+            return True
         return answer == QMessageBox.StandardButton.Yes
 
     def _poll_log(self):
@@ -401,6 +480,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
             kill_failed=task.kill_failed,
             duration_s=task.duration_s,
             windows=os.name == "nt",
+            exit_status=getattr(task, "exit_status", ""),
         )
         levels = {"success": Qgis.Success, "warning": Qgis.Warning,
                   "critical": Qgis.Critical}

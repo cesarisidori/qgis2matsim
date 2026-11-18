@@ -16,6 +16,7 @@ del final de la ejecución (`classify_run_end`) y la estrategia real de kill:
 directo en POSIX.
 """
 
+import gzip
 import importlib.util
 import os
 import subprocess
@@ -1515,6 +1516,263 @@ def test_classify_run_end_solo_afirma_arbol_en_windows():
     assert "árbol de procesos terminado" in windows.message
     assert "árbol" not in posix.message
     assert "hijos de la JVM" in posix.message
+
+
+# ------------------------------------------- diagnóstico de OOM probable
+
+
+def test_classify_run_end_oom_posix_por_sigkill():
+    """POSIX, exit 9 (SIGKILL del kernel) y cierre `crash` ⇒ OOM probable."""
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=9, exit_status="crash",
+        error_msg="MATSim terminó con exit code 9 (crash) en 210.0 s.",
+        duration_s=210.0, windows=False)
+    assert (outcome.kind, outcome.level) == ("failed", "critical")
+    # El mensaje del task no se pierde: el diagnóstico se añade.
+    assert "exit code 9" in outcome.message
+    assert "probablemente" in outcome.message
+    assert "falta de memoria RAM" in outcome.message
+    assert "numberOfThreads" in outcome.message
+    assert "dmesg" in outcome.message
+
+
+def test_classify_run_end_oom_por_exit_code_137():
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=137, exit_status="crash",
+        windows=False)
+    assert outcome.kind == "failed"
+    assert "probablemente" in outcome.message
+    assert "falta de memoria RAM" in outcome.message
+    assert "dmesg" in outcome.message
+    # 137 (128 + 9) se diagnostica en cualquier plataforma.
+    windows = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=137, exit_status="crash",
+        windows=True)
+    assert "falta de memoria RAM" in windows.message
+    assert "dmesg" not in windows.message  # en Windows no hay SIGKILL/dmesg
+
+
+def test_classify_run_end_exit_9_en_windows_no_es_oom():
+    """En Windows el SO no mata la JVM con SIGKILL: exit 9 no es un OOM."""
+    outcome = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=9, exit_status="crash",
+        windows=True)
+    assert outcome.kind == "failed"
+    assert "memoria RAM" not in outcome.message
+    assert "dmesg" not in outcome.message
+
+
+def test_classify_run_end_otros_fallos_sin_diagnostico_oom():
+    crash = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=1, exit_status="crash",
+        windows=False)
+    assert "memoria RAM" not in crash.message
+    # exit 9 con cierre `normal` no es un SIGKILL del kernel.
+    normal = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=9, exit_status="normal",
+        windows=False)
+    assert "memoria RAM" not in normal.message
+    # 137 tampoco basta por sí solo: un `exit(137)` normal no es un OOM.
+    normal_137 = run_logic.classify_run_end(
+        killed=False, finished_ok=False, exit_code=137, exit_status="normal",
+        windows=False)
+    assert "memoria RAM" not in normal_137.message
+
+
+def test_classify_run_end_cancelacion_nunca_es_oom():
+    """Matar a mano también usa SIGKILL: la rama cancelled no diagnostica OOM."""
+    outcome = run_logic.classify_run_end(
+        killed=True, finished_ok=False, exit_code=9, exit_status="crash",
+        duration_s=5.0, windows=False)
+    assert outcome.kind == "cancelled"
+    assert "memoria RAM" not in outcome.message
+    assert "dmesg" not in outcome.message
+
+
+# ---------------------------------------- memoria disponible y estimación
+
+
+def test_available_ram_mb_devuelve_dato_plausible_o_none():
+    """Windows/Linux reales devuelven MB > 0; sin fuente, None y sin lanzar."""
+    value = run_logic.available_ram_mb()
+    if value is not None:
+        assert isinstance(value, int)
+        assert value > 0
+
+
+def _write_plans(directory, agents, name="plans.xml.gz"):
+    """Plans mínimo comprimido (gz) con `agents` personas."""
+    path = Path(directory) / name
+    with gzip.open(path, "wb") as handle:
+        handle.write(b"<population>\n")
+        for index in range(agents):
+            handle.write(
+                ('<person id="p%d"><plan selected="yes"><act type="home" '
+                 'x="0.0" y="0.0" end_time="08:00:00"/></plan></person>\n'
+                 % index).encode("utf-8"))
+        handle.write(b"</population>\n")
+    return path
+
+
+def _memory_config(directory, plans="plans.xml.gz", network="network.xml.gz"):
+    """Config con `plans/inputPlansFile` y `network/inputNetworkFile`."""
+    return _write_config(directory, (
+        "<config>\n"
+        '  <module name="network">\n'
+        f'    <param name="inputNetworkFile" value="{network}"/>\n'
+        "  </module>\n"
+        '  <module name="plans">\n'
+        f'    <param name="inputPlansFile" value="{plans}"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+
+
+def test_estimate_scenario_gb_cuenta_agentes_del_plans(tmp_path):
+    agents = 400
+    _write_plans(tmp_path, agents)
+    network = tmp_path / "network.xml.gz"
+    network.write_bytes(b"<network/>")
+    config = _memory_config(tmp_path)
+    estimated, description = run_logic.estimate_scenario_gb(config)
+    expected = (agents * run_logic.AGENT_MEMORY_KB * 1024
+                + run_logic.BASE_MEMORY_MB * run_logic.MEGABYTE_BYTES
+                + network.stat().st_size) / run_logic.GIGABYTE_BYTES
+    assert estimated == pytest.approx(expected, abs=0.02)
+    assert description.startswith(f"{agents} agentes")
+    assert "GB recomendados" in description
+    assert "cota inferior" in description
+
+
+def test_estimate_scenario_gb_usa_cache_por_firma(tmp_path, monkeypatch):
+    """El mismo config/plans no se recorre dos veces (firma ruta+tamaño+mtime)."""
+    _write_plans(tmp_path, 10)
+    config = _memory_config(tmp_path)
+    calls = []
+    real = run_logic._count_plans_agents
+
+    def _counting(path, max_bytes=None):
+        calls.append(path)
+        return real(path, max_bytes)
+
+    monkeypatch.setattr(run_logic, "_count_plans_agents", _counting)
+    first = run_logic.estimate_scenario_gb(config)
+    second = run_logic.estimate_scenario_gb(config)
+    assert first == second
+    assert len(calls) == 1
+
+
+def test_count_plans_agents_no_pierde_ni_duplica_en_los_bordes(tmp_path,
+                                                              monkeypatch):
+    """Cada `<person` se cuenta una vez con cualquier tamaño de bloque."""
+    plans = tmp_path / "plans.xml"
+    plans.write_bytes(b"<population>"
+                      + b"<person id='a'/>" * 9
+                      + b"</population>")
+    for chunk in range(5, 14):
+        monkeypatch.setattr(run_logic, "COUNT_CHUNK_BYTES", chunk)
+        assert run_logic._count_plans_agents(str(plans))[0] == 9, chunk
+
+
+def test_count_plans_agents_ignora_person_attributes(tmp_path):
+    """`<personAttributes>` no es un agente: la frontera del patrón lo evita."""
+    plans = tmp_path / "plans.xml"
+    plans.write_bytes(b"<population><personAttributes/>"
+                      b"<person id='a'/>"
+                      b"<personAttributes id='x'/>"
+                      b"<person id='b'></person></population>")
+    agents, _read, truncated = run_logic._count_plans_agents(str(plans))
+    assert agents == 2
+    assert truncated is False
+
+
+def test_count_plans_agents_corta_y_marca_truncado(tmp_path):
+    """El tope de bytes descomprimidos se respeta y se señaliza."""
+    plans = tmp_path / "plans.xml"
+    plans.write_bytes(b"<population>"
+                      + b"<person id='a'/>" * 500
+                      + b"</population>")
+    agents, read_bytes, truncated = run_logic._count_plans_agents(
+        str(plans), max_bytes=200)
+    assert truncated is True
+    assert read_bytes == 200
+    assert 0 < agents < 500
+
+
+def test_estimate_scenario_gb_plans_zst_sin_descompresor(tmp_path, monkeypatch):
+    """Sin descompresor no se cuenta basura: se devuelve el motivo."""
+    plans = tmp_path / "plans.xml.zst"
+    plans.write_bytes(b"\x28\xb5\x2f\xfd" + b"basura" * 50)
+    config = _memory_config(tmp_path, plans="plans.xml.zst")
+    # `None` en sys.modules fuerza ImportError, como sin zstandard instalado.
+    monkeypatch.setitem(sys.modules, "matsimkit.compress", None)
+    estimated, motivo = run_logic.estimate_scenario_gb(config)
+    assert estimated is None
+    assert "requiere el descompresor zstandard" in motivo
+
+
+def test_estimate_scenario_gb_plans_lz4_no_se_lee_en_crudo(tmp_path):
+    """`.lz4` no tiene descompresor: motivo, nunca conteo basura en crudo."""
+    plans = tmp_path / "plans.xml.lz4"
+    plans.write_bytes(b"\x04\x22\x4d\x18" + b"<person id='a'/>" * 20)
+    config = _memory_config(tmp_path, plans="plans.xml.lz4")
+    estimated, motivo = run_logic.estimate_scenario_gb(config)
+    assert estimated is None
+    assert "requiere el descompresor lz4" in motivo
+
+
+def test_estimate_scenario_gb_sin_plans_devuelve_motivo(tmp_path):
+    config = _write_config(tmp_path, (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml.gz"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    estimated, motivo = run_logic.estimate_scenario_gb(config)
+    assert estimated is None
+    assert "inputPlansFile" in motivo
+
+
+def test_estimate_scenario_gb_plans_ausente_devuelve_motivo(tmp_path):
+    config = _memory_config(tmp_path, plans="no-existe.xml.gz")
+    estimated, motivo = run_logic.estimate_scenario_gb(config)
+    assert estimated is None
+    assert "no-existe.xml.gz" in motivo
+
+
+def test_estimate_scenario_gb_config_ilegible_no_lanza(tmp_path):
+    estimated, motivo = run_logic.estimate_scenario_gb("")
+    assert estimated is None and motivo
+    roto = tmp_path / "config.xml"
+    roto.write_text("<config><module", encoding="utf-8")
+    estimated, motivo = run_logic.estimate_scenario_gb(str(roto))
+    assert estimated is None and motivo
+
+
+def test_memory_warnings_vacia_cuando_todo_encaja():
+    assert run_logic.memory_warnings(8, 6.5, 16384) == []
+    # Umbrales exactos: igual al sugerido y a la RAM libre no avisan.
+    assert run_logic.memory_warnings(6, 6.0, 6144) == []
+    # Sin datos no se inventan avisos.
+    assert run_logic.memory_warnings(8, None, None) == []
+
+
+def test_memory_warnings_memoria_menor_que_la_estimada():
+    warnings = run_logic.memory_warnings(4, 6.7, 32768)
+    assert len(warnings) == 1
+    assert "4 GB" in warnings[0]
+    assert "6.7 GB" in warnings[0]
+    assert "7 GB" in warnings[0]  # ceil(6.7)
+
+
+def test_memory_warnings_mas_memoria_que_la_ram_libre():
+    warnings = run_logic.memory_warnings(6, 5.0, 4096)
+    assert len(warnings) == 1
+    assert "4096 MB" in warnings[0]
+    assert "RAM libre" in warnings[0]
+
+
+def test_memory_warnings_acumula_los_dos_avisos():
+    assert len(run_logic.memory_warnings(6, 8.0, 2048)) == 2
 
 
 # --------------------------------------------------------------- kill tree

@@ -234,10 +234,11 @@ class _FinishedTask:
 
     def __init__(self, *, killed=False, finished_ok=False, exit_code=None,
                  error_msg="", orphan_pid=0, kill_failed=False,
-                 duration_s=1.5, output_dir=""):
+                 duration_s=1.5, output_dir="", exit_status=""):
         self.killed = killed
         self.finished_ok = finished_ok
         self.exit_code = exit_code
+        self.exit_status = exit_status
         self.error_msg = error_msg
         self.orphan_pid = orphan_pid
         self.kill_failed = kill_failed
@@ -642,6 +643,12 @@ def _recorder_panel(monkeypatch, tmp_path):
     monkeypatch.setattr(run_module, "_register_active_run", lambda task: None)
     monkeypatch.setattr(run_module, "save_run_paths", lambda *a: None)
     monkeypatch.setattr(run_module, "QgsApplication", _FakeApplication)
+    # El pre-chequeo de memoria no debe depender de la máquina ni abrir un
+    # modal real en offscreen: los tests dedicados lo stubean por su cuenta.
+    monkeypatch.setattr(
+        run_module, "estimate_scenario_gb",
+        lambda path: (4.0, "100 agentes, ~4.0 GB recomendados"))
+    monkeypatch.setattr(run_module, "available_ram_mb", lambda: 65536)
     monkeypatch.setattr(
         run_module, "load_toolchain",
         lambda _settings: RunConfig(java=str(java), jar=str(jar),
@@ -755,6 +762,123 @@ def test_run_panel_bloquea_salida_que_borraria_el_escenario(qgis_app, tmp_path,
         dock.deleteLater()
 
 
+# ------------------------------------------- pre-chequeo de memoria del dock
+
+
+def _panel_for_memory(monkeypatch, estimated=(4.0, "100 agentes, ~4.0 GB "
+                                             "recomendados"), avail=65536):
+    """Dock con estimación y RAM libre controladas (sin depender de la máquina)."""
+    run_module, dock, _iface = _panel_with_fake_iface(monkeypatch)
+    monkeypatch.setattr(run_module, "estimate_scenario_gb",
+                        lambda path: estimated)
+    monkeypatch.setattr(run_module, "available_ram_mb", lambda: avail)
+    return run_module, dock
+
+
+def test_confirm_memory_sin_avisos_no_pregunta(qgis_app, monkeypatch):
+    run_module, dock = _panel_for_memory(monkeypatch)
+    asked = []
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: asked.append(a) or
+        run_module.QMessageBox.StandardButton.Yes)
+    try:
+        assert dock._confirm_memory("config.xml", 8) is True
+        assert asked == []
+        assert dock._memory_notice == ""
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
+def test_confirm_memory_pregunta_y_lanza_con_si(qgis_app, monkeypatch):
+    run_module, dock = _panel_for_memory(
+        monkeypatch, estimated=(16.0, "1000 agentes, ~16.0 GB recomendados"))
+    asked = []
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: asked.append(a) or
+        run_module.QMessageBox.StandardButton.Yes)
+    try:
+        assert dock._confirm_memory("config.xml", 8) is True
+        assert asked and "¿Lanzar la simulación igual?" in asked[0][2]
+        assert "estimada para el escenario" in asked[0][2]
+        assert "estimada para el escenario" in dock._memory_notice
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
+def test_confirm_memory_no_aborta_y_recicla_el_aviso(qgis_app, tmp_path,
+                                                     monkeypatch):
+    """«No» aborta el lanzamiento y el statusLabel repite el aviso real."""
+    run_module, dock, recorded, tasks = _recorder_panel(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        run_module, "estimate_scenario_gb",
+        lambda path: (16.0, "1000 agentes, ~16.0 GB recomendados"))
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: run_module.QMessageBox.StandardButton.No)
+    try:
+        dock.outputWidget.setFilePath(str(tmp_path / "salida"))
+        dock._start_run()
+        assert "config" not in recorded
+        assert dock._task is None
+        status = dock.statusLabel.text()
+        assert "Ejecución cancelada" in status
+        # Recicla el aviso real (memoria menor que la estimada).
+        assert "estimada para el escenario" in status
+    finally:
+        dock._task = None
+        dock.shutdown()
+        for task in tasks:
+            task.deleteLater()
+        dock.deleteLater()
+
+
+def test_confirm_memory_fallo_de_estimacion_lanza_igual(qgis_app, monkeypatch):
+    run_module, dock = _panel_for_memory(monkeypatch)
+    asked = []
+
+    def _boom(_path):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(run_module, "estimate_scenario_gb", _boom)
+    monkeypatch.setattr(run_module, "available_ram_mb", lambda: 65536)
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: asked.append(a) or
+        run_module.QMessageBox.StandardButton.Yes)
+    try:
+        assert dock._confirm_memory("config.xml", 8) is True
+        assert asked == []  # sin estimación y con RAM de sobra: no hay aviso
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
+def test_confirm_memory_sigue_chequeando_la_ram_si_falla_la_estimacion(
+        qgis_app, monkeypatch):
+    """Chequeos independientes: un fallo de estimación no silencia la RAM."""
+    run_module, dock = _panel_for_memory(monkeypatch, avail=2048)
+
+    def _boom(_path):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(run_module, "estimate_scenario_gb", _boom)
+    asked = []
+    monkeypatch.setattr(
+        run_module.QMessageBox, "warning",
+        lambda *a, **k: asked.append(a) or
+        run_module.QMessageBox.StandardButton.No)
+    try:
+        assert dock._confirm_memory("config.xml", 8) is False
+        assert asked and "2048 MB" in asked[0][2]
+    finally:
+        dock.shutdown()
+        dock.deleteLater()
+
+
 def test_run_panel_controles_se_reactivan_en_las_cuatro_salidas(
         qgis_app, tmp_path, monkeypatch):
     """Tras cualquier cierre el dock vuelve a estar listo para otra corrida."""
@@ -835,6 +959,68 @@ def test_run_panel_open_output_ramas(qgis_app, tmp_path, monkeypatch):
     finally:
         dock.shutdown()
         dock.deleteLater()
+
+
+# ---------------------------------------------- diagnóstico OOM en el task
+
+
+def _report_task(tmp_path):
+    """`RunSimulationTask` sin arrancar Java: solo se prueba `_report_end`."""
+    from qgis2matsim import tasks as tasks_module
+    from qgis2matsim.run_logic import DEFAULT_MAIN_CLASS, RunConfig
+
+    return tasks_module.RunSimulationTask(RunConfig(
+        java="java", jar="matsim.jar", mainclass=DEFAULT_MAIN_CLASS,
+        config=str(tmp_path / "config.xml"),
+        output=str(tmp_path / "salida")))
+
+
+def test_report_end_fallo_oom_deja_la_linea_en_el_log(qgis_app, tmp_path):
+    """Exit 137 + crash es OOM-probable en cualquier plataforma."""
+    task = _report_task(tmp_path)
+    try:
+        task.exit_code, task.exit_status, task.duration_s = 137, "crash", 3.0
+        assert task._report_end() is False
+        log = "\n".join(task.log_lines)
+        assert "[OOM]" in log
+        assert "probablemente" in log
+    finally:
+        task.deleteLater()
+
+
+def test_report_end_sigkill_9_deja_la_linea_oom(qgis_app, tmp_path,
+                                                monkeypatch):
+    """Exit 9 + crash (SIGKILL del kernel) ⇒ línea [OOM] en el log del dock."""
+    from qgis2matsim import tasks as tasks_module
+
+    task = _report_task(tmp_path)
+    try:
+        # `_report_end` decide la plataforma con `os.name`: se simula POSIX
+        # para probar la rama SIGKILL también en Windows.
+        monkeypatch.setattr(tasks_module.os, "name", "posix")
+        task.exit_code, task.exit_status, task.duration_s = 9, "crash", 3.0
+        assert task._report_end() is False
+        log = "\n".join(task.log_lines)
+        assert "[OOM]" in log
+        assert "dmesg" in log  # la confirmación POSIX viaja en el diagnóstico
+    finally:
+        task.deleteLater()
+
+
+def test_report_end_cancelado_o_exitoso_sin_linea_oom(qgis_app, tmp_path):
+    task = _report_task(tmp_path)
+    try:
+        task.killed = True
+        task.exit_code, task.exit_status = 137, "crash"
+        assert task._report_end() is False
+        assert "[OOM]" not in "\n".join(task.log_lines)
+
+        task.killed = False
+        task.exit_code, task.exit_status = 0, "normal"
+        assert task._report_end() is True
+        assert "[OOM]" not in "\n".join(task.log_lines)
+    finally:
+        task.deleteLater()
 
 
 def test_finalize_blindado_limpia_el_temporal_sin_propagar(

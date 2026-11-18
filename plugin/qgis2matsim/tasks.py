@@ -22,7 +22,7 @@ from .import_logic import (_do_import, estimated_xml_bytes, gpkg_row_counts,
                            scenario_xml_bytes, scenario_xml_files)
 from .run_logic import (RunConfigError, build_command, compat_fix_config,
                         ensure_simwrapper_viz, format_command,
-                        inject_output_dir, kill_process_tree)
+                        inject_output_dir, kill_process_tree, oom_diagnosis)
 from .validate_logic import revalidate
 
 LOG_TAG = "QGIS2MATSim"
@@ -565,6 +565,12 @@ class RunSimulationTask(QgsTask):
         self.error_msg = (f"MATSim terminó con exit code {self.exit_code} "
                           f"({self.exit_status}) en {self.duration_s} s.")
         self._append_line(f"[error] {self.error_msg}")
+        # Mismo diagnóstico que `classify_run_end` muestra al usuario, pero
+        # persistido en el log del dock para que sobreviva al cierre del panel.
+        diagnosis = oom_diagnosis(self.exit_code, self.exit_status,
+                                  windows=os.name == "nt")
+        if diagnosis:
+            self._append_line(f"[OOM] {diagnosis}")
         return False
 
     def _write_simwrapper_viz(self):
