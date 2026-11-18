@@ -34,8 +34,15 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [x] **Cálculo de GEH**: `geh(M, C) = sqrt(2*(M-C)^2/(M+C))` y `calibrate()` en `matsimkit.calibration`, contra los volúmenes reales de la corrida (`output_links.csv` diario por modo; `linkstats.txt` horario y eventos como fallback documentado), con GEH horario y máximo cuando ambas fuentes son horarias.
 - [x] **Mapa de Calor de Calibración**: acción «Ver Calibración» que une la tabla de GEH por `link_id` a la red y aplica un `QgsRuleBasedRenderer` (Verde < 5, Amarillo 5–10, Rojo ≥ 10, Gris sin dato). Los ids de link se canonicalizan en todo el flujo (`canonical_link_id`): conteos con `1`, `1.0` o espacios casan con la red y el join de GEH funciona con campos de texto o numéricos.
 
-## 🟣 Fase 5: Edición Avanzada (Pendiente 📝)
-- [ ] **Generador de Reportes de Calibración**: HTML autocontenido con gráficos (observado vs modelado por link, distribución de GEH, peores horas/links), similar al que produce el plugin 02Route 3D. Fuente: los datos que ya calcula `matsimkit.calibration` (`CalibrationResult`) y los conteos de `matsimkit.counts`.
+## 🟣 Fase 5: Edición Avanzada (En Progreso 🚧)
+- [x] **Generador de Reportes de Calibración**: acción «Reporte de
+      Calibración» (`report_logic.py` puro + wiring en `mainPlugin`) que
+      escribe un HTML autocontenido (SVG/CSS inline, sin JS ni red) a partir
+      de los mismos insumos que «Ver Calibración»: tarjetas de resumen,
+      distribución por clases, histograma GEH, observado vs modelado de los
+      peores links, peores horas y tabla completa ordenada por GEH
+      descendente sin descartar links sin volumen ni conteos parciales.
+      Entregado en 0.7.0.
 - [ ] **Edición Gráfica**: Poder modificar atributos (capacidad, velocidad) directamente en la tabla de atributos de QGIS y reflejarlos en el XML.
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.

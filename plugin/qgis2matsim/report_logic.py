@@ -1,0 +1,363 @@
+"""Reporte de calibración en HTML autocontenido (F5.1), sin Qt ni QGIS.
+
+Genera un único archivo HTML con los mismos insumos que «Ver Calibración»:
+``CalibrationResult`` (por link) y el ``summary`` agregado de
+`matsimkit.calibration`. Todo viaja inline (CSS y gráficos SVG construidos
+aquí): sin JS, sin fuentes, sin recursos externos; se abre en cualquier
+navegador offline. La decisión de qué mostrar vive aquí (pura, testeable);
+la capa Qt solo recolecta insumos, escribe el archivo y lo abre.
+
+Nunca se descarta un link: la tabla completa incluye los sin volumen
+simulado («sin dato») y los de conteo parcial, ordenados por GEH
+descendente para que lo peor quede arriba.
+"""
+
+from __future__ import annotations
+
+import html
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # solo para anotaciones; matsimkit se importa en la UI
+    from matsimkit.calibration import CalibrationResult
+
+#: Archivo generado junto a la salida/conteos; se sobrescribe en cada ejecución.
+REPORT_FILENAME = "qgis2matsim_reporte_calibracion.html"
+
+#: Umbrales estándar del GEH, espejo de `matsimkit.calibration` (igual que
+#: `counts_layers`: este módulo se importa sin matsimkit instalado).
+GEH_GOOD = 5.0
+GEH_ACCEPTABLE = 10.0
+
+#: Peores links que se grafican (barras observado vs modelado) y horas que
+#: llenan la tabla de peores horas.
+CHART_LINKS = 12
+
+#: Bines del histograma de GEH: ``(etiqueta, mínimo inclusivo)``; el último
+#: bin es abierto (>= 20).
+GEH_BINS = (("0–5", 0.0), ("5–10", 5.0), ("10–15", 10.0),
+            ("15–20", 15.0), ("20+", 20.0))
+
+_CLASS_COLORS = {"ok": "#2e7d32", "revisar": "#f9a825", "malo": "#c62828",
+                 "sin_dato": "#9e9e9e"}
+_CLASS_LABELS = {"ok": "bien (GEH &lt; 5)", "revisar": "revisar (5–10)",
+                 "malo": "malo (GEH ≥ 10)", "sin_dato": "sin dato"}
+
+_SCALE_LABELS = {"diario": "GEH diario", "horario": "GEH horario",
+                 "sin_dato": "sin comparación"}
+
+
+def _esc(value) -> str:
+    """Texto seguro para HTML (ids de link y rutas pueden traer cualquier cosa)."""
+    return html.escape(str(value), quote=True)
+
+
+def _fmt_volume(value) -> str:
+    """Volumen legible: entero si es entero, 1 decimal si no, «—» si falta."""
+    if value is None:
+        return "—"
+    number = float(value)
+    if number.is_integer():
+        return f"{number:.0f}"
+    return f"{number:.1f}"
+
+
+def _fmt_geh(value) -> str:
+    """GEH con 1 decimal, o «—» si no se puede comparar."""
+    return "—" if value is None else f"{value:.1f}"
+
+
+def _class_of(item) -> str:
+    """Clase del GEH de un resultado (mismo vocabulario que la capa del mapa)."""
+    return getattr(item, "geh_class", None) or "sin_dato"
+
+
+def _sort_key(item):
+    """Orden de la tabla completa: GEH diario descendente, luego el peor
+    GEH horario, y al final los links sin volumen simulado."""
+    geh_value = getattr(item, "geh", None)
+    if geh_value is not None:
+        return (0, -geh_value)
+    hourly_max = getattr(item, "max_hourly_geh", None)
+    if hourly_max is not None:
+        return (1, -hourly_max)
+    return (2, 0.0)
+
+
+def _hourly_entries(results):
+    """``(link_id, hora, geh)`` de todos los desgloses horarios."""
+    for item in results:
+        for hour, value in item.hourly:
+            yield item.link_id, hour, value
+
+
+# ------------------------------------------------------------------ gráficos
+
+
+def _svg_distribution(classes: dict) -> str:
+    """Barras horizontales con el reparto de links por clase de GEH."""
+    rows = [(name, classes.get(name, 0)) for name in
+            ("ok", "revisar", "malo", "sin_dato")]
+    top = max(count for _name, count in rows) or 1
+    parts = [
+        '<svg class="chart" width="720" height="172" role="img"'
+        ' aria-label="Distribución de links por clase de GEH">']
+    y = 0
+    for name, count in rows:
+        bar = int(500 * count / top)
+        parts.append(
+            f'<text x="0" y="{y + 15}" class="label">{_CLASS_LABELS[name]}</text>'
+            f'<rect x="150" y="{y + 2}" width="{bar}" height="16" rx="3"'
+            f' fill="{_CLASS_COLORS[name]}"/>'
+            f'<text x="{154 + bar}" y="{y + 15}" class="value">{count}</text>')
+        y += 40
+    parts.append('</svg>')
+    return "".join(parts)
+
+
+def _svg_histogram(values: list) -> str:
+    """Histograma de GEH diarios en los bines `GEH_BINS`."""
+    if not values:
+        return ('<p class="empty">No hay GEH diarios que histogramar (¿conteo '
+                'parcial con fuente horaria?).</p>')
+    counts = [0] * len(GEH_BINS)
+    for value in values:
+        index = len(counts) - 1
+        for position, (_label, low) in enumerate(GEH_BINS[:-1]):
+            if value < low + 5.0:
+                index = position
+                break
+        counts[index] += 1
+    top = max(counts) or 1
+    width = 118
+    parts = [
+        '<svg class="chart" width="720" height="200" role="img"'
+        ' aria-label="Histograma de GEH">']
+    for position, (label, low) in enumerate(GEH_BINS):
+        height = int(140 * counts[position] / top)
+        color = _CLASS_COLORS[
+            "malo" if low >= GEH_ACCEPTABLE
+            else "revisar" if low >= GEH_GOOD else "ok"]
+        x = position * (width + 10) + 60
+        parts.append(
+            f'<rect x="{x}" y="{160 - height}" width="{width}"'
+            f' height="{height}" fill="{color}"/>'
+            f'<text x="{x + width / 2}" y="{180}" class="tick">{label}</text>'
+            f'<text x="{x + width / 2}" y="{156 - height}" class="value">'
+            f'{counts[position]}</text>')
+    parts.append(
+        '<line x1="55" y1="160" x2="690" y2="160" stroke="#b0b0b0"/>'
+        '</svg>')
+    return "".join(parts)
+
+
+def _svg_compare(items) -> str:
+    """Barras horizontales observado vs modelado de los peores links."""
+    if not items:
+        return ('<p class="empty">Ningún link tiene GEH diario: no hay nada '
+                'que comparar en barras.</p>')
+    top = max(max(item.observed, item.modelled or 0.0) for item in items) or 1
+    parts = [
+        '<svg class="chart" width="720" '
+        f'height="{len(items) * 44 + 20}" role="img" aria-label="'
+        'Observado vs modelado por link">']
+    y = 0
+    for item in items:
+        observed = int(500 * item.observed / top)
+        modelled = int(500 * (item.modelled or 0.0) / top)
+        parts.append(
+            f'<text x="0" y="{y + 26}" class="label">{_esc(item.link_id)}</text>'
+            f'<rect x="150" y="{y + 4}" width="{observed}" height="14"'
+            ' fill="#1565c0"/>'
+            f'<rect x="150" y="{y + 20}" width="{modelled}" height="14"'
+            ' fill="#ef6c00"/>'
+            f'<text x="{154 + max(observed, modelled)}" y="{y + 15}"'
+            f' class="value">{_fmt_volume(item.observed)} / '
+            f'{_fmt_volume(item.modelled)}</text>')
+        y += 44
+    legend_y = len(items) * 44 + 6
+    parts.append(
+        f'<g transform="translate(150,{legend_y})">'
+        '<rect width="12" height="12" fill="#1565c0"/>'
+        '<text x="18" y="11" class="tick" text-anchor="start">observado</text>'
+        '<rect x="110" width="12" height="12" fill="#ef6c00"/>'
+        '<text x="128" y="11" class="tick" text-anchor="start">modelado</text>'
+        '</g></svg>')
+    return "".join(parts)
+
+
+# -------------------------------------------------------------------- tablas
+
+
+def _badge(cls: str) -> str:
+    return (f'<span class="badge" style="background:'
+            f'{_CLASS_COLORS[cls]}">{_CLASS_LABELS[cls]}</span>')
+
+
+def _full_table(results) -> str:
+    """Tabla completa por link: lo peor arriba, sin descartar a nadie."""
+    ordered = sorted(results, key=_sort_key)
+    parts = ['<table><thead><tr><th>Link</th><th>Observado</th>'
+             '<th>Modelado</th><th>GEH</th><th>Estado</th>'
+             '<th>Peor GEH por hora</th><th>Cobertura</th></tr></thead><tbody>']
+    for item in ordered:
+        coverage = (f'{item.coverage}/24 h'
+                    + (' (parcial)' if item.coverage < 24 else ''))
+        parts.append(
+            f'<tr><td class="mono">{_esc(item.link_id)}</td>'
+            f'<td>{_fmt_volume(item.observed)}</td>'
+            f'<td>{_fmt_volume(item.modelled)}</td>'
+            f'<td>{_fmt_geh(item.geh)}</td>'
+            f'<td>{_badge(_class_of(item))}</td>'
+            f'<td>{_fmt_geh(item.max_hourly_geh)}</td>'
+            f'<td>{coverage}</td></tr>')
+    parts.append('</tbody></table>')
+    return "".join(parts)
+
+
+def _worst_hours_table(results) -> str:
+    """Top `CHART_LINKS` horas con mayor GEH horario."""
+    entries = sorted(_hourly_entries(results), key=lambda entry: -entry[2])
+    if not entries:
+        return ('<p class="empty">El desglose horario está vacío: la fuente '
+                'de volúmenes es diaria o los conteos cubren todo el día.'
+                '</p>')
+    parts = ['<table><thead><tr><th>Link</th><th>Hora</th><th>GEH</th>'
+             '</tr></thead><tbody>']
+    for link_id, hour, value in entries[:CHART_LINKS]:
+        parts.append(
+            f'<tr><td class="mono">{_esc(link_id)}</td>'
+            f'<td>{hour:02d}:00–{hour + 1:02d}:00</td>'
+            f'<td>{_fmt_geh(value)}</td></tr>')
+    parts.append('</tbody></table>')
+    return "".join(parts)
+
+
+# ------------------------------------------------------------------ reporte
+
+
+def _cards(summary: dict) -> str:
+    """Tarjetas del resumen agregado (los valores ya calculados por summary)."""
+    mean = summary.get("mean_geh")
+    max_geh = summary.get("max_geh")
+    max_hourly = summary.get("max_hourly_geh")
+    cards = [
+        ("Links con conteo", summary.get("links", 0)),
+        ("Con GEH diario", summary.get("evaluated", 0)),
+        ("GEH &lt; 5", f"{summary.get('pct_ok', 0.0):.0f} %"),
+        ("GEH medio", "—" if mean is None else f"{mean:.1f}"),
+        ("GEH máximo", "—" if max_geh is None else f"{max_geh:.1f}"),
+        ("Peor link", _esc(summary.get("worst_link") or "—")),
+        ("GEH horario máximo", "—" if max_hourly is None
+         else f"{max_hourly:.1f}"),
+        ("Sin volumen simulado", summary.get("unmatched", 0)),
+    ]
+    cells = "".join(
+        f'<div class="card"><span class="card-label">{label}</span>'
+        f'<span class="card-value">{value}</span></div>'
+        for label, value in cards)
+    return f'<div class="cards">{cells}</div>'
+
+
+def _head_summary_line(summary: dict) -> str:
+    """Frase corta del tipo de comparación (diario/horario) y la escala."""
+    kind = _SCALE_LABELS.get(summary.get("scale", "sin_dato"),
+                             "sin comparación")
+    factor = summary.get("scale_factor", 1.0)
+    scale = f" ×{factor:g}" if factor != 1.0 else " 1.0"
+    return f"Comparación: {kind}; escala del simulado{scale}."
+
+
+def build_calibration_report(results, summary, *, counts_path="",
+                             volume_path="", mode="",
+                             generated=None) -> str:
+    """HTML autocontenido del reporte de calibración.
+
+    Args:
+        results: lista de `CalibrationResult` (uno por link con conteo).
+        summary: diccionario de `matsimkit.calibration.summary(results)`
+            (la UI ya lo calcula para sus mensajes; aquí se reutiliza tal
+            cual y no se recalcula).
+        counts_path / volume_path: rutas de los insumos (solo informativas).
+        mode: modo de la fuente de volúmenes (``vol_car`` y similares).
+        generated: marca de tiempo; ``None`` usa el momento actual. Se acepta
+            como argumento para que los tests sean deterministas.
+
+    Returns:
+        Texto HTML completo (UTF-8, sin recursos externos ni JS).
+    """
+    timestamp = generated or datetime.now().strftime("%Y-%m-%d %H:%M")
+    evaluated = [item for item in results if item.geh is not None]
+    classes = {"ok": 0, "revisar": 0, "malo": 0}
+    for item in evaluated:
+        classes[item.geh_class] = classes.get(item.geh_class, 0) + 1
+    classes["sin_dato"] = len(results) - len(evaluated)
+    worst = sorted(evaluated, key=lambda item: -item.geh)[:CHART_LINKS]
+
+    insumos = []
+    if counts_path:
+        insumos.append(f"conteos: <span class='mono'>{_esc(counts_path)}</span>")
+    if volume_path:
+        insumos.append(f"volúmenes: "
+                       f"<span class='mono'>{_esc(volume_path)}</span>"
+                       + (f" (modo {_esc(mode)})" if mode else ""))
+
+    return f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Reporte de calibración — QGIS2MATSim</title>
+<style>
+:root {{ color-scheme: light; }}
+* {{ box-sizing: border-box; }}
+body {{ font: 15px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 780px;
+       padding: 24px 20px 40px; color: #212121; }}
+h1 {{ font-size: 22px; margin: 0 0 4px; }}
+h2 {{ font-size: 17px; margin: 32px 0 8px; border-bottom: 1px solid #e0e0e0;
+      padding-bottom: 4px; }}
+p.meta {{ color: #616161; margin: 0 0 2px; }}
+p.empty {{ color: #757575; font-style: italic; }}
+.mono {{ font-family: ui-monospace, Consolas, monospace; font-size: 13px; }}
+.cards {{ display: flex; flex-wrap: wrap; gap: 10px; margin: 14px 0 0; }}
+.card {{ border: 1px solid #e0e0e0; border-radius: 6px; padding: 8px 12px;
+         min-width: 150px; }}
+.card-label {{ display: block; color: #616161; font-size: 12px; }}
+.card-value {{ display: block; font-size: 20px; font-weight: 600;
+               overflow-wrap: anywhere; }}
+.chart {{ display: block; margin-top: 6px; }}
+.chart .label {{ font-size: 12px; fill: #424242; }}
+.chart .value {{ font-size: 12px; fill: #212121; }}
+.chart .tick {{ font-size: 12px; fill: #616161; text-anchor: middle; }}
+table {{ border-collapse: collapse; width: 100%; margin-top: 8px;
+         font-size: 14px; }}
+th, td {{ text-align: left; padding: 5px 8px; border-bottom: 1px solid #eee; }}
+thead th {{ border-bottom: 2px solid #ccc; font-size: 13px; color: #616161; }}
+tbody tr:nth-child(even) {{ background: #fafafa; }}
+.badge {{ color: #fff; border-radius: 10px; font-size: 11px; padding: 2px 8px;
+          white-space: nowrap; }}
+footer {{ color: #9e9e9e; font-size: 12px; margin-top: 40px;
+          border-top: 1px solid #eee; padding-top: 8px; }}
+</style>
+</head>
+<body>
+<h1>Reporte de calibración</h1>
+<p class="meta">Generado el {timestamp} · {_head_summary_line(summary)}</p>
+{'<p class="meta">' + ' · '.join(insumos) + '</p>' if insumos else ''}
+<h2>Resumen</h2>
+{_cards(summary)}
+<h2>Distribución por clase de GEH</h2>
+{_svg_distribution(classes)}
+<h2>Histograma de GEH diario</h2>
+{_svg_histogram([item.geh for item in evaluated])}
+<h2>Observado vs modelado (peores {len(worst)} links)</h2>
+{_svg_compare(worst)}
+<h2>Peores horas</h2>
+{_worst_hours_table(results)}
+<h2>Todos los links</h2>
+{_full_table(results)}
+<footer>Generado por QGIS2MATSim (plugin GPL-2.0-or-later; núcleo
+matsimkit MIT). GEH = √(2·(M−C)²/(M+C)); bien &lt; 5, revisar 5–10,
+malo ≥ 10.</footer>
+</body>
+</html>
+"""

@@ -1,20 +1,22 @@
-"""Clase principal del plugin QGIS2MATSim (F4).
+"""Clase principal del plugin QGIS2MATSim (F4/F5.1).
 
-Registra SIETE acciones en el menú `&MATSim` y en la toolbar: importar,
+Registra OCHO acciones en el menú `&MATSim` y en la toolbar: importar,
 exportar, panel de validación, ejecución de la simulación, «Cargar Conteos»,
-«Ver Calibración» y «Restaurar simbología». Importar/exportar abren sus
-diálogos; validación y ejecución son `QDockWidget` persistentes; las tres de
-calibración trabajan sobre la capa de red (conteos, GEH y restauración del
-estilo previo). `readProject` avisa si un proyecto guardado tiene estilo de
-calibración sin datos GEH (tabla no persistida).
+«Ver Calibración», «Reporte de Calibración» y «Restaurar simbología».
+Importar/exportar abren sus diálogos; validación y ejecución son
+`QDockWidget` persistentes; las de calibración trabajan sobre la capa de red
+(conteos, GEH y restauración del estilo previo), salvo el reporte, que solo
+necesita conteos y volúmenes y escribe un HTML autocontenido.
+`readProject` avisa si un proyecto guardado tiene estilo de calibración sin
+datos GEH (tabla no persistida).
 """
 
 import os
 
 from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject,
                        QgsSettings)
-from qgis.PyQt.QtCore import Qt, QTimer
-from qgis.PyQt.QtGui import QIcon
+from qgis.PyQt.QtCore import Qt, QTimer, QUrl
+from qgis.PyQt.QtGui import QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMessageBox
 
 from .counts_layers import (apply_geh_style, build_geh_table,
@@ -26,12 +28,14 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
                            KEY_COUNTS, KEY_COUNTS_DIR, counts_rows,
                            existing_dir, find_network_source,
                            find_volume_source, format_calibration_message,
-                           format_counts_message, geh_rows, load_counts_scale,
+                           format_counts_message, format_no_volumes_message,
+                           geh_rows, load_counts_scale,
                            load_volumes, network_midpoints,
                            volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
+from .report_logic import REPORT_FILENAME, build_calibration_report
 from .run_logic import KEY_EXPORT_OUT_DIR, KEY_RUN_CONFIG, KEY_RUN_OUTPUT
 from .run_panel import RunPanel, cancel_active_run
 
@@ -43,8 +47,8 @@ RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
 RUN_ACTION = "qgis2matsimRun"
 COUNTS_ACTION = "qgis2matsimCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
+REPORT_ACTION = "qgis2matsimReport"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
-
 #: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
 #: aceptan: XML/CSV/TXT/TSV y .gz/.bz2/.zst/.zstd).
 COUNTS_FILTER = (
@@ -121,6 +125,12 @@ class MatsimPlugin:
                 "Ver Calibración",
                 CALIBRATE_ACTION,
                 self._show_calibration,
+                icon_path,
+            ),
+            self._create_action(
+                "Reporte de Calibración",
+                REPORT_ACTION,
+                self._export_calibration_report,
                 icon_path,
             ),
             self._create_action(
@@ -513,30 +523,14 @@ class MatsimPlugin:
                     "exportada antes de ver la calibración.")
                 return
 
-            counts_path = settings.value(KEY_COUNTS, "", type=str)
-            if not counts_path or not os.path.isfile(counts_path):
-                self.iface.messageBar().pushCritical(
-                    "QGIS2MATSim",
-                    "No hay conteos cargados: ejecuta antes «Cargar Conteos».")
+            counts_path = self._counts_path_or_none(settings)
+            if counts_path is None:
                 return
-
-            output_dir = settings.value(KEY_RUN_OUTPUT, "", type=str)
-            volume_source = find_volume_source(output_dir) if output_dir else None
+            volume_source = self._find_volume_file(settings)
             if volume_source is None:
-                for directory in self._network_search_dirs(settings):
-                    volume_source = find_volume_source(directory)
-                    if volume_source is not None:
-                        break
-            if volume_source is None:
+                output_dir = settings.value(KEY_RUN_OUTPUT, "", type=str)
                 self.iface.messageBar().pushCritical(
-                    "QGIS2MATSim",
-                    "No encuentro volúmenes simulados: se busca output_links.csv "
-                    "o <runId>.output_links.csv (también .gz/.zst), "
-                    "ITERS/it.N/N.linkstats.txt o N.<runId>.linkstats.txt y "
-                    "output_events.xml o <runId>.output_events.xml en la "
-                    "carpeta de salida de la última corrida "
-                    f"({output_dir or 'sin registrar'}). Ejecuta la "
-                    "simulación con el dock «Ejecución MATSim» o indica su salida.")
+                    "QGIS2MATSim", format_no_volumes_message(output_dir))
                 return
 
             counts = read_counts(counts_path)
@@ -611,6 +605,90 @@ class MatsimPlugin:
                     "(sin GEH).")
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "calcular la calibración")
+
+    def _counts_path_or_none(self, settings):
+        """Ruta del último counts cargado, o ``None`` con mensaje crítico."""
+        path = settings.value(KEY_COUNTS, "", type=str)
+        if path and os.path.isfile(path):
+            return path
+        self.iface.messageBar().pushCritical(
+            "QGIS2MATSim",
+            "No hay conteos cargados: ejecuta antes «Cargar Conteos».")
+        return None
+
+    def _find_volume_file(self, settings):
+        """Volúmenes de la salida registrada o de las carpetas de red, o ``None``."""
+        output_dir = settings.value(KEY_RUN_OUTPUT, "", type=str)
+        volume_source = find_volume_source(output_dir) if output_dir else None
+        if volume_source is None:
+            for directory in self._network_search_dirs(settings):
+                volume_source = find_volume_source(directory)
+                if volume_source is not None:
+                    break
+        return volume_source
+
+    def _export_calibration_report(self, _checked=False):
+        """«Reporte de Calibración»: HTML autocontenido de conteos vs simulado.
+
+        Mismos insumos que «Ver Calibración» (conteos de la última carga,
+        volúmenes de la salida registrada y escala persistida) pero SIN capa
+        de red: escribe `REPORT_FILENAME` junto a la salida/conteos y lo abre
+        con el navegador del sistema. El archivo se sobrescribe en cada
+        ejecución, igual que las tablas GeoPackage de la calibración.
+        """
+        try:
+            from matsimkit import calibrate, read_counts
+            from matsimkit.calibration import summary
+
+            settings = QgsSettings()
+            counts_path = self._counts_path_or_none(settings)
+            if counts_path is None:
+                return
+            volume_source = self._find_volume_file(settings)
+            if volume_source is None:
+                output_dir = settings.value(KEY_RUN_OUTPUT, "", type=str)
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim", format_no_volumes_message(output_dir))
+                return
+
+            counts = read_counts(counts_path)
+            volumes = load_volumes(volume_source)
+            scale = load_counts_scale(settings)
+            results = calibrate(counts, volumes, scale=scale)
+            report = summary(results, scale=scale)
+            if not results:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim", "Los conteos no tienen links que comparar.")
+                return
+            if report["evaluated"] == 0 and report["hourly_links"] == 0:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"Ningún link del conteo se puede comparar con "
+                    f"{os.path.basename(volume_source)}: o no están en el "
+                    "archivo, o el conteo es diario de 0/0 y no hay GEH que "
+                    "calcular. Revisa los ids de link y los volúmenes.")
+                return
+
+            document = build_calibration_report(
+                results, report, counts_path=counts_path,
+                volume_path=volume_source, mode=volumes.mode)
+            base = (self._persistence_base(settings)
+                    or os.path.dirname(counts_path))
+            path = os.path.join(base, REPORT_FILENAME)
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(document)
+            if report["evaluated"]:
+                detail = (f"{report['evaluated']} link(s) con GEH diario, "
+                          f"{report['pct_ok']:.0f} % con GEH < 5.")
+            else:
+                detail = (f"{report['hourly_links']} link(s) con GEH horario "
+                          "(conteo parcial, sin GEH diario).")
+            self.iface.messageBar().pushSuccess(
+                "QGIS2MATSim",
+                f"Reporte de calibración generado en '{path}' ({detail})")
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "generar el reporte")
 
     def _restore_network_style(self, _checked=False):
         """Devuelve a la capa de red el estilo guardado antes del GEH."""

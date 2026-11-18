@@ -1,4 +1,4 @@
-# Checklist de publicación — QGIS2MATSim 0.6.2
+# Checklist de publicación — QGIS2MATSim 0.7.0
 
 Checklist operativo para subir el plugin al repositorio oficial
 ([plugins.qgis.org](https://plugins.qgis.org/)). El formato de subida es un ZIP
@@ -28,7 +28,7 @@ Campos obligatorios para plugins.qgis.org (todos presentes y no vacíos):
 | `qgisMinimumVersion` | `3.28` |
 | `description` | descripción de una línea (importar/validar/exportar MATSim) |
 | `about` | descripción larga con el motor matsimkit |
-| `version` | `0.6.2` |
+| `version` | `0.7.0` |
 | `author` | `Cesar Sidori` |
 | `email` | `cesarisidori@gmail.com` |
 | `repository` | `https://github.com/cesarisidori/qgis2matsim` |
@@ -42,7 +42,7 @@ Campos recomendados/ya presentes:
 - `license=GPL-2.0-or-later`.
 - `tags=transport,planning,matsim,traffic`, `category=Vector`,
   `hasProcessingProvider=no`.
-- `experimental=True` para la 0.6.2 (ver §7).
+- `experimental=True` para la 0.7.0 (ver §7).
 
 Comprobación automática: `scripts/package_plugin.py --check` exige los ocho
 campos obligatorios y que la versión de dentro del ZIP coincida con el nombre
@@ -63,16 +63,17 @@ del archivo y con `metadata.txt` del árbol.
 Generar y validar (stdlib, sin dependencias):
 
 ```bash
-python scripts/package_plugin.py          # dist/qgis2matsim-0.6.2.zip
-python scripts/package_plugin.py --check  # estructura + manifiesto + exclusiones
+python scripts/package_plugin.py          # dist/qgis2matsim-0.7.0.zip
 ```
 
 - [ ] Estructura: `qgis2matsim/` en la **raíz** del ZIP (requisito del
       repositorio), no archivos sueltos ni una carpeta envolvente extra.
 - [ ] Manifiesto presente: `__init__.py`, `metadata.txt`, `mainPlugin.py`,
       `dialogs.py`, `import_logic.py`, `export_logic.py`, `validate_logic.py`,
-      `tasks.py`, `layers.py`, `panel.py`, `dialog_import.ui`,
-      `dialog_export.ui`, `panel_validation.ui`, `icon.png`, `LICENSE` y
+      `run_logic.py`, `tasks.py`, `layers.py`, `counts_logic.py`,
+      `counts_layers.py`, `report_logic.py`, `panel.py`, `run_panel.py`,
+      `dialog_import.ui`, `dialog_export.ui`, `dialog_config.ui`,
+      `panel_validation.ui`, `run_dock.ui`, `icon.png`, `LICENSE` y
       `LICENSE-MIT-matsimkit.txt`.
 - [ ] Excluidos: `__pycache__/`, `*.pyc`/`*.pyo`, tests (`test_*.py`,
       `plugin_tests/`), notas/docs (`*.md`, `*.jsonl`), archivos ocultos y
@@ -95,7 +96,7 @@ python scripts/package_plugin.py --check  # estructura + manifiesto + exclusione
       `qgis2matsim/src/matsimkit/` (con `config_enrich.py`, el post-proceso del
       config del export). El plugin sigue importando `matsimkit` desde el Python
       de QGIS (ver §5).
-- [ ] `--check` termina con `OK ... (39 archivos, versión 0.6.2)`, un único
+- [ ] `--check` termina con `OK ... (40 archivos, versión 0.7.0)`, un único
       `sha256:` y, si existe el sidecar, una línea `sidecar: ... (verificado)`.
 
 ## 5. Requisito externo: matsimkit
@@ -134,7 +135,7 @@ pip install matsimkit-<version>.whl # distribución
 
 ## 7. Experimental
 
-- [ ] `experimental=True` para la **0.5.1**: aparece marcado como experimental
+- [ ] `experimental=True` para la **0.7.0**: aparece marcado como experimental
       en el gestor de complementos mientras F3 no esté validado en campo.
 - [ ] Al pasar a `1.0`: quitar `experimental=True` (o poner `False`) y revisar
       el `changelog`; un valor ausente equivale a no experimental.
@@ -165,7 +166,7 @@ $env:PYTHONPATH = "C:\Program Files\QGIS 3.40.10\apps\qgis-ltr\python"
 
 El script descomprime en un temporal, apunta `QGIS_PLUGINPATH` al directorio
 padre, importa `qgis2matsim`, comprueba `classFactory`, parsea `metadata.txt`,
-verifica las 7 acciones/menú `&MATSim`/toolbar, dispara las acciones de dock
+verifica las 8 acciones/menú `&MATSim`/toolbar, dispara las acciones de dock
 (crean exactamente 2 docks: `qgis2matsimValidationDock` y
 `qgis2matsimRunDock`) y ejercita `unload()` con un
 `iface` stub (sin acciones, menú, iconos ni docks colgados; `unload()`
@@ -190,7 +191,7 @@ idempotente). Debe imprimir siete líneas `OK` y salir con código 0
 4. Enviar. El plugin queda **pendiente de aprobación del staff**; no aparece
    publicado hasta que lo revisen.
 5. Si el staff pide cambios: corregir, **subir la versión** (`metadata.txt` +
-   `changelog`) y volver a empaquetar; no reutilizar `0.5.1`.
+   `changelog`) y volver a empaquetar; no reutilizar la versión ya publicada.
 6. Tras la aprobación, comprobar que aparece en el gestor de complementos de
    QGIS y que instala/activa/desactiva sin dejar UI colgada.
 
@@ -198,14 +199,14 @@ idempotente). Debe imprimir siete líneas `OK` y salir con código 0
 
 - [ ] `version` única y `changelog` de esa versión.
 - [ ] `metadata.txt` con los 8 campos obligatorios no vacíos.
-- [ ] ZIP con `qgis2matsim/` en la raíz, 20 archivos, sin `__pycache__`/pyc.
+- [ ] ZIP con `qgis2matsim/` en la raíz, 40 archivos, sin `__pycache__`/pyc.
 - [ ] `LICENSE` (aviso + texto completo GPL-2.0) +
       `LICENSE-MIT-matsimkit.txt` dentro del ZIP.
 - [ ] `--check` (contenido + sidecar) y `verify_plugin_zip.py` (docks incluidos)
       en verde.
-- [ ] `experimental=True` (0.5.1).
+- [ ] `experimental=True` (0.7.0).
 - [ ] Sin secretos (grep vacío).
 - [ ] Repo público y URL de `repository`/`tracker` correctas.
 - [ ] Requisito externo matsimkit documentado.
-- [ ] `dist/qgis2matsim-0.6.2.zip.sha256` generado y verificado; su sha256
+- [ ] `dist/qgis2matsim-0.7.0.zip.sha256` generado y verificado; su sha256
       anotado para la submission.

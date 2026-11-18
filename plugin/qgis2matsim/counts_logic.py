@@ -373,6 +373,21 @@ def format_counts_message(counts: "CountsData", placed: int, missing: list[str],
     return text
 
 
+def format_no_volumes_message(output_dir: str) -> str:
+    """Mensaje crítico cuando no aparecen volúmenes simulados en ninguna parte.
+
+    Lo comparten «Ver Calibración» y «Reporte de Calibración»: describe qué
+    se busca (los mismos archivos que `find_volume_source`) y dónde se buscó.
+    """
+    return ("No encuentro volúmenes simulados: se busca output_links.csv "
+            "o <runId>.output_links.csv (también .gz/.zst), "
+            "ITERS/it.N/N.linkstats.txt o N.<runId>.linkstats.txt y "
+            "output_events.xml o <runId>.output_events.xml en la "
+            "carpeta de salida de la última corrida "
+            f"({output_dir or 'sin registrar'}). Ejecuta la "
+            "simulación con el dock «Ejecución MATSim» o indica su salida.")
+
+
 def format_calibration_message(summary: dict, volume_source: str,
                                mode: str = "", hourly_source: bool = False) -> str:
     """Mensaje de «Ver Calibración» etiquetando ESCALA y cobertura.
