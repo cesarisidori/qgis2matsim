@@ -106,6 +106,14 @@ por contenido (encabezado CSV/TSV o XML), no por extensión. Un archivo de
 eventos renombrado (`sim.xml.gz`) se reconoce por su XML; si no es de eventos,
 el error lo dice.
 
+**Prefijo de `runId`**: MATSim escribe `<runId>.<archivo>` (p. ej.
+`hannover-1pct.output_links.csv.zst`, `hannover-1pct.output_events.xml.zst`,
+`hannover-1pct.output_network.xml.zst`; en ITERS,
+`it.N/N.<runId>.linkstats.txt`). La búsqueda prueba primero el nombre exacto
+(compatibilidad) y después `<*>.<basename>` con los sufijos de compresión,
+devolviendo el primer match alfabético para que sea determinista. El patrón
+`ITERS/it.*/*.linkstats.txt*` ya cubre el nombre con `runId`.
+
 **Descompresión**: para CSV/TSV hay UNA descompresión COMPLETA (se lee una vez
 a `str` y se reutiliza para delimitador, cabecera y filas) más un *peek*
 acotado de la primera línea para detectar el formato. `.zst` se descomprime en
@@ -143,6 +151,15 @@ recorre `hour = 1..24` y solo compara las horas presentes en el conteo
   de MATSim y no hay ningún `vol_*`, el error lo dice explícitamente.
 - `linkstats` y eventos son multimodo (`mode=""`); en CSV horario de
   volúmenes un `(link, hora)` duplicado es error (igual que en conteos).
+- **Escala del simulado**: `calibrate(counts, volumes, scale=1.0)` multiplica
+  el volumen simulado (diario y horario) ANTES del GEH; `scale=100` compara
+  una corrida del 1 % con la demanda real. El `modelled` del resultado es el
+  volumen YA escalado. `scale <= 0` o no numérico lanza `CalibrationError`;
+  `summary(..., scale=...)` lo expone en `scale_factor` y el mensaje lo
+  declara («escala del simulado ×100») solo cuando no es 1.0. El dock
+  «Ejecución MATSim» tiene el campo «Escala del simulado», persistido en
+  `QGIS2MATSim/calibration/scale` y prellenado con
+  `counts.countsScaleFactor` del config seleccionado.
 
 ## 4. GEH
 
@@ -193,8 +210,11 @@ valor diario). `summary()` devuelve links, matched/unmatched, clases,
 1. Exige capa de red (misma resolución con evidencia/confirmación).
 2. Lee los conteos guardados; si no hay, pide cargarlos.
 3. Busca volúmenes en la salida registrada: `output_links.csv(.gz/.bz2/.zst)`
-   → `ITERS/it.<n>/<n>.linkstats.txt` (mayor n) → `output_events.xml`.
-4. `read_link_volumes`/`volumes_from_events` + `calibrate` + `summary`.
+   o `<runId>.output_links.csv…` → `ITERS/it.<n>/<n>.linkstats.txt` (mayor n,
+   también `N.<runId>.linkstats.txt`) → `output_events.xml` o
+   `<runId>.output_events.xml`.
+4. `read_link_volumes`/`volumes_from_events` + `calibrate` + `summary`, con la
+   «Escala del simulado» del dock (`scale`) aplicada al modelado.
    - conteo parcial + fuente diaria ⇒ mensaje **critical** con la cobertura;
    - sin ningún link comparable ⇒ aviso;
    - parcial + fuente horaria ⇒ éxito etiquetado «GEH máximo horario» y aviso
@@ -233,7 +253,8 @@ valor diario). `summary()` devuelve links, matched/unmatched, clases,
    (tabla no persistida), se avisa en la barra de mensajes en vez de dejar
    todo gris en silencio.
 10. Mensajes etiquetan **escala** («GEH diario» / «GEH máximo horario»),
-    **fuente** (diaria/horaria), **modo** y **cobertura N/24 h**.
+    **fuente** (diaria/horaria), **modo**, **factor del simulado** (solo si
+    ≠ 1.0) y **cobertura N/24 h**.
 
 ## 6. Pruebas
 

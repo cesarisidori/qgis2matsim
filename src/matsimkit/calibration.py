@@ -654,13 +654,37 @@ def canonical_link_id(value) -> str:
         return str(int(number))
 
 
-def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResult]:
+def _scale_factor(value) -> float:
+    """Factor de escala del simulado: float finito y > 0, o `CalibrationError`."""
+    try:
+        factor = _number(value, "factor de escala del simulado")
+    except ValueError as exc:
+        raise CalibrationError(
+            f"{exc}; el volumen simulado se multiplica por este factor antes "
+            "del GEH (usa 1.0 para no escalar).") from exc
+    if factor <= 0:
+        raise CalibrationError(
+            f"El factor de escala del simulado debe ser > 0 (recibido "
+            f"{value!r}): multiplica el volumen simulado antes del GEH; usa "
+            "1.0 para no escalar (p. ej. 100 si la corrida es un 1 % de la "
+            "demanda real).")
+    return factor
+
+
+def calibrate(counts: CountsData, volumes: LinkVolumes,
+              scale: float = 1.0) -> list[CalibrationResult]:
     """Compara cada link con conteo contra su volumen simulado.
 
     Los ids se comparan canónicamente (`canonical_link_id`): un conteo con
     ``"1.0"`` casa con el link ``"1"`` del volumen (y al revés) tanto en el
     total diario como en el desglose horario. El ``link_id`` del resultado
     conserva el valor original del conteo.
+
+    ``scale`` multiplica el volumen simulado (diario y horario) ANTES del GEH:
+    una corrida de muestra (p. ej. el 1 % de Hannover) se compara con los
+    conteos reales usando ``scale=100``. ``1.0`` (default) no altera nada;
+    ``scale <= 0`` o no numérico lanza `CalibrationError`. El ``modelled`` del
+    resultado es el volumen YA escalado, que es el que se usa en la tabla.
 
     La cobertura es POR LINK: el GEH diario se calcula para cada link cuyo
     conteo cubre las 24 h (o es un valor diario explícito), aunque otro link
@@ -675,6 +699,7 @@ def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResul
     Los links del conteo ausentes en ``volumes`` se conservan con
     ``modelled=None`` y ``geh=None``: nunca se descartan en silencio.
     """
+    factor = _scale_factor(scale)
     observed = counts.observed_by_link()
     observed_hourly = counts.hourly_by_link()
     hourly_source = bool(volumes.hourly)
@@ -692,7 +717,8 @@ def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResul
         coverage = len(hours) if hours else 24
         complete = hours is None or coverage == 24
         daily_key = daily_keys.get(canonical)
-        modelled = None if daily_key is None else volumes.daily[daily_key]
+        modelled = (None if daily_key is None
+                    else volumes.daily[daily_key] * factor)
         daily = None
         if modelled is not None and complete:
             # 0/0 no es una calibración: se deja como «sin dato», no verde.
@@ -706,7 +732,7 @@ def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResul
             for hour in sorted(hours):
                 if hour not in simulated_hours:
                     continue
-                simulated = simulated_hours[hour]
+                simulated = simulated_hours[hour] * factor
                 counted = hours[hour]
                 if simulated + counted == 0:
                     continue
@@ -729,8 +755,12 @@ def calibrate(counts: CountsData, volumes: LinkVolumes) -> list[CalibrationResul
     return results
 
 
-def summary(results: list[CalibrationResult]) -> dict:
+def summary(results: list[CalibrationResult], scale: float = 1.0) -> dict:
     """Resumen agregado de la calibración (para la barra de mensajes/tests).
+
+    ``scale`` es el factor aplicado al simulado en `calibrate`; se devuelve en
+    ``scale_factor`` para que el mensaje lo declare (``scale`` sigue siendo la
+    etiqueta diario/horario/sin_dato).
 
     ``matched`` cuenta links CON volumen simulado (``modelled is not None``);
     ``unmatched`` es lo contrario. ``evaluated`` son los que tienen GEH diario
@@ -738,6 +768,7 @@ def summary(results: list[CalibrationResult]) -> dict:
     comparables con cobertura < 24 h. Así los avisos «sin volumen» solo
     aparecen cuando de verdad falta el modelado (no en el flujo horario).
     """
+    factor = _scale_factor(scale)
     with_volume = [item for item in results if item.modelled is not None]
     evaluated = [item for item in with_volume if item.geh is not None]
     hourly_links = [item for item in results if item.hourly]
@@ -752,11 +783,11 @@ def summary(results: list[CalibrationResult]) -> dict:
         (item.max_hourly_geh for item in hourly_links
          if item.max_hourly_geh is not None), default=None)
     if evaluated:
-        scale = "diario"
+        label = "diario"
     elif hourly_links:
-        scale = "horario"
+        label = "horario"
     else:
-        scale = "sin_dato"
+        label = "sin_dato"
     return {
         "links": len(results),
         "matched": len(with_volume),
@@ -772,7 +803,8 @@ def summary(results: list[CalibrationResult]) -> dict:
         "worst_link": worst.link_id if worst is not None else "",
         "hourly_links": len(hourly_links),
         "max_hourly_geh": maximum_hourly,
-        "scale": scale,
+        "scale": label,
+        "scale_factor": factor,
         "coverage": min(
             (item.coverage for item in with_volume),
             default=min((item.coverage for item in results), default=24),

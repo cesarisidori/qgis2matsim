@@ -304,6 +304,45 @@ def test_calibrate_conserva_links_sin_volumen():
     assert report["pct_ok"] == 100.0
     assert report["worst_link"] == "l1"
     assert report["scale"] == "diario"
+    assert report["scale_factor"] == 1.0
+
+
+def test_calibrate_escala_multiplica_el_simulado_antes_del_geh():
+    """Corrida al 1 %: scale=100 debe comparar el simulado con la demanda real."""
+    counts = _counts(CountStation(link_id="l1", total=9500.0,
+                                  volumes=_full_day(9500.0)))
+    volumes = LinkVolumes(daily={"l1": 80.0})
+    base = calibrate(counts, volumes)[0]
+    scaled = calibrate(counts, volumes, scale=100.0)[0]
+    assert base.modelled == 80.0 and base.geh == pytest.approx(geh(80.0, 9500.0))
+    assert scaled.modelled == 8000.0
+    assert scaled.geh == pytest.approx(geh(8000.0, 9500.0))
+    assert scaled.geh < base.geh
+    report = summary([scaled], scale=100.0)
+    assert report["scale_factor"] == 100.0
+    assert report["scale"] == "diario"
+
+
+def test_calibrate_escala_tambien_en_el_desglose_horario():
+    counts = _counts(CountStation(
+        link_id="l1", total=1200.0, volumes={1: 400.0, 2: 800.0}))
+    volumes = LinkVolumes(daily={"l1": 15.0},
+                          hourly={"l1": {1: 5.0, 2: 10.0}})
+    result = calibrate(counts, volumes, scale=100.0)[0]
+    hourly = dict(result.hourly)
+    assert hourly[1] == pytest.approx(geh(500.0, 400.0))
+    assert hourly[2] == pytest.approx(geh(1000.0, 800.0))
+
+
+@pytest.mark.parametrize("scale", [0, -1, -0.5, "x", float("nan"),
+                                   float("inf"), True])
+def test_calibrate_rechaza_escala_invalida(scale):
+    counts = _counts(CountStation(link_id="l1", total=10.0))
+    with pytest.raises(CalibrationError) as info:
+        calibrate(counts, LinkVolumes(daily={"l1": 1.0}), scale=scale)
+    message = str(info.value)
+    assert "factor de escala del simulado" in message
+    assert "1.0" in message
 
 
 def test_calibrate_rechaza_parcial_contra_volumen_diario():

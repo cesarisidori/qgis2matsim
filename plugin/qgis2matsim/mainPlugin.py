@@ -26,8 +26,9 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
                            KEY_COUNTS, KEY_COUNTS_DIR, counts_rows,
                            existing_dir, find_network_source,
                            find_volume_source, format_calibration_message,
-                           format_counts_message, geh_rows, load_volumes,
-                           network_midpoints, volumes_are_hourly)
+                           format_counts_message, geh_rows, load_counts_scale,
+                           load_volumes, network_midpoints,
+                           volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
@@ -530,16 +531,19 @@ class MatsimPlugin:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
                     "No encuentro volúmenes simulados: se busca output_links.csv "
-                    "(o .csv.gz/.csv.zst), ITERS/it.N/N.linkstats.txt y "
-                    "output_events.xml en la carpeta de salida de la última "
-                    f"corrida ({output_dir or 'sin registrar'}). Ejecuta la "
+                    "o <runId>.output_links.csv (también .gz/.zst), "
+                    "ITERS/it.N/N.linkstats.txt o N.<runId>.linkstats.txt y "
+                    "output_events.xml o <runId>.output_events.xml en la "
+                    "carpeta de salida de la última corrida "
+                    f"({output_dir or 'sin registrar'}). Ejecuta la "
                     "simulación con el dock «Ejecución MATSim» o indica su salida.")
                 return
 
             counts = read_counts(counts_path)
             volumes = load_volumes(volume_source)
-            results = calibrate(counts, volumes)
-            report = summary(results)
+            scale = load_counts_scale(settings)
+            results = calibrate(counts, volumes, scale=scale)
+            report = summary(results, scale=scale)
             if not results:
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim", "Los conteos no tienen links que comparar.")

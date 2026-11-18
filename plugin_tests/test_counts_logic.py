@@ -27,7 +27,8 @@ _SPEC = importlib.util.spec_from_file_location(
 counts_logic = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(counts_logic)
 
-from matsimkit.calibration import CalibrationResult  # noqa: E402
+from matsimkit.calibration import (CalibrationResult, calibrate,  # noqa: E402
+                                   geh)
 from matsimkit.counts import CountStation, CountsData  # noqa: E402
 
 
@@ -69,6 +70,45 @@ def test_find_volume_source_sin_salida(tmp_path):
     assert counts_logic.find_volume_source(str(tmp_path)) is None
     assert counts_logic.find_volume_source("") is None
     assert counts_logic.find_volume_source(str(tmp_path / "nada")) is None
+
+
+def test_find_volume_source_acepta_prefijo_run_id(tmp_path):
+    """Salida real de Hannover: solo ``<runId>.output_links.csv.zst``."""
+    expected = _touch(tmp_path / "hannover-1pct.output_links.csv.zst")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(expected)
+    assert counts_logic._with_suffixes(
+        str(tmp_path), "output_links.csv") == str(expected)
+
+
+def test_find_volume_source_prefiere_el_nombre_exacto(tmp_path):
+    exact = _touch(tmp_path / "output_links.csv")
+    _touch(tmp_path / "hannover-1pct.output_links.csv")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(exact)
+
+
+def test_find_volume_source_con_varios_run_id_es_determinista(tmp_path):
+    first = _touch(tmp_path / "aaa.output_links.csv")
+    _touch(tmp_path / "bbb.output_links.csv")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(first)
+
+
+def test_find_volume_source_acepta_eventos_con_prefijo_run_id(tmp_path):
+    expected = _touch(tmp_path / "hannover-1pct.output_events.xml.zst")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(expected)
+
+
+def test_find_volume_source_linkstats_con_prefijo_run_id(tmp_path):
+    old = _touch(tmp_path / "ITERS" / "it.2" / "2.linkstats.txt")
+    new = _touch(tmp_path / "ITERS" / "it.10" /
+                 "10.hannover-1pct.linkstats.txt")
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(new)
+    old.unlink()
+    assert counts_logic.find_volume_source(str(tmp_path)) == str(new)
+
+
+def test_find_network_source_acepta_prefijo_run_id(tmp_path):
+    expected = _touch(tmp_path / "hannover-1pct.output_network.xml.zst")
+    assert counts_logic.find_network_source([str(tmp_path)]) == str(expected)
 
 
 def test_find_network_source_prioriza_output_network(tmp_path):
@@ -214,6 +254,31 @@ def test_mensaje_calibracion_horario_parcial():
     assert "sin volumen" not in text
 
 
+def test_mensaje_calibracion_menciona_la_escala_del_simulado():
+    report = {
+        "links": 1, "matched": 1, "unmatched": 0, "ok": 1, "revisar": 0,
+        "malo": 0, "pct_ok": 100.0, "mean_geh": 1.0, "max_geh": 1.0,
+        "worst_link": "l1", "scale": "diario", "scale_factor": 100.0,
+        "coverage": 24, "hourly_links": 0, "max_hourly_geh": None,
+        "evaluated": 1, "partial": 0,
+    }
+    text = counts_logic.format_calibration_message(
+        report, "hannover-1pct.output_links.csv.zst")
+    assert "escala del simulado ×100" in text
+
+
+def test_mensaje_calibracion_sin_escala_no_la_menciona():
+    report = {
+        "links": 1, "matched": 1, "unmatched": 0, "ok": 1, "revisar": 0,
+        "malo": 0, "pct_ok": 100.0, "mean_geh": 1.0, "max_geh": 1.0,
+        "worst_link": "l1", "scale": "diario", "scale_factor": 1.0,
+        "coverage": 24, "hourly_links": 0, "max_hourly_geh": None,
+        "evaluated": 1, "partial": 0,
+    }
+    text = counts_logic.format_calibration_message(report, "output_links.csv")
+    assert "escala del simulado" not in text
+
+
 def test_mensaje_conteos_menciona_avisos():
     counts = CountsData(stations=(
         CountStation(link_id="l1", total=1.0),
@@ -250,3 +315,72 @@ def test_load_volumes_lee_output_links(tmp_path):
     volumes = counts_logic.load_volumes(str(path))
     assert volumes.daily == {"l1": 1000.0}
     assert volumes.mode == "car"
+
+
+# ------------------------------------------------------------------ escala
+
+
+def test_read_counts_scale_factor_del_config(tmp_path):
+    config = tmp_path / "config.xml"
+    config.write_text(
+        '<config><module name="counts">'
+        '<param name="countsScaleFactor" value="100.0"/>'
+        "</module></config>", encoding="utf-8")
+    assert counts_logic.read_counts_scale_factor(str(config)) == 100.0
+
+
+def test_read_counts_scale_factor_sin_parametro(tmp_path):
+    config = tmp_path / "config.xml"
+    config.write_text(
+        '<config><module name="counts">'
+        '<param name="outputFormat" value="xml"/>'
+        "</module></config>", encoding="utf-8")
+    assert counts_logic.read_counts_scale_factor(str(config)) is None
+    assert counts_logic.read_counts_scale_factor("") is None
+    assert counts_logic.read_counts_scale_factor(
+        str(tmp_path / "nada.xml")) is None
+    config.write_text("<config", encoding="utf-8")
+    assert counts_logic.read_counts_scale_factor(str(config)) is None
+
+
+class _Settings(dict):
+    """`QgsSettings` mínimo para probar load/save sin Qt."""
+
+    def value(self, key, default=None, type=None):
+        return self.get(key, default)
+
+    def setValue(self, key, value):
+        self[key] = value
+
+
+def test_load_y_save_counts_scale():
+    settings = _Settings()
+    assert counts_logic.load_counts_scale(settings) == 1.0
+    counts_logic.save_counts_scale(settings, 100)
+    assert counts_logic.load_counts_scale(settings) == 100.0
+    counts_logic.save_counts_scale(settings, 0)
+    assert counts_logic.load_counts_scale(settings) == 1.0
+
+
+def test_flujo_hannover_con_prefijo_run_id_y_escala(tmp_path):
+    """Fixture real: solo archivos con runId, sin symlinks ni nombres exactos."""
+    zstandard = pytest.importorskip("zstandard")
+    path = tmp_path / "hannover-1pct.output_links.csv.zst"
+    rows = (
+        "link,from_node,to_node,length,freespeed,capacity,lanes,modes,"
+        "vol_car,geometry\n"
+        '1001,n1,n2,200.0,13.9,3600,1,car,80.0,'
+        '"LINESTRING ( 0 0, 1 1 )"\n'
+    )
+    path.write_bytes(zstandard.ZstdCompressor().compress(rows.encode()))
+
+    source = counts_logic.find_volume_source(str(tmp_path))
+    assert source == str(path)
+    volumes = counts_logic.load_volumes(source)
+    counts = CountsData(stations=(CountStation(
+        link_id="1001", total=9500.0,
+        volumes={hour: 9500.0 / 24.0 for hour in range(1, 25)}),),
+        fmt="counts_v1")
+    result = calibrate(counts, volumes, scale=100.0)[0]
+    assert result.modelled == 8000.0
+    assert result.geh == pytest.approx(geh(8000.0, 9500.0))

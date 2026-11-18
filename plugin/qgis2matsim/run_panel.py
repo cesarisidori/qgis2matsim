@@ -31,6 +31,8 @@ from qgis.PyQt.QtCore import QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 
+from .counts_logic import (load_counts_scale, read_counts_scale_factor,
+                           save_counts_scale)
 from .dialogs import ConfigDialog, _detach_task
 from .run_logic import (RunConfig, classify_run_end, load_run_paths,
                         load_toolchain, save_run_paths, validate_run_inputs)
@@ -147,8 +149,9 @@ class RunPanel(QDockWidget, FORM_CLASS):
         self.logView.setReadOnly(True)
         self.logView.setMaximumBlockCount(self.MAX_LOG_BLOCKS)
         self.logView.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.runConfigWidget.fileChanged.connect(self._update_controls)
+        self.runConfigWidget.fileChanged.connect(self._on_config_changed)
         self.outputWidget.fileChanged.connect(self._update_controls)
+        self.countsScaleSpin.valueChanged.connect(self._on_scale_changed)
         self.configButton.clicked.connect(self._open_config)
         self.runButton.clicked.connect(self._start_run)
         self.cancelButton.clicked.connect(self._cancel_run)
@@ -160,12 +163,34 @@ class RunPanel(QDockWidget, FORM_CLASS):
     # ------------------------------------------------------------ settings
 
     def _restore_settings(self):
-        """Recupera config.xml/salida; sin ellos sugiere el último export."""
+        """Recupera config.xml/salida y la escala; sin ellos sugiere el export."""
+        self.countsScaleSpin.setValue(load_counts_scale(self._settings))
         config, output = load_run_paths(self._settings)
         if config:
+            # fileChanged prellena la escala desde counts.countsScaleFactor.
             self.runConfigWidget.setFilePath(config)
         if output:
             self.outputWidget.setFilePath(output)
+
+    def _on_config_changed(self, *_args):
+        """Cambió el config: refresca el estado y prellena la escala."""
+        self._update_controls()
+        self._prefill_scale_from_config()
+
+    def _prefill_scale_from_config(self):
+        """Escala del simulado = ``counts.countsScaleFactor`` si el config lo trae.
+
+        Sin el parámetro (o con un config ilegible) se conserva el valor actual:
+        nunca se pisa una escala tecleada por el usuario con un default.
+        """
+        factor = read_counts_scale_factor(
+            self.runConfigWidget.filePath().strip())
+        if factor is not None:
+            self.countsScaleSpin.setValue(factor)
+
+    def _on_scale_changed(self, value):
+        """Persiste la escala para que «Ver Calibración» la use."""
+        save_counts_scale(self._settings, value)
 
     def _refresh_summary(self):
         """Resume el motor guardado (F3.0) y avisa si no es utilizable."""
