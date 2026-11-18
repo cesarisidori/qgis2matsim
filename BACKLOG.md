@@ -1,0 +1,77 @@
+# BACKLOG — Problemas técnicos pendientes
+
+Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
+del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
+`ROADMAP.md` / `ROADMAP V2.md`.
+
+## Simulación y config (F3)
+
+- **Sincronización de modos**: los modos presentes en los planes pero
+  ausentes de `routing.networkModes` solo se **avisan** al exportar
+  (`config_enrich`); sincronizarlos (añadirlos al routing o teleportarlos) es
+  decisión manual del usuario. `compat_fix_config` corrige el conflicto
+  networkModes/teleportados SOLO en la copia temporal que ejecuta la corrida;
+  el config original nunca se toca (por diseño).
+- **Launcher de eqasim sin verificar**: el config posicional del Controler se
+  confirmó con repro real, pero el launcher de eqasim podría usar otra
+  convención; si es así, se ajustan `build_command` y la inyección.
+  (`docs/notas-f3.md`)
+- **Classpath de un solo JAR**: `build_command` arma `-cp <jar>` con un único
+  archivo; un despliegue de MATSim con varios JAR no está soportado.
+  (`docs/notas-f3.md`)
+- **DTD del config no validado**: la inyección de `outputDirectory` verifica
+  XML bien formado + `ConfigDoc.param`, pero no valida contra
+  `config_v1/v2.dtd` (no está en el checkout). (`docs/notas-f3.md`)
+- **Resultados como capas (F3.3)**: la detección y carga automática de
+  `output_network`/`output_trips` como capas de QGIS tras la corrida sigue
+  pendiente. (`docs/notas-f3.md`)
+- **SimWrapper directo**: abrir `simwrapper.app` con la carpeta cargada exige
+  servirla (SimWrapper no abre `file://` arbitrario) o usar su API; hoy solo
+  se abre la carpeta con el navegador/SO. (`docs/notas-f3.md`)
+
+## Validación y núcleo (F1/F4)
+
+- **Compatibilidad con MATSim real**: el DoD «MATSim parsea sin warnings
+  nuevos» se aproxima con reparseo propio y diff canónico R2; el parseo con
+  JAR real (`matsimkit doctor --matsim-jar`) sigue `[SUPUESTO]`, y el clone
+  de referencia no tiene el tag `2026.0` verificado localmente.
+  (`docs/notas-f1.md`)
+- **PT-002 falsos negativos**: un par de paradas consecutivas admite rutas
+  alternativas cuando hay bypass entre `to(link_prev)` y
+  `from(link_actual)`; y un stop sin `linkRefId` resoluble se omite sin
+  diagnóstico. (`docs/auditoria-f1.md`)
+- **Escapado de caracteres de control**: `_ESC_ATTR` (`xmlmini.py`) no escapa
+  `\n`/`\r`/`\t`; un atributo editado con esos caracteres cambia de valor al
+  releer (corrupción silenciosa). (`docs/auditoria-f1.md`)
+- **Numeración de planes O(n²)**: `readers.py` usa `plans.index(plan)+1`
+  (dependiente de identidad de objeto); POP-006 cuenta todos los hijos del
+  plan y un `<attributes>` basta para un falso positivo. (`docs/auditoria-f1.md`)
+- **Fixtures DTD-inválidos**: falta `permlanes`, `<transitLines>` no existe
+  en el DTD, `<link refId>` en facility y `<activity>` en population_v5; con
+  validación DTD real de MATSim estos fixtures fallarían.
+  (`docs/auditoria-f1.md`)
+- **Asignación estática (F4.4)**: módulo rápido de flujos sin lanzar la
+  simulación completa; sigue pendiente. (`docs/notas-f4.md`)
+
+## Calibración (F4)
+
+- **Conteos v2 multi-modo**: una estación con varios modos de volumen se
+  reduce a uno (`car` > `any_vehicle` > primero). (`docs/notas-f4.md`)
+- **Bin de overflow (hora 25)**: con conteos de 24 h y eventos con tráfico
+  >24 h, el GEH diario incluye el bin de overflow que el conteo no contiene:
+  sesgo conocido, documentado y testeado. (`docs/notas-f4.md`)
+- **CSV/TSV de volúmenes en memoria**: se cargan enteros (bytes + texto +
+  `StringIO`); aceptado para redes medianas. Eventos/`.zst` sí tienen
+  streaming puro. (`docs/notas-f4.md`)
+
+## Infraestructura y tests
+
+- **`.lz4` de MATSim sin soporte**: no hay backend en las dependencias del
+  plugin; el resto de comprimidos (`.gz/.bz2/.zst/.zstd`) sí.
+- **Suite según intérprete**: `plugin_tests/test_counts_layers.py` requiere
+  el Python de QGIS (PyQGIS); bajo el Python del sistema falla con
+  `ModuleNotFoundError: qgis`. Correr cada suite con su intérprete:
+  núcleo y tests de lógica con Python normal, capas y empaquetado-QGIS con
+  el de OSGeo4W.
+- **DTD antiguos**: population v4/v5 (elemento `<act>`) sin soporte declarado
+  en lectura.

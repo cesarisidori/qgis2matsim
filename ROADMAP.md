@@ -34,8 +34,8 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [x] **Cálculo de GEH**: `geh(M, C) = sqrt(2*(M-C)^2/(M+C))` y `calibrate()` en `matsimkit.calibration`, contra los volúmenes reales de la corrida (`output_links.csv` diario por modo; `linkstats.txt` horario y eventos como fallback documentado), con GEH horario y máximo cuando ambas fuentes son horarias.
 - [x] **Mapa de Calor de Calibración**: acción «Ver Calibración» que une la tabla de GEH por `link_id` a la red y aplica un `QgsRuleBasedRenderer` (Verde < 5, Amarillo 5–10, Rojo ≥ 10, Gris sin dato). Los ids de link se canonicalizan en todo el flujo (`canonical_link_id`): conteos con `1`, `1.0` o espacios casan con la red y el join de GEH funciona con campos de texto o numéricos.
 
-## 🟣 Fase 5: Edición Avanzada (En Progreso 🚧)
-- [x] **Generador de Reportes de Calibración**: acción «Reporte de
+## 🟣 Fase 5: Edición Avanzada (Pausada ⏸️ — F5.1 entregado en 0.7.0)
+- [x] **F5.1 — Generador de Reportes de Calibración**: acción «Reporte de
       Calibración» (`report_logic.py` puro + wiring en `mainPlugin`) que
       escribe un HTML autocontenido (SVG/CSS inline, sin JS ni red) a partir
       de los mismos insumos que «Ver Calibración»: tarjetas de resumen,
@@ -53,3 +53,19 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
 - [ ] Descompresión automática de archivos `.zst` generados por MATSim para compatibilidad con herramientas antiguas.
 - [x] Generación automática de archivos `viz-*.yaml` para SimWrapper tras la simulación (mínimo verificado: red; los paneles de trips/events dependen de los CSV que produce el contrib de SimWrapper).
 - [ ] Soporte para diferentes versiones del DTD de MATSim (v4, v5).
+
+## 🌍 Proyecto Futuro: Eqasim
+
+La generación de escenarios base (red + población + facilities a partir de
+censo, matrices OD y uso de suelo) no es una fase de este roadmap: **Eqasim
+es un módulo externo** (pipeline Python independiente de matsimkit y del
+plugin) que exige insumos que QGIS2MATSim ni produce ni transforma — datos de
+censo, matrices origen-destino y capas de uso de suelo por su lado.
+
+Se abordará como **proyecto separado**: su propio repositorio, sus propias
+dependencias y su propio ciclo de datos. La integración con este plugin, si
+llega, sería puntual y por el lado del consumidor: QGIS2MATSim importa y
+valida los XML que Eqasim genere (`matsimkit doctor --eqasim-dir` ya sabe
+localizarlo), nunca al revés.
+
+Nada de la Fase 5 en pausa ni de la publicación del plugin depende de Eqasim.
