@@ -16,4 +16,6 @@ output/
 .coverage
 htmlcov/
 *.sarif
+# transcripts de sesiones omp (histórico local, no se versiona)
+sesiones/
 .agents/
