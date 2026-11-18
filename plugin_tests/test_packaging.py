@@ -56,14 +56,21 @@ def _replace_member(source_zip, target_zip, member, data):
 
 
 def test_zip_con_carpeta_en_la_raiz_y_manifiesto_completo(tmp_path):
-    """El ZIP lleva `qgis2matsim/` en la raíz y todos los archivos obligatorios."""
+    """El ZIP lleva `qgis2matsim/` en la raíz, el manifiesto y el núcleo."""
     output, _ = _build(tmp_path)
     names = _member_names(output)
 
     assert names[0] == "qgis2matsim/"
     assert all(name.startswith("qgis2matsim/") for name in names)
     packaged = {name[len("qgis2matsim/"):] for name in names[1:]}
-    assert packaged == set(packager.REQUIRED_FILES)
+    expected = {item.as_posix() for item in packager.collect_plugin_files(PLUGIN_DIR)}
+    expected |= {
+        f"src/matsimkit/{item.as_posix()}"
+        for item in packager.collect_core_files()
+    }
+    assert packaged == expected
+    assert set(packager.REQUIRED_FILES) <= packaged
+    assert "qgis2matsim/src/matsimkit/config_enrich.py" in names
     assert output.name == ZIP_NAME
 
 

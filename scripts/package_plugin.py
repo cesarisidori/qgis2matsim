@@ -8,11 +8,12 @@ la raíz (``qgis2matsim/``), no los archivos sueltos::
     python scripts/package_plugin.py --check    # valida el ZIP existente
 
 El contenido se deriva de ``plugin/qgis2matsim/`` (todos los archivos de
-distribución) menos los patrones excluidos; ``REQUIRED_FILES`` fija el
-manifiesto mínimo que el repositorio y la carga del plugin necesitan. No viajan
-``__pycache__``, ``*.pyc``, tests, notas, archivos ocultos ni dependencias de
-matsimkit: el núcleo se instala aparte en el Python de QGIS (ver
-``docs/checklist-publicacion.md``).
+distribución) menos los patrones excluidos, más el núcleo ``src/matsimkit/**``
+que se publica bajo ``qgis2matsim/src/matsimkit/`` (así viaja
+``config_enrich.py``, el post-proceso del config que Hannover exigió).
+``REQUIRED_FILES`` fija el manifiesto mínimo que el repositorio y la carga del
+plugin necesitan. No viajan ``__pycache__``, ``*.pyc``, tests, notas ni
+archivos ocultos.
 
 Determinismo: entradas ordenadas, ``date_time`` fijo (1980-01-01), permisos,
 sistema de creación y compresor fijos (DEFLATE nivel 9). Dos ejecuciones sobre
@@ -42,6 +43,9 @@ DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PLUGIN_DIR = DEFAULT_REPO_ROOT / "plugin" / PLUGIN_FOLDER
 DEFAULT_DIST_DIR = DEFAULT_REPO_ROOT / "dist"
 DEFAULT_ROOT_LICENSE = DEFAULT_REPO_ROOT / "LICENSE"
+#: Núcleo matsimkit que viaja dentro del plugin (config_enrich incluido).
+DEFAULT_CORE_DIR = DEFAULT_REPO_ROOT / "src" / "matsimkit"
+CORE_ZIP_PREFIX = "src/matsimkit"
 
 METADATA_NAME = "metadata.txt"
 LICENSE_NAME = "LICENSE"
@@ -83,6 +87,7 @@ REQUIRED_FILES = (
     "icon.png",
     "LICENSE",
     MIT_LICENSE_NAME,
+    f"{CORE_ZIP_PREFIX}/config_enrich.py",
 )
 
 #: Campos de ``[general]`` que plugins.qgis.org exige en metadata.txt.
@@ -256,6 +261,39 @@ def collect_plugin_files(plugin_dir: Path = DEFAULT_PLUGIN_DIR) -> list[Path]:
     return sorted(files, key=lambda item: item.as_posix())
 
 
+def collect_core_files(core_dir: Path = DEFAULT_CORE_DIR) -> list[Path]:
+    """Rutas relativas de ``src/matsimkit`` que viajan bajo ``src/matsimkit/``."""
+    core_dir = Path(core_dir)
+    if not core_dir.is_dir():
+        raise PackageError(f"no existe el núcleo matsimkit: {core_dir}")
+    files = [
+        path.relative_to(core_dir)
+        for path in core_dir.rglob("*")
+        if path.is_file() and not is_excluded(path.relative_to(core_dir))
+    ]
+    return sorted(files, key=lambda item: item.as_posix())
+
+
+def _expected_members(
+    plugin_dir: Path = DEFAULT_PLUGIN_DIR,
+    core_dir: Path = DEFAULT_CORE_DIR,
+) -> dict[str, Path]:
+    """Miembro del ZIP (relativo a ``qgis2matsim/``) -> archivo fuente.
+
+    Incluye el árbol del plugin y el núcleo bajo ``src/matsimkit/``. El orden
+    de inserción (plugin y luego núcleo, ambos ordenados) es el del ZIP.
+    """
+    plugin_dir = Path(plugin_dir)
+    members = {
+        relative.as_posix(): plugin_dir / relative
+        for relative in collect_plugin_files(plugin_dir)
+    }
+    core_prefix = Path(CORE_ZIP_PREFIX)
+    for relative in collect_core_files(core_dir):
+        members[(core_prefix / relative).as_posix()] = Path(core_dir) / relative
+    return members
+
+
 def _zip_info(name: str, mode: int, is_dir: bool) -> zipfile.ZipInfo:
     """ZipInfo con metadatos fijos para que el sha256 sea reproducible."""
     info = zipfile.ZipInfo(filename=name, date_time=ZIP_DATE_TIME)
@@ -312,13 +350,13 @@ def build_zip(
     output_path: Path,
     plugin_dir: Path = DEFAULT_PLUGIN_DIR,
     root_license: Path = DEFAULT_ROOT_LICENSE,
+    core_dir: Path = DEFAULT_CORE_DIR,
 ) -> str:
     """Genera el ZIP determinista y devuelve su sha256."""
     output_path = Path(output_path)
     plugin_dir = Path(plugin_dir)
-    files = collect_plugin_files(plugin_dir)
-    present = {item.as_posix() for item in files}
-    missing = [name for name in REQUIRED_FILES if name not in present]
+    members = _expected_members(plugin_dir, core_dir)
+    missing = [name for name in REQUIRED_FILES if name not in members]
     if missing:
         raise PackageError(
             "faltan archivos obligatorios en el plugin: " + ", ".join(missing)
@@ -338,11 +376,11 @@ def build_zip(
             archive.writestr(
                 _zip_info(PLUGIN_FOLDER + "/", ZIP_DIR_MODE, True), b""
             )
-            for relative_path in files:
-                data = (plugin_dir / relative_path).read_bytes()
+            for relative_name, source_path in members.items():
+                data = source_path.read_bytes()
                 archive.writestr(
                     _zip_info(
-                        f"{PLUGIN_FOLDER}/{relative_path.as_posix()}",
+                        f"{PLUGIN_FOLDER}/{relative_name}",
                         ZIP_FILE_MODE,
                         False,
                     ),
@@ -378,13 +416,15 @@ def check_zip(
     zip_path: Path,
     plugin_dir: Path = DEFAULT_PLUGIN_DIR,
     root_license: Path = DEFAULT_ROOT_LICENSE,
+    core_dir: Path = DEFAULT_CORE_DIR,
 ) -> list[str]:
     """Valida estructura, contenido, licencias, versión y sha256 del ZIP.
 
     Además de los nombres, compara **byte a byte** cada miembro con su archivo
-    del árbol (un ZIP con código viejo bajo el mismo nombre falla). Si existe
-    ``<zip>.sha256`` junto al ZIP, exige que su hash coincida. Devuelve la
-    lista de errores (vacía = ZIP listo para subir). No modifica el archivo.
+    del árbol —plugin y núcleo bajo ``src/matsimkit/``— (un ZIP con código
+    viejo bajo el mismo nombre falla). Si existe ``<zip>.sha256`` junto al ZIP,
+    exige que su hash coincida. Devuelve la lista de errores (vacía = ZIP listo
+    para subir). No modifica el archivo.
     """
     zip_path = Path(zip_path)
     plugin_dir = Path(plugin_dir)
@@ -486,15 +526,14 @@ def check_zip(
             )
 
         try:
-            source_files = {
-                item.as_posix() for item in collect_plugin_files(plugin_dir)
-            }
+            expected = _expected_members(plugin_dir, core_dir)
         except PackageError as exc:
             errors.append(str(exc))
-            source_files = None
-        if source_files is not None:
-            stale_missing = sorted(source_files - packaged)
-            stale_extra = sorted(packaged - source_files)
+            expected = None
+        if expected is not None:
+            expected_names = set(expected)
+            stale_missing = sorted(expected_names - packaged)
+            stale_extra = sorted(packaged - expected_names)
             if stale_missing:
                 errors.append(
                     "ZIP desactualizado, faltan archivos del árbol actual: "
@@ -505,7 +544,7 @@ def check_zip(
                     "ZIP desactualizado, sobran archivos que ya no están en "
                     "el árbol: " + ", ".join(stale_extra)
                 )
-            for relative in sorted(source_files & packaged):
+            for relative in sorted(expected_names & packaged):
                 member = f"{PLUGIN_FOLDER}/{relative}"
                 try:
                     packaged_bytes = archive.read(member)
@@ -517,7 +556,7 @@ def check_zip(
                 ) as exc:
                     errors.append(f"no se puede leer {member}: {exc}")
                     continue
-                tree_path = plugin_dir / relative
+                tree_path = expected[relative]
                 try:
                     tree_bytes = tree_path.read_bytes()
                 except OSError as exc:
@@ -642,7 +681,7 @@ def main(argv: list[str] | None = None) -> int:
             for error in errors:
                 print(f"ERROR: {error}", file=sys.stderr)
             return 1
-        files = collect_plugin_files(DEFAULT_PLUGIN_DIR)
+        files = _expected_members(DEFAULT_PLUGIN_DIR)
         print(f"OK {zip_path} ({len(files)} archivos, versión {version})")
         print(f"sha256: {sha256_file(zip_path)}")
         sidecar = sidecar_path(zip_path)
@@ -660,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    files = collect_plugin_files(DEFAULT_PLUGIN_DIR)
+    files = _expected_members(DEFAULT_PLUGIN_DIR)
     print(f"ZIP: {zip_path}")
     print(f"archivos: {len(files)} (+ carpeta {PLUGIN_FOLDER}/ en la raíz)")
     print(f"sha256: {digest}")

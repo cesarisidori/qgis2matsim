@@ -28,7 +28,7 @@ Campos obligatorios para plugins.qgis.org (todos presentes y no vacíos):
 | `qgisMinimumVersion` | `3.28` |
 | `description` | descripción de una línea (importar/validar/exportar MATSim) |
 | `about` | descripción larga con el motor matsimkit |
-| `version` | `0.6.0` |
+| `version` | `0.6.1` |
 | `author` | `Cesar Sidori` |
 | `email` | `cesarisidori@gmail.com` |
 | `repository` | `https://github.com/cesarisidori/qgis2matsim` |
@@ -42,7 +42,7 @@ Campos recomendados/ya presentes:
 - `license=GPL-2.0-or-later`.
 - `tags=transport,planning,matsim,traffic`, `category=Vector`,
   `hasProcessingProvider=no`.
-- `experimental=True` para la 0.6.0 (ver §7).
+- `experimental=True` para la 0.6.1 (ver §7).
 
 Comprobación automática: `scripts/package_plugin.py --check` exige los ocho
 campos obligatorios y que la versión de dentro del ZIP coincida con el nombre
@@ -52,7 +52,7 @@ del archivo y con `metadata.txt` del árbol.
 
 - [ ] La versión es **única por submission**: plugins.qgis.org rechaza reutilizar
       una versión ya publicada.
-- [ ] **Bump en cada subida** (`0.5.1` → `0.6.0`) editando solo
+- [ ] **Bump en cada subida** (`0.6.0` → `0.6.1`) editando solo
       `metadata.txt` y el `changelog`; el empaquetado lee la versión de ahí.
 - [ ] No se sube la misma versión con contenido distinto: el empaquetado escribe
       `dist/qgis2matsim-<version>.zip.sha256` (sha256 del ZIP) y `--check` lo
@@ -63,7 +63,7 @@ del archivo y con `metadata.txt` del árbol.
 Generar y validar (stdlib, sin dependencias):
 
 ```bash
-python scripts/package_plugin.py          # dist/qgis2matsim-0.5.1.zip
+python scripts/package_plugin.py          # dist/qgis2matsim-0.6.1.zip
 python scripts/package_plugin.py --check  # estructura + manifiesto + exclusiones
 ```
 
@@ -91,16 +91,21 @@ python scripts/package_plugin.py --check  # estructura + manifiesto + exclusione
       nombres; un ZIP con código viejo bajo el mismo nombre falla.
 - [ ] Sidecar: el build escribe `dist/qgis2matsim-<version>.zip.sha256` y
       `--check` lo compara con el hash real del ZIP cuando existe.
-- [ ] El ZIP **no** incluye `src/matsimkit/**`: el núcleo se instala aparte (ver
-      §5).
-- [ ] `--check` termina con `OK ... (20 archivos, versión 0.5.1)`, un único
+- [ ] El ZIP **sí** incluye el núcleo `src/matsimkit/**` bajo
+      `qgis2matsim/src/matsimkit/` (con `config_enrich.py`, el post-proceso del
+      config del export). El plugin sigue importando `matsimkit` desde el Python
+      de QGIS (ver §5).
+- [ ] `--check` termina con `OK ... (39 archivos, versión 0.6.1)`, un único
       `sha256:` y, si existe el sidecar, una línea `sidecar: ... (verificado)`.
 
 ## 5. Requisito externo: matsimkit
 
-El plugin invoca matsimkit de forma perezosa dentro de las tareas, pero el
-paquete **no** distribuye `src/matsimkit`. En el Python de QGIS hay que
-instalarlo desde el repo o desde un wheel:
+El plugin invoca matsimkit de forma perezosa dentro de las tareas. El ZIP
+**sí** transporta el código fuente del núcleo bajo `qgis2matsim/src/matsimkit/`
+(para que una release sea autocontenida y auditable), pero QGIS sigue
+importándolo como paquete instalado: la copia del ZIP no se añade a `sys.path`
+automáticamente. En el Python de QGIS hay que instalarlo desde el repo o desde
+un wheel:
 
 ```bash
 pip install -e <ruta-al-repo>       # desarrollo
@@ -109,10 +114,9 @@ pip install matsimkit-<version>.whl # distribución
 
 - [ ] Documentado en el README/checklist y en el mensaje de error del plugin
       (`MISSING_DEPENDENCY_MSG`).
-- [ ] **Decisión separada**: incluir el core como submodule vendored dentro del
-      ZIP **no** se hace en F2.4. Si se decide, exige revisar licencias,
-      `sys.path`, actualización del ZIP en cada release y el tamaño de subida;
-      no mezclar con este empaquetado.
+- [ ] La copia de `src/matsimkit/**` viaja bajo `qgis2matsim/src/matsimkit/`
+      y `--check` la compara byte a byte igual que el resto del árbol; cada
+      release debe regenerar el ZIP para que no quede desactualizada.
 
 ## 6. Licencias y atribución
 

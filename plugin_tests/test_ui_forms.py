@@ -32,6 +32,19 @@ for _path in (REPO / "src", PLUGIN_ROOT):
         sys.path.insert(0, str(_path))
 
 
+def _fake_java(path):
+    """`java.exe` falso que también es ejecutable en POSIX.
+
+    `validate_toolchain` real exige el bit +x en Linux/macOS; en Windows
+    cualquier archivo vale. Sin el chmod, los flujos del dock y del task
+    abortaban antes de llegar a lo que prueba cada test.
+    """
+    path.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o755)
+    return path
+
+
 def test_forms_do_not_declare_table_stretch_property():
     """La propiedad de Designer no debe volver a los .ui (uic no la resuelve)."""
     for form in FORMS:
@@ -384,8 +397,7 @@ def test_run_simulation_task_inyecta_config_y_limpia_temporal(
     config = tmp_path / "config.xml"
     config.write_bytes(fixture.read_bytes())
     original = config.read_bytes()
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     output = tmp_path / "salida"
@@ -423,8 +435,7 @@ def test_run_simulation_task_limpia_salida_y_genera_viz(
     fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
     config = tmp_path / "config.xml"
     config.write_bytes(fixture.read_bytes())
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     output = tmp_path / "salida"
@@ -483,8 +494,7 @@ def test_run_simulation_task_sin_red_no_genera_viz(
     config = tmp_path / "config.xml"
     config.write_bytes(
         (REPO / "tests" / "fixtures" / "scenario_min" / "config.xml").read_bytes())
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     output = tmp_path / "salida"
@@ -511,8 +521,7 @@ def test_run_simulation_task_bloquea_salida_que_borraria_el_escenario(
             raise AssertionError("no debe crearse QProcess")
 
     monkeypatch.setattr(tasks_module, "QProcess", _NoProcess)
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     config = tmp_path / "config.xml"
@@ -595,8 +604,7 @@ def _recorder_panel(monkeypatch, tmp_path):
     from qgis2matsim.run_logic import RunConfig
 
     run_module, dock, _iface = _panel_with_fake_iface(monkeypatch)
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     config = tmp_path / "config.xml"

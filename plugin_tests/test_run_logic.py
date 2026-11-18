@@ -50,6 +50,18 @@ validate_run_inputs = run_logic.validate_run_inputs
 validate_toolchain = run_logic.validate_toolchain
 
 
+def _fake_java(path):
+    """`java.exe` falso que también es ejecutable en POSIX.
+
+    En Windows cualquier archivo vale como ejecutable; en Linux el
+    `validate_toolchain` real exige el bit +x, así que el fixture lo pone.
+    """
+    path.write_text("", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o755)
+    return path
+
+
 class FakeSettings:
     """Doble mínimo de `QgsSettings` para probar la persistencia sin QGIS."""
 
@@ -69,10 +81,7 @@ class FakeSettings:
 @pytest.fixture
 def paths(tmp_path):
     """Java/JAR/config.xml reales en rutas temporales."""
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
-    if os.name != "nt":
-        os.chmod(java, 0o755)
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     config = tmp_path / "config.xml"
@@ -166,8 +175,7 @@ def test_build_command_rutas_con_espacios(tmp_path):
     va como último argumento posicional; solo el TEXTO del log lleva comillas."""
     root = tmp_path / "qgis2matsim run logic"
     root.mkdir()
-    java = root / "mi java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(root / "mi java.exe")
     jar = root / "mi matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     config = root / "mi config.xml"
@@ -667,8 +675,7 @@ def test_overwrite_files_constantes_verificadas():
 
 def test_validate_run_inputs_bloquea_salida_que_contiene_el_config(tmp_path):
     """CRÍTICO: con «Limpiar salida» nunca se borra el escenario."""
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     scenario = tmp_path / "escenario"
@@ -706,8 +713,7 @@ def test_validate_run_inputs_bloquea_la_raiz_de_unidad(tmp_path):
     en separador (`C:\\\\`, `//`): la raíz quedaría fuera de su propio árbol y
     MATSim borraría el escenario entero.
     """
-    java = tmp_path / "java.exe"
-    java.write_text("", encoding="utf-8")
+    java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
     config = tmp_path / "config.xml"
