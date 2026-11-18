@@ -17,5 +17,7 @@ output/
 htmlcov/
 *.sarif
 # transcripts de sesiones omp (histórico local, no se versiona)
-sesiones/
+# excepción: la sesión del 2026-11-18 sí se versiona (traslado a otra PC)
+sesiones/*
+!sesiones/2026-11-18T19-21-17-455Z_01a1f01b-358e-7545-b9a7-92e0af1a1c11.jsonl
 .agents/
