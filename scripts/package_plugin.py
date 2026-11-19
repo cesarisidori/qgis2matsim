@@ -80,6 +80,7 @@ REQUIRED_FILES = (
     "panel.py",
     "report_logic.py",
     "edit_logic.py",
+    "processing_provider.py",
     "dialog_import.ui",
     "dialog_export.ui",
     "dialog_config.ui",

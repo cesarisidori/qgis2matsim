@@ -157,7 +157,7 @@ recorre `hour = 1..24` y solo compara las horas presentes en el conteo
   volumen YA escalado. `scale <= 0` o no numérico lanza `CalibrationError`;
   `summary(..., scale=...)` lo expone en `scale_factor` y el mensaje lo
   declara («escala del simulado ×100») solo cuando no es 1.0. El dock
-  «Ejecución MATSim» tiene el campo «Escala del simulado», persistido en
+  «Panel de Control MATSim» tiene el campo «Escala del simulado», persistido en
   `QGIS2MATSim/calibration/scale` y prellenado con
   `counts.countsScaleFactor` del config seleccionado.
 

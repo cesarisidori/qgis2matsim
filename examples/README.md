@@ -53,7 +53,7 @@ Dos sutilezas de MATSim ya resueltas dentro (con comentarios en los XML):
 ## Cómo importarlas en QGIS
 
 1. Instala el plugin (ver `INSTALL.md` en la raíz del repositorio).
-2. Menú **&MATSim → Importar MATSim**.
+2. Menú **&MATSim → Datos → Importar MATSim**.
 3. Directorio del escenario: `examples/demo_berlin` (o `template_matsim`).
 4. GeoPackage de sesión: elige una ruta nueva (p. ej. `demo.gpkg`).
 5. CRS: `EPSG:25832` se lee del config y se confirma solo.
@@ -62,7 +62,7 @@ Dos sutilezas de MATSim ya resueltas dentro (con comentarios en los XML):
 
 Flujo completo sugerido:
 
-- **Editar**: capa «MATSim links» → «Conmutar edición» → cambia
+- **Editar**: capa «MATSim links» (los campos nuevos trae valores por defecto y el id se autocompleta al dibujar) → «Conmutar edición» → cambia
   `capacity`/`freespeed`/`length`/`permlanes`/`modes` → «Registrar
   ediciones de red» → «Deshacer/Rehacer ediciones de red» → «Exportar
   MATSim» (el XML lleva solo esos cambios).

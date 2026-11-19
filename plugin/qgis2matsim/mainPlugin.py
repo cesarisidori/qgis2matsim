@@ -1,24 +1,28 @@
 """Clase principal del plugin QGIS2MATSim (F4/F5).
 
-Registra NUEVE acciones en el menú `&MATSim` y en la toolbar: importar,
-exportar, panel de validación, ejecución de la simulación, «Cargar Conteos»,
-«Ver Calibración», «Reporte de Calibración», «Registrar ediciones de red» y
-«Restaurar simbología». Importar/exportar abren sus diálogos; validación y
-ejecución son `QDockWidget` persistentes; las de calibración trabajan sobre
-la capa de red (conteos, GEH y restauración del estilo previo), salvo el
-reporte, que solo necesita conteos y volúmenes; «Registrar ediciones de
-red» journaliza los cambios sin confirmar de la capa «MATSim links» en el
-GPKG de sesión y los confirma. `readProject` avisa si un proyecto guardado
-tiene estilo de calibración sin datos GEH (tabla no persistida).
+La toolbar tiene UN solo icono, «Panel de Control MATSim», que alterna el
+dock de ejecución (retitulado «Panel de Control MATSim»). El menú `&MATSim`
+agrupa las acciones en cuatro submenús: «Datos» (importar, exportar),
+«Análisis» (validación, conteos, calibración, reporte), «Simulación»
+(ejecución) y «Edición» (ediciones de red y simbología). Además registra el
+proveedor de Processing (`qgis2matsim`: importar/exportar/validar como
+algoritmos headless, `processing_provider.py`). Importar/exportar abren sus
+diálogos; validación y ejecución son `QDockWidget` persistentes; las de
+calibración trabajan sobre la capa de red (conteos, GEH y restauración del
+estilo previo), salvo el reporte, que solo necesita conteos y volúmenes;
+«Registrar ediciones de red» journaliza los cambios sin confirmar de la
+capa «MATSim links» en el GPKG de sesión y los confirma. `readProject` avisa
+si un proyecto guardado tiene estilo de calibración sin datos GEH (tabla no
+persistida).
 """
 
 import os
 
-from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsProject,
-                       QgsSettings)
+from qgis.core import (Qgis, QgsApplication, QgsFeatureRequest, QgsMessageLog,
+                       QgsProject, QgsSettings)
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices, QIcon
-from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMessageBox
+from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMenu, QMessageBox
 
 from .counts_layers import (apply_geh_style, build_geh_table,
                             create_counts_layer, find_network_layer,
@@ -45,6 +49,8 @@ from .run_panel import RunPanel, cancel_active_run
 MENU_NAME = "&MATSim"
 
 DOCK_OBJECT_NAME = "qgis2matsimValidationDock"
+IMPORT_ACTION = "qgis2matsimImport"
+EXPORT_ACTION = "qgis2matsimExport"
 VALIDATE_ACTION = "qgis2matsimValidate"
 RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
 RUN_ACTION = "qgis2matsimRun"
@@ -55,6 +61,19 @@ EDIT_ACTION = "qgis2matsimEditNetwork"
 UNDO_ACTION = "qgis2matsimUndoNetwork"
 REDO_ACTION = "qgis2matsimRedoNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
+PANEL_ACTION = "qgis2matsimPanel"
+
+#: Agrupación del menú `&MATSim`: (título del submenú, objectNames de las
+#: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
+#: el menú: su dock ya es alcanzable desde «Simulación».
+MENU_GROUPS = (
+    ("Datos", (IMPORT_ACTION, EXPORT_ACTION)),
+    ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION,
+                  CALIBRATE_ACTION, REPORT_ACTION)),
+    ("Simulación", (RUN_ACTION,)),
+    ("Edición", (EDIT_ACTION, UNDO_ACTION,
+                 REDO_ACTION, RESTORE_STYLE_ACTION)),
+)
 
 #: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
 #: aceptan: XML/CSV/TXT/TSV y .gz/.bz2/.zst/.zstd).
@@ -75,6 +94,8 @@ class MatsimPlugin:
         self.plugin_dir = os.path.dirname(__file__)
         self.actions = []
         self.slots = {}
+        self.menu_groups = []
+        self.provider = None
         self.import_dialog = None
         self.export_dialog = None
         self.validation_dock = None
@@ -98,13 +119,13 @@ class MatsimPlugin:
         self.actions = [
             self._create_action(
                 "Importar MATSim",
-                "qgis2matsimImport",
+                IMPORT_ACTION,
                 self._open_import_dialog,
                 icon_path,
             ),
             self._create_action(
                 "Exportar MATSim",
-                "qgis2matsimExport",
+                EXPORT_ACTION,
                 self._open_export_dialog,
                 icon_path,
             ),
@@ -164,23 +185,55 @@ class MatsimPlugin:
                 self._restore_network_style,
                 icon_path,
             ),
+            self._create_action(
+                "Panel de Control MATSim",
+                PANEL_ACTION,
+                self._toggle_run_panel,
+                icon_path,
+                checkable=True,
+            ),
         ]
-        for action in self.actions:
-            self.iface.addPluginToMenu(MENU_NAME, action)
-            self.iface.addToolBarIcon(action)
+        by_name = {action.objectName(): action for action in self.actions}
+        for title, names in MENU_GROUPS:
+            submenu = QMenu(title, self.iface.mainWindow())
+            for name in names:
+                submenu.addAction(by_name[name])
+            self.iface.addPluginToMenu(MENU_NAME, submenu.menuAction())
+            self.menu_groups.append(submenu)
+        # Toolbar limpia: UN solo icono, el del panel de control.
+        self.iface.addToolBarIcon(by_name[PANEL_ACTION])
+        self._register_processing_provider()
+
+    def _register_processing_provider(self):
+        """Alta del proveedor «MATSim» en la Caja de Herramientas."""
+        from .processing_provider import MatsimProvider
+
+        self.provider = MatsimProvider()
+        QgsApplication.processingRegistry().addProvider(self.provider)
 
     def unload(self):
-        """Elimina menú, toolbar, diálogos y conexiones creados por initGui()."""
+        """Elimina menú, toolbar, diálogos, docks y provider de initGui()."""
         self._disconnect_about_to_quit()
         self._disconnect_project_read()
+        panel = None
         for action in self.actions:
             slot = self.slots.pop(action.objectName(), None)
             if slot is not None:
                 action.triggered.disconnect(slot)
-            self.iface.removePluginMenu(MENU_NAME, action)
-            self.iface.removeToolBarIcon(action)
+            if action.objectName() == PANEL_ACTION:
+                panel = action
             action.deleteLater()
         self.actions = []
+        for submenu in self.menu_groups:
+            self.iface.removePluginMenu(MENU_NAME, submenu.menuAction())
+            submenu.deleteLater()
+        self.menu_groups = []
+        if panel is not None:
+            self.iface.removeToolBarIcon(panel)
+        if self.provider is not None:
+            provider = self.provider
+            self.provider = None
+            QgsApplication.processingRegistry().removeProvider(provider)
         for attr in ("import_dialog", "export_dialog"):
             dialog = getattr(self, attr)
             if dialog is not None:
@@ -273,8 +326,24 @@ class MatsimPlugin:
         self.project_read_connected = False
 
     def _on_project_read(self, *_args):
-        """Diferido: los joins se restauran después de leer el proyecto."""
+        """Diferido: rearma la edición de sesión y los joins tras leer."""
+        QTimer.singleShot(0, self._rearm_session_editing)
         QTimer.singleShot(0, self._warn_stale_geh_style)
+
+    def _rearm_session_editing(self):
+        """Vuelve a conectar autoid/guardia en las capas de sesión del proyecto.
+
+        Las conexiones PyQGIS no se serializan con el proyecto: al reabrirlo,
+        `configure_session_editing` las rearma (idempotente por sesión).
+        """
+        try:
+            from .layers import LAYER_TITLES, configure_session_editing
+            for layer in QgsProject.instance().mapLayers().values():
+                if layer.name() in LAYER_TITLES.values():
+                    configure_session_editing(layer)
+        except Exception as exc:  # noqa: BLE001 - nunca romper la carga
+            QgsMessageLog.logMessage(f"rearme de edición de sesión: {exc}",
+                                     "QGIS2MATSim", Qgis.Warning)
 
     def _warn_stale_geh_style(self):
         """Mensaje accionable si el mapa quedaría gris por falta de tabla GEH."""
@@ -359,9 +428,9 @@ class MatsimPlugin:
                 "QGIS2MATSim", f"No se pudo abrir la ejecución: {exc}")
 
     def _on_run_visibility(self, visible):
-        """Sincroniza el estado del dock de ejecución con su acción."""
+        """Sincroniza la acción del menú y el icono del panel con el dock."""
         for action in self.actions:
-            if action.objectName() == RUN_ACTION:
+            if action.objectName() in (RUN_ACTION, PANEL_ACTION):
                 action.blockSignals(True)
                 action.setChecked(bool(visible))
                 action.blockSignals(False)
@@ -748,12 +817,22 @@ class MatsimPlugin:
                     "ediciones de red».")
                 return
             changed = buffer.changedAttributeValues()
-            if not changed:
+            added = buffer.addedFeatures()
+            if not changed and not added:
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
                     f"«{layer.name()}» no tiene cambios sin guardar que "
                     "registrar.")
                 return
+            if added:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"{len(added)} entidad(es) dibujada(s) NO se journalizan "
+                    "todavía (0.9.1): el export aplica el journal sobre la "
+                    "red ORIGINAL, así que los nodos/links nuevos solo "
+                    "existen en la tabla del GPKG hasta que el journal "
+                    "soporte altas (F5.3). Las ediciones de links ya "
+                    "existentes sí viajan al XML.")
             if buffer.changedGeometries():
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
@@ -769,8 +848,18 @@ class MatsimPlugin:
                      for fid, per_field in changed.items()}
             link_ids = {}
             for fid in plain:
-                feature = layer.getFeature(fid)
-                link_ids[fid] = feature["id"] if feature.isValid() else None
+                # id del PROVIDER (valor confirmado), no del buffer: si el
+                # usuario cambió el id en esta edición, el journal debe apuntar
+                # al link que existe en la red; el cambio de id ya se rechaza
+                # como topología (link_edit_rows).
+                request = QgsFeatureRequest(fid)
+                request.setFlags(QgsFeatureRequest.NoGeometry)
+                committed = layer.dataProvider().getFeature(request)
+                value = committed["id"] if committed.isValid() else None
+                if value is not None and hasattr(value, "isNull") \
+                        and value.isNull():
+                    value = None  # QVariant NULL (PyQt no lo convierte)
+                link_ids[fid] = value
             entries, rejected = link_edit_rows(plain, link_ids)
             if not entries:
                 detail = format_rejections(rejected)

@@ -40,6 +40,7 @@ FORM_CLASS, _ = uic.loadUiType(
 # Claves QgsSettings (prefijo del plugin). El panel recuerda su GPKG y filtro;
 # si no hay GPKG propio precarga el que dejó la última importación.
 KEY_VALIDATE_GPKG = "QGIS2MATSim/validate/gpkg_path"
+KEY_VALIDATE_TIMEOUT = "QGIS2MATSim/validate/timeout_s"
 KEY_VALIDATE_FILTER = "QGIS2MATSim/validate/severity_filter"
 KEY_VALIDATE_AUTO = "QGIS2MATSim/validate/auto_revalidate"
 KEY_IMPORT_GPKG = "QGIS2MATSim/import/gpkg_path"
@@ -302,7 +303,10 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
             return
         self._settings.setValue(KEY_VALIDATE_GPKG, gpkg_path)
         self._feedback = QgsFeedback()  # sin parent: la tarea la mantiene viva
-        task = ValidationTask(gpkg_path, feedback=self._feedback)
+        timeout = self._settings.value(KEY_VALIDATE_TIMEOUT, -1, type=int)
+        timeout_s = ValidationTask.DEFAULT_TIMEOUT_S if timeout <= 0 else timeout
+        task = ValidationTask(gpkg_path, feedback=self._feedback,
+                              timeout_s=timeout_s)
         self._task = task
         task.progressChanged.connect(self._on_progress)
         task.taskCompleted.connect(self._on_task_completed)

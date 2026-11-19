@@ -1,4 +1,4 @@
-"""Dock «Ejecución MATSim» (F3.1/F3.2).
+"""Dock «Panel de Control MATSim» (F3.1/F3.2).
 
 `RunPanel` es un `QDockWidget` persistente que:
 

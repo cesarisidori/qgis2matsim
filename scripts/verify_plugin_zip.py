@@ -247,42 +247,59 @@ def verify(zip_path: Path) -> int:
                 "qgis2matsimRedoNetwork",
                 "qgis2matsimReport",
                 "qgis2matsimRestoreStyle",
+                "qgis2matsimPanel",
             }
-            if len(actions) != 11 or object_names != expected_actions:
+            if len(actions) != 12 or object_names != expected_actions:
                 return _fail(
-                    "initGui() no registró las 11 acciones esperadas: "
+                    "initGui() no registró las 12 acciones esperadas: "
                     f"{sorted(object_names)}"
                 )
-            if len(iface.menu_actions) != 11:
+            # toolbar limpia: solo el icono del panel de control
+            toolbar_names = [action.objectName()
+                             for action in iface.toolbar_actions]
+            if toolbar_names != ["qgis2matsimPanel"]:
                 return _fail(
-                    f"initGui() registró {len(iface.menu_actions)} entradas de menú"
-                )
+                    "la toolbar debe tener UN solo icono "
+                    f"(qgis2matsimPanel); tiene {toolbar_names}")
+            # menú agrupado: 4 entradas (&MATSim), una por submenú
             menu_names = {name for name, _action in iface.menu_actions}
-            if menu_names != {"&MATSim"}:
+            if (len(iface.menu_actions) != 4
+                    or menu_names != {"&MATSim"}):
                 return _fail(
-                    "initGui() registró el menú "
-                    f"{sorted(menu_names)}; se espera ['&MATSim']"
-                )
-            if len(iface.toolbar_actions) != 11:
+                    "initGui() debe registrar 4 submenús en '&MATSim'; "
+                    f"registró {len(iface.menu_actions)}: {menu_names}")
+            group_titles = {action.menu().title() for _, action
+                            in iface.menu_actions if action.menu()}
+            if group_titles != {"Datos", "Análisis", "Simulación", "Edición"}:
                 return _fail(
-                    f"initGui() registró "
-                    f"{len(iface.toolbar_actions)} iconos de toolbar"
-                )
-            print("OK initGui: 11 acciones, menú MATSim y 11 iconos")
+                    "submenús inesperados: "
+                    f"{sorted(t if isinstance(t, str) else t.toString() for t in group_titles)}")
+            # proveedor de Processing
+            registry = QgsApplication.processingRegistry()
+            provider = registry.providerById("qgis2matsim")
+            if provider is None:
+                return _fail("initGui() no registró el proveedor qgis2matsim")
+            alg_ids = {alg.id() for alg in provider.algorithms()}
+            if alg_ids != {"qgis2matsim:import_scenario",
+                           "qgis2matsim:export_scenario",
+                           "qgis2matsim:validate_scenario"}:
+                return _fail(f"algoritmos inesperados: {sorted(alg_ids)}")
+            print("OK initGui: 12 acciones, 4 submenús, 1 icono de toolbar "
+                  "y 3 algoritmos de Processing")
 
             validate_action = next(
                 (action for action in actions
                  if action.objectName() == "qgis2matsimValidate"),
                 None,
             )
-            run_action = next(
+            panel_action = next(
                 (action for action in actions
-                 if action.objectName() == "qgis2matsimRun"),
+                 if action.objectName() == "qgis2matsimPanel"),
                 None,
             )
             try:
                 validate_action.trigger()
-                run_action.trigger()
+                panel_action.trigger()
             except Exception as exc:  # noqa: BLE001 - se reporta como fallo
                 return _fail(
                     "una acción de dock lanzó "
@@ -305,7 +322,13 @@ def verify(zip_path: Path) -> int:
             if getattr(plugin, "run_dock", None) is not docks[
                     "qgis2matsimRunDock"]:
                 return _fail("el plugin no retiene el dock de ejecución")
-            print("OK docks: validación y ejecución creados y retenidos")
+            if docks["qgis2matsimRunDock"].windowTitle() != \
+                    "Panel de Control MATSim":
+                return _fail(
+                    "el dock de ejecución debe titularse "
+                    f"«Panel de Control MATSim»; es "
+                    f"«{docks['qgis2matsimRunDock'].windowTitle()}»")
+            print("OK docks: panel de control y validación creados y retenidos")
 
             try:
                 plugin.unload()
@@ -324,7 +347,10 @@ def verify(zip_path: Path) -> int:
                 )
             if iface.docks:
                 return _fail(f"unload() dejó {len(iface.docks)} docks abiertos")
-            print("OK unload: sin acciones, menú, iconos ni docks colgados")
+            if QgsApplication.processingRegistry().providerById(
+                    "qgis2matsim") is not None:
+                return _fail("unload() dejó el proveedor qgis2matsim")
+            print("OK unload: sin acciones, menú, iconos, docks ni provider")
 
             plugin.unload()
             app.processEvents()

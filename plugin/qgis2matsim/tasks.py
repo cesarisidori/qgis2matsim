@@ -255,15 +255,27 @@ class ValidationTask(QgsTask):
     falte la dependencia.
 
     Cancelación: `Scenario.load`/`run_rules` no ofrecen puntos de interrupción,
-    así que solo se atiende antes de arrancar; nunca se mata el hilo a mitad de
-    la escritura de `mk_findings`.
+    así que solo se atiende antes de arrancar y en el bucle de espera; nunca se
+    mata el hilo a mitad de la escritura de `mk_findings`.
+
+    Timeout: `revalidate` corre en un hilo trabajador propio y `run()` lo
+    espera en pasos de 0.5 s hasta `timeout_s` (default 300). Si no termina —
+    GPKG bloqueado, escenario enorme, disco lento — la tarea aborta y libera
+    el panel con mensaje accionable en vez de dejar QGIS esperando; el hilo
+    huérfano no se puede matar (los hilos de Python no se cancelan) pero la
+    cancelación se pide y se registra.
     """
 
-    def __init__(self, gpkg_path, overrides=None, feedback=None):
+    #: Timeout por defecto (segundos); el panel lo lee de QgsSettings.
+    DEFAULT_TIMEOUT_S = 300
+
+    def __init__(self, gpkg_path, overrides=None, feedback=None,
+                 timeout_s: int | None = None):
         super().__init__("Validar escenario MATSim", QgsTask.CanCancel)
         self.gpkg_path = gpkg_path
         self.overrides = overrides
         self.feedback = feedback  # QgsFeedback opcional del panel
+        self.timeout_s = int(timeout_s) if timeout_s else self.DEFAULT_TIMEOUT_S
         self.findings = []
         self.summary = None
         self.result_msg = ""
@@ -276,9 +288,51 @@ class ValidationTask(QgsTask):
             if _cancel_requested(self, self.feedback):
                 return False
             self.setProgress(0)
-            ok, msg, summary = revalidate(
-                self.gpkg_path, overrides=self.overrides,
-                progress=self.setProgress)
+            outcome: dict = {}
+
+            def _work():
+                try:
+                    outcome["result"] = revalidate(
+                        self.gpkg_path, overrides=self.overrides,
+                        progress=self.setProgress)
+                except Exception as exc:  # noqa: BLE001 - el hilo no propaga
+                    outcome["error"] = exc
+
+            worker = threading.Thread(target=_work, name="qgis2matsim-revalidate",
+                                      daemon=True)
+            worker.start()
+            deadline = time.monotonic() + self.timeout_s
+            while True:
+                worker.join(0.5)
+                if not worker.is_alive():
+                    break
+                if _cancel_requested(self, self.feedback):
+                    # Pedido de cancelación mientras espera: soltar el panel.
+                    self.feedback = None  # ya no hay panel que libere
+                    self.finished_ok = False
+                    self.error_msg = "Revalidación cancelada por el usuario."
+                    return False
+                if time.monotonic() > deadline:
+                    if self.feedback is not None:
+                        self.feedback.cancel()
+                    self.finished_ok = False
+                    self.error_msg = (
+                        f"La revalidación no terminó en {self.timeout_s} s y se "
+                        "abortó la espera. Causas típicas: el GPKG está "
+                        "bloqueado por otra aplicación (cierra las capas "
+                        "abiertas del GPKG en QGIS y reintenta) o el escenario "
+                        "de origen es muy grande. El log puede tener el "
+                        "detalle del hilo interno.")
+                    QgsMessageLog.logMessage(
+                        f"timeout de revalidación ({self.timeout_s} s): "
+                        f"gpkg='{self.gpkg_path}'; el hilo de trabajo queda "
+                        "huérfano hasta que su E/S termine", LOG_TAG,
+                        Qgis.Critical)
+                    return False
+
+            if "error" in outcome:
+                raise outcome["error"]
+            ok, msg, summary = outcome["result"]
             self.finished_ok = bool(ok)
             if ok:
                 self.summary = summary

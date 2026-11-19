@@ -385,7 +385,7 @@ def format_no_volumes_message(output_dir: str) -> str:
             "output_events.xml o <runId>.output_events.xml en la "
             "carpeta de salida de la última corrida "
             f"({output_dir or 'sin registrar'}). Ejecuta la "
-            "simulación con el dock «Ejecución MATSim» o indica su salida.")
+            "simulación con el dock «Panel de Control MATSim» o indica su salida.")
 
 
 def format_calibration_message(summary: dict, volume_source: str,

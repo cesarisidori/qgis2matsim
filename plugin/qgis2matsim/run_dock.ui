@@ -3,7 +3,7 @@
  <class>RunPanel</class>
  <widget class="QDockWidget" name="RunPanel">
   <property name="windowTitle">
-   <string>Ejecución MATSim</string>
+   <string>Panel de Control MATSim</string>
   </property>
   <widget class="QWidget" name="dockContents">
    <layout class="QVBoxLayout" name="mainLayout">

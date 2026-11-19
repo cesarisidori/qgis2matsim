@@ -64,9 +64,11 @@ intérprete.
 
 1. Abre QGIS → **Complementos → Administrar e instalar complementos →
    Instalar desde ZIP**.
-2. Elige `qgis2matsim-0.9.0.zip` (viene en este paquete).
-3. Activa el plugin si no se activa solo: aparece el menú **&MATSim** y su
-   toolbar con las 11 acciones.
+2. Elige `qgis2matsim-0.9.1.zip` (viene en este paquete).
+3. Activa el plugin si no se activa solo: aparece el menú **&MATSim** con 4 submenús (Datos, Análisis,
+   Simulación, Edición), UN icono en la toolbar («Panel de Control
+   MATSim», abre el dock de ejecución) y 3 algoritmos en la Caja de
+   Herramientas de Procesos (proveedor «MATSim»).
 
 ## 5. Primer uso (flujo completo)
 

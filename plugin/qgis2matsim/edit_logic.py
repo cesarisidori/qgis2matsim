@@ -18,6 +18,71 @@ from __future__ import annotations
 #: Atributos del <link> que la tabla mk_links expone y el journal acepta.
 EDITABLE_LINK_ATTRS = ("capacity", "freespeed", "length", "permlanes", "modes")
 
+#: Valores por defecto de los campos de «MATSim links» al crear un link
+#: dibujándolo (0.9.1): el usuario dibuja, el formulario trae lo demás.
+#: El texto es la EXPRESIÓN QGIS del default: los literales van entre
+#: comillas (``'car'``); sin comillas se interpretaría como campo.
+LINK_DEFAULTS: dict[str, str] = {
+    "modes": "'car'",
+    "capacity": "3600",
+    "freespeed": "13.89",
+    "permlanes": "1",
+}
+
+#: Campos obligatorios por tabla del GPKG de sesión (0.9.1): un feature con
+#: alguno de estos en NULL no es un nodo/link MATSim válido.
+MANDATORY_FIELDS: dict[str, tuple[str, ...]] = {
+    "mk_nodes": ("id",),
+    "mk_links": ("id", "from_id", "to_id"),
+}
+
+def parse_numeric_id(value) -> int | None:
+    """Id tipo string numérico de MATSim → entero, o ``None``."""
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def next_numeric_id(values) -> str:
+    """Siguiente id consecutivo libre a partir de los ids existentes.
+
+    Solo cuentan los ids puramente numéricos (``"12"``); los ids con texto
+    (``"l1"``) se ignoran. Sin ids numéricos devuelve ``"1"``.
+    """
+    numbers = [n for n in (parse_numeric_id(v) for v in values)
+               if n is not None]
+    return str(max(numbers) + 1 if numbers else 1)
+
+
+def table_of(values: dict) -> str:
+    """Tabla asociada a un dict de campos (para `mandatory_nulls`).
+
+    Las tablas comparten el campo ``id``; ``from_id``/``to_id`` delatan
+    ``mk_links``; el resto se asume ``mk_nodes``.
+    """
+    if "from_id" in values or "to_id" in values:
+        return "mk_links"
+    return "mk_nodes"
+
+
+def mandatory_nulls(values: dict) -> list[str]:
+    """Campos obligatorios con valor NULL/vacío en un dict ``{campo: valor}``."""
+    return [field for field in MANDATORY_FIELDS.get(table_of(values), ())
+            if values.get(field) is None or str(values.get(field)).strip() == ""]
+
+
+def format_commit_blockers(blockers: list[dict]) -> str:
+    """Resumen legible de filas con obligatorios NULL para la barra de avisos."""
+    if not blockers:
+        return ""
+    parts = []
+    for item in blockers[:5]:
+        parts.append(f"fid {item['fid']}: {', '.join(item['fields'])}")
+    if len(blockers) > 5:
+        parts.append(f"…y {len(blockers) - 5} más")
+    return "; ".join(parts)
+
 #: Campos de la tabla que jamás se registran, con el motivo que ve el usuario.
 _REJECT_REASONS = {
     "id": "el id del link es la identidad del journal: renombrar en sitio no "
@@ -85,6 +150,7 @@ def link_edit_rows(changed: dict, link_ids: dict) -> tuple[list[dict], list[dict
                             "attr": field, "value": attr_text(value)})
 
     return entries, rejected
+
 
 def format_rejections(rejected: list[dict]) -> str:
     """Rechazos en una sola frase legible (vacía si no hay)."""
