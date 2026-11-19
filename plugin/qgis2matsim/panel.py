@@ -146,7 +146,11 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
             self.gpkgWidget.blockSignals(True)
             self.gpkgWidget.setFilePath(gpkg_path)
             self.gpkgWidget.blockSignals(False)
-            self._load_persisted()
+            # SIN auto-revalidado al restaurar: el GPKG recordado puede ser un
+            # escenario enorme (Hannover) y bloquear el panel en cada apertura
+            # del dock. El auto queda solo para acciones del usuario (cambiar
+            # el GPKG o encender la casilla).
+            self._load_persisted(allow_auto=False)
 
     def _on_auto_toggled(self, checked):
         self._settings.setValue(KEY_VALIDATE_AUTO, bool(checked))
@@ -173,7 +177,9 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
     def _update_controls(self):
         gpkg_path = self.gpkgWidget.filePath().strip()
         running = self._task is not None
-        self.gpkgWidget.setEnabled(not running)
+        # El widget del GPKG queda SIEMPRE habilitado: cambiarlo mientras una
+        # revalidación corre la cancela (_on_gpkg_changed) y libera el panel;
+        # bloquearlo era lo que dejaba al usuario clavado en el GPKG anterior.
         self.loadButton.setEnabled(not running and bool(gpkg_path))
         self.revalidateButton.setEnabled(not running and bool(gpkg_path))
         self.exportButton.setEnabled(not running and bool(self._findings))
@@ -257,13 +263,35 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
     def _on_gpkg_changed(self):
         self._settings.setValue(KEY_VALIDATE_GPKG,
                                 self.gpkgWidget.filePath().strip())
+        if self._task is not None:
+            # El usuario eligió OTRO GPKG mientras una revalidación corre:
+            # cancelarla (el watchdog/cancelación del task libera en ~0.5 s)
+            # para no seguir bloqueando load/revalidate con el GPKG viejo.
+            task = self._task
+            if self._feedback is not None:
+                self._feedback.cancel()
+            task.cancel()
+            self._show_status("GPKG cambiado: se canceló la revalidación en "
+                              "curso y se carga el nuevo.")
         self._load_persisted()
 
-    def _load_persisted(self, _checked=False):
+    def _load_persisted(self, _checked=False, allow_auto=True):
         """Lee `mk_findings` del GPKG (sin cargar el escenario)."""
         gpkg_path = self.gpkgWidget.filePath().strip()
         self._settings.setValue(KEY_VALIDATE_GPKG, gpkg_path)
         self._summary = None
+        if gpkg_path and not os.path.exists(gpkg_path):
+            # El GPKG recordado ya no existe (se movió o borró): no intentar
+            # leerlo ni revalidarlo; limpiar el recuerdo y pedir otro.
+            self._settings.setValue(KEY_VALIDATE_GPKG, "")
+            self.gpkgWidget.setFilePath("")
+            self._findings = []
+            self._render()
+            message = (f"El GPKG recordado '{gpkg_path}' ya no existe: elige "
+                       "otro GeoPackage de sesión.")
+            self._show_status(message)
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
+            return
         if not gpkg_path:
             self._findings = []
             self._render()
@@ -276,7 +304,7 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
             self._show_status(message)
             QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
             return
-        if (self._task is None
+        if (allow_auto and self._task is None
                 and should_auto_revalidate(gpkg_path, self._findings,
                                            self.autoRevalidateCheck.isChecked())):
             # GPKG recién importado: el import no persiste findings (verificado),

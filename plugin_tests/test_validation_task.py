@@ -120,3 +120,76 @@ def test_session_gpkg_fixture_sano(tmp_path):
     assert ok is True  # GPKG válido sin foto previa: lista vacía accionable
     assert findings == []
     assert "Revalidar" in msg
+
+
+# ------------------------------------------- panel: restore sin autoarranque
+
+def test_restore_no_lanza_auto_revalidado(qgis_app, tmp_path, monkeypatch):
+    """Abrir el panel con un GPKG recordado (Hannover) NO debe auto-validar:
+    era el bloqueo que repetía la revalidación del escenario anterior en cada
+    apertura del dock."""
+    gpkg = _session_gpkg(tmp_path)
+    lanzadas = []
+
+    import qgis2matsim.panel as panel_module
+
+    monkeypatch.setattr(
+        panel_module.ValidationPanel, "_start_revalidate",
+        lambda self, _checked=False: lanzadas.append(
+            self.gpkgWidget.filePath().strip()))
+
+    from qgis.PyQt.QtWidgets import QWidget
+
+    from qgis2matsim.panel import (KEY_VALIDATE_AUTO, KEY_VALIDATE_GPKG,
+                                   KEY_VALIDATE_FILTER, ValidationPanel)
+
+    iface = type("I", (), {"messageBar": lambda self: None})()
+    parent = QWidget()  # mantener vivo: su destrucción borra los widgets internos
+    panel = ValidationPanel(iface, parent)
+    panel._settings.setValue(KEY_VALIDATE_AUTO, True)
+    panel._settings.setValue(KEY_VALIDATE_GPKG, str(gpkg))
+    panel._settings.setValue(KEY_VALIDATE_FILTER, "")
+    try:
+        panel._restore_settings()
+        assert panel.gpkgWidget.filePath() == str(gpkg)
+        assert lanzadas == []  # restauración sin autoarranque
+        # en cambio, un cambio DE USUARIO sí dispara el auto
+        panel._on_gpkg_changed()
+        assert lanzadas == [str(gpkg)]
+    finally:
+        try:
+            panel.deleteLater()
+        except RuntimeError:
+            pass  # ya destruido con su parent
+
+
+def test_gpkg_inexistente_se_limpia(qgis_app, tmp_path, monkeypatch):
+    """El GPKG recordado que ya no existe no bloquea: se limpia y pide otro."""
+    fantasma = tmp_path / "borrado.gpkg"
+    import qgis2matsim.panel as panel_module
+
+    monkeypatch.setattr(
+        panel_module.ValidationPanel, "_start_revalidate",
+        lambda self, _checked=False: None)
+
+    from qgis.PyQt.QtWidgets import QWidget
+
+    from qgis2matsim.panel import (KEY_VALIDATE_AUTO, KEY_VALIDATE_GPKG,
+                                   KEY_VALIDATE_FILTER, ValidationPanel)
+
+    iface = type("I", (), {"messageBar": lambda self: None})()
+    parent = QWidget()  # mantener vivo: su destrucción borra los widgets internos
+    panel = ValidationPanel(iface, parent)
+    panel._settings.setValue(KEY_VALIDATE_AUTO, True)
+    panel._settings.setValue(KEY_VALIDATE_GPKG, str(fantasma))
+    panel._settings.setValue(KEY_VALIDATE_FILTER, "")
+    try:
+        panel._restore_settings()
+        assert panel.gpkgWidget.filePath() == ""
+        assert panel._settings.value(KEY_VALIDATE_GPKG, "", type=str) == ""
+        assert "ya no existe" in panel.statusLabel.text()
+    finally:
+        try:
+            panel.deleteLater()
+        except RuntimeError:
+            pass  # ya destruido con su parent
