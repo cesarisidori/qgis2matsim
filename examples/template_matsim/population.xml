@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
+<population>
+   <person id="1">
+      <plan selected="yes">
+         <activity type="h" x="798800.0" y="5828000.0" link="l1" end_time="07:30:00"/>
+         <leg mode="car"/>
+         <activity type="w" x="801800.0" y="5828000.0" link="l1" max_dur="08:00:00"/>
+      </plan>
+   </person>
+</population>
