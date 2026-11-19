@@ -50,6 +50,7 @@ def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
         length = _coord(l.get("length"))
         freespeed = _coord(l.get("freespeed"))
         capacity = _coord(l.get("capacity"))
+        permlanes = _coord(l.get("permlanes"))
         yield "link", {
             "id": eid,
             "from_id": l.get("from"),
@@ -57,6 +58,7 @@ def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
             "length": length,
             "freespeed": freespeed,
             "capacity": capacity,
+            "permlanes": permlanes,
             "modes": l.get("modes") or "",
             "attrs_json": _attrs_json({}),
         }

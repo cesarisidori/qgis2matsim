@@ -139,3 +139,213 @@ def test_edit_session_source_y_meta_del_gpkg(tmp_path, fx):
         assert sc.src.endswith("scenario_min")
     finally:
         sc.close()
+
+
+# ------------------------------------------------------------ undo / redo
+
+def test_undo_group_revierte_y_export_vuelve_al_original(tmp_path, fx):
+    """edit → undo → export: la reversión es una entrada del journal y el
+    network vuelve a byte-idéntico al original (R0 verbatim)."""
+    import json
+
+    gpkg = _gpkg(tmp_path, fx)
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.edit_attr("network", "l1", "capacity", "3000")
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report == {"applied": 1, "deferred": 0}
+        result = sc.undo_group("edit")
+        assert result["reverted"] == 1 and result["skipped"] == []
+        # el árbol en vivo quedó revertido
+        assert sc.docs["network"].links["l1"].get("capacity") == "3600"
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+        row = sc.conn.execute(
+            "SELECT capacity FROM mk_links WHERE id='l1'").fetchone()
+        assert row[0] == 3600.0
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+    ej = json.loads((out / "export.json").read_text())
+    assert ej["journal"]["applied"] == 2
+    assert ej["journal"]["ignored"] == []
+    statuses = {e["file"]: e["status"] for e in ej["files"]}
+    assert statuses["network.xml"] == "verbatim"
+
+
+def test_undo_redo_y_export_aplica_de_nuevo(tmp_path, fx):
+    import json
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.edit_attr("network", "l1", "freespeed", "10.0")
+        sc.conn.commit()
+        assert sc.undo_group("edit")["reverted"] == 1
+        result = sc.redo_group("edit")
+        assert result["reapplied"] == 1 and result["skipped"] == []
+        assert sc.docs["network"].links["l1"].get("freespeed") == "10.0"
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert 'freespeed="10.0"' in network
+    ej = json.loads((out / "export.json").read_text())
+    assert ej["journal"]["applied"] == 3  # original + undo + redo
+
+
+def test_undo_group_revierte_solo_su_grupo(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.edit_attr("network", "l1", "capacity", "3000", group_id="edit")
+        assert sc.edit_attr("network", "l2", "capacity", "3000", group_id="otro")
+        sc.conn.commit()
+        result = sc.undo_group("edit")
+        assert result["reverted"] == 1
+        assert sc.docs["network"].links["l1"].get("capacity") == "3600"
+        assert sc.docs["network"].links["l2"].get("capacity") == "3000"
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert 'id="l1" from="n1" to="n2"' in network
+    assert 'capacity="3000"' in network  # l2 sigue editado
+
+
+def test_undo_param_creado_lo_elimina(tmp_path, fx):
+    """La edición creó un <param>: la reversión lo borra (value=None)."""
+    from matsimkit import storage
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    sc.conn = storage.open_gpkg(gpkg)
+    try:
+        assert sc.edit_attr("config", "qsim", "param:mainModeDuration", "00:10:00")
+        assert sc.docs["config"].param("qsim", "mainModeDuration") == "00:10:00"
+        sc.undo_group("edit")
+        assert sc.docs["config"].param("qsim", "mainModeDuration") is None
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    config = (out / "config.xml").read_text(encoding="utf-8")
+    assert "mainModeDuration" not in config
+    # el resto del config (enriquecido por export) queda intacto
+    assert '<param name="endTime" value="30:00:00"/>' in config
+
+
+def test_undo_redo_recrea_el_param_borrado(tmp_path, fx):
+    from matsimkit import storage
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    sc.conn = storage.open_gpkg(gpkg)
+    try:
+        assert sc.edit_attr("config", "qsim", "param:mainModeDuration", "00:10:00")
+        sc.undo_group("edit")
+        assert sc.docs["config"].param("qsim", "mainModeDuration") is None
+        result = sc.redo_group("edit")
+        assert result["reapplied"] == 1
+        assert sc.docs["config"].param("qsim", "mainModeDuration") == "00:10:00"
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+
+def test_undo_edit_param_existente(tmp_path, fx):
+    """Param YA existente editado: la reversión restaura su valor original."""
+    from matsimkit import storage
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    sc.conn = storage.open_gpkg(gpkg)
+    try:
+        assert sc.edit_attr("config", "global", "param:numberOfThreads", "8")
+        assert sc.docs["config"].param("global", "numberOfThreads") == "8"
+        sc.undo_group("edit")
+        assert sc.docs["config"].param("global", "numberOfThreads") == "2"
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+
+def test_undo_group_sin_conexion_lanza(tmp_path, fx):
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154")
+    try:
+        with pytest.raises(ValueError, match="edit_session"):
+            sc.undo_group("edit")
+        with pytest.raises(ValueError, match="edit_session"):
+            sc.redo_group("edit")
+    finally:
+        sc.close()
+
+
+def test_undo_con_entrada_obsoleta_la_salta(tmp_path, fx):
+    """Una entrada del grupo cuya entidad ya no existe se salta, no aborta."""
+    from matsimkit import storage
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        storage.journal_append(sc.conn, "edit", "link", "l-inexistente",
+                               {"capacity": "1"}, {"capacity": "2"})
+        assert sc.edit_attr("network", "l1", "capacity", "3000")
+        sc.conn.commit()
+        result = sc.undo_group("edit")
+        assert result["reverted"] == 1
+        assert [s["entity_id"] for s in result["skipped"]] == ["l-inexistente"]
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+
+# -------------------------------------------------------------- permlanes
+
+def test_mk_links_expone_permlanes(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    conn = open_gpkg(gpkg)
+    try:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(mk_links)")]
+        assert "permlanes" in cols
+        row = conn.execute(
+            "SELECT capacity, permlanes, modes FROM mk_links"
+            " WHERE id='l1'").fetchone()
+        assert row == (3600.0, 1.0, "car")
+    finally:
+        conn.close()
+
+
+def test_edit_session_permlanes_viaja_al_export(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.edit_attr("network", "l1", "permlanes", "3")
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert 'permlanes="3"' in network
+    assert 'id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car,pt" permlanes="1"' in network

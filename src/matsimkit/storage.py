@@ -90,7 +90,7 @@ _MK_TABLES: dict[str, str] = {
                 " x REAL, y REAL, geom BLOB, attrs_json TEXT DEFAULT '{}')",
     "mk_links": "(fid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"
                 " from_id TEXT, to_id TEXT, length REAL, freespeed REAL, capacity REAL,"
-                " modes TEXT, geom BLOB, attrs_json TEXT DEFAULT '{}')",
+                " permlanes REAL, modes TEXT, geom BLOB, attrs_json TEXT DEFAULT '{}')",
     "mk_facilities": "(fid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"
                      " x REAL, y REAL, geom BLOB, attrs_json TEXT DEFAULT '{}')",
     "mk_stops": "(fid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"

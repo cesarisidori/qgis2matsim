@@ -243,15 +243,17 @@ def verify(zip_path: Path) -> int:
                 "qgis2matsimCounts",
                 "qgis2matsimCalibrate",
                 "qgis2matsimEditNetwork",
+                "qgis2matsimUndoNetwork",
+                "qgis2matsimRedoNetwork",
                 "qgis2matsimReport",
                 "qgis2matsimRestoreStyle",
             }
-            if len(actions) != 9 or object_names != expected_actions:
+            if len(actions) != 11 or object_names != expected_actions:
                 return _fail(
-                    "initGui() no registró las 9 acciones esperadas: "
+                    "initGui() no registró las 11 acciones esperadas: "
                     f"{sorted(object_names)}"
                 )
-            if len(iface.menu_actions) != 9:
+            if len(iface.menu_actions) != 11:
                 return _fail(
                     f"initGui() registró {len(iface.menu_actions)} entradas de menú"
                 )
@@ -261,12 +263,12 @@ def verify(zip_path: Path) -> int:
                     "initGui() registró el menú "
                     f"{sorted(menu_names)}; se espera ['&MATSim']"
                 )
-            if len(iface.toolbar_actions) != 9:
+            if len(iface.toolbar_actions) != 11:
                 return _fail(
-                    "initGui() registró "
+                    f"initGui() registró "
                     f"{len(iface.toolbar_actions)} iconos de toolbar"
                 )
-            print("OK initGui: 9 acciones, menú MATSim y 9 iconos")
+            print("OK initGui: 11 acciones, menú MATSim y 11 iconos")
 
             validate_action = next(
                 (action for action in actions

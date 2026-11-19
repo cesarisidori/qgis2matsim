@@ -34,8 +34,8 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
                            load_volumes, network_midpoints,
                            volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
-from .edit_logic import (format_rejections, layer_gpkg_path,
-                         link_edit_rows)
+from .edit_logic import (format_rejections, format_undo_result,
+                         layer_gpkg_path, link_edit_rows)
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
 from .report_logic import REPORT_FILENAME, build_calibration_report
@@ -52,6 +52,8 @@ COUNTS_ACTION = "qgis2matsimCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
 REPORT_ACTION = "qgis2matsimReport"
 EDIT_ACTION = "qgis2matsimEditNetwork"
+UNDO_ACTION = "qgis2matsimUndoNetwork"
+REDO_ACTION = "qgis2matsimRedoNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
 
 #: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
@@ -142,6 +144,18 @@ class MatsimPlugin:
                 "Registrar ediciones de red",
                 EDIT_ACTION,
                 self._register_network_edits,
+                icon_path,
+            ),
+            self._create_action(
+                "Deshacer ediciones de red",
+                UNDO_ACTION,
+                self._undo_network_edits,
+                icon_path,
+            ),
+            self._create_action(
+                "Rehacer ediciones de red",
+                REDO_ACTION,
+                self._redo_network_edits,
                 icon_path,
             ),
             self._create_action(
@@ -705,7 +719,7 @@ class MatsimPlugin:
     def _register_network_edits(self, _checked=False):
         """«Registrar ediciones de red»: buffer de «MATSim links» → journal.
 
-        El usuario edita capacity/freespeed/length/modes en la tabla de
+        El usuario edita capacity/freespeed/length/permlanes/modes en la tabla de
         atributos de la capa «MATSim links» (mk_links del GPKG de sesión);
         esta acción journaliza los cambios SIN CONFIRMAR en el mismo GPKG
         (`Scenario.edit_session`: solo parsea la red, no el escenario
@@ -729,7 +743,7 @@ class MatsimPlugin:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
                     f"«{layer.name()}» no está en edición: activa «Conmutar "
-                    "edición», cambia capacity/freespeed/length/modes en la "
+                    "edición», cambia capacity/freespeed/length/permlanes/modes en la "
                     "tabla de atributos y vuelve a ejecutar «Registrar "
                     "ediciones de red».")
                 return
@@ -763,7 +777,7 @@ class MatsimPlugin:
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
                     "Ningún cambio es de un atributo registrable "
-                    "(capacity/freespeed/length/modes)."
+                    "(capacity/freespeed/length/permlanes/modes)."
                     + (f" Rechazos: {detail}" if detail else ""))
                 return
 
@@ -810,6 +824,73 @@ class MatsimPlugin:
                 self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "registrar las ediciones de red")
+
+    def _undo_network_edits(self, _checked=False):
+        """«Deshacer ediciones de red»: revierte el grupo «edit» del journal."""
+        self._reapply_network_edits("undo")
+
+    def _redo_network_edits(self, _checked=False):
+        """«Rehacer ediciones de red»: reaplica el grupo «edit» del journal."""
+        self._reapply_network_edits("redo")
+
+    def _reapply_network_edits(self, verb: str):
+        """Deshacer/rehacer las ediciones registradas del GPKG de sesión.
+
+        Usa `Scenario.undo_group`/`redo_group` (cada reversión/reaplicación se
+        journaliza, así el export la reproduce) y reescribe ``mk_links`` desde
+        la red; la capa de QGIS se recarga del GPKG. Exige la capa SIN
+        edición: un buffer sin confirmar pisaría la tabla recién reescrita.
+        """
+        undo = verb == "undo"
+        try:
+            layer = self.iface.activeLayer()
+            gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
+            if layer is None or gpkg is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    f"Activa la capa «MATSim links» del GPKG importado antes "
+                    f"de {verb} ediciones (la capa activa no es de un "
+                    "GeoPackage de sesión).")
+                return
+            if layer.isEditable():
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"«{layer.name()}» está en edición: confirma o descarta "
+                    f"sus cambios antes de {verb} ediciones (un buffer sin "
+                    "confirmar pisaría la tabla reescrita).")
+                return
+            from matsimkit import Scenario
+
+            sc = Scenario.edit_session(gpkg)
+            try:
+                if undo:
+                    result = sc.undo_group("edit")
+                else:
+                    result = sc.redo_group("edit")
+                applied = result.get("reverted", result.get("reapplied", 0))
+                if not applied and not result.get("skipped"):
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        ("No hay ediciones registradas que deshacer: aún no "
+                         "se ejecutó «Registrar ediciones de red» sobre este "
+                         "GPKG." if undo else
+                         "No hay ediciones que rehacer: no se deshizo nada, "
+                         "reaplicar es un no-op."))
+                    return
+                sc.sync_links_table()
+                sc.conn.commit()
+            finally:
+                sc.close()
+            layer.reload()
+            layer.triggerRepaint()
+            message = (f"Deshechas {format_undo_result(result)} del journal: "
+                       "el export ya no las aplicará."
+                       if undo else
+                       f"Reaplicadas {format_undo_result(result)} del journal: "
+                       "el export las aplicará de nuevo.")
+            self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, f"{verb} las ediciones de red")
 
     def _restore_network_style(self, _checked=False):
         """Devuelve a la capa de red el estilo guardado antes del GEH."""

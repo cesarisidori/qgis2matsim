@@ -62,17 +62,14 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 ## Edición de red (F5.2)
 
-- **`permlanes` sin columna**: el esquema C3 de `mk_links` no expone
-  `permlanes`; editar carriles desde la tabla exige añadir la columna
-  (cambio de `network_rows` + esquema, con reimport para verla).
 - **Topología no editable**: `id`/`from`/`to` se rechazan (el journal
   localiza entidades por id; renombrar o recablear en sitio no tiene
   semántica de replay). Un editor de topología real necesita entradas
   delete/add en el journal.
-- **Sin undo/redo del journal**: `mk_journal` guarda before/after por
-  operación, pero no hay API de reversión: una edición registrada y
-  confirmada solo se deshace editando el valor de vuelta (queda en el
-  historial). Una acción «Deshacer ediciones» revertiría por group_id.
+- Undo/redo del journal y la columna `permlanes` quedaron entregados en
+  0.9.0 (`Scenario.undo_group`/`redo_group`/`sync_links_table`, acciones
+  «Deshacer/Rehacer ediciones de red»); reimportar un escenario es necesario
+  para ver `permlanes` en GPKGs creados antes de 0.9.0.
 
 ## Infraestructura y tests
 

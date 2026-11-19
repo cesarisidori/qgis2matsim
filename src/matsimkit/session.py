@@ -701,6 +701,139 @@ class Scenario:
         doc.info.edited = True
         return True
 
+    # ------------------------------------------------------- undo / redo
+
+    def undo_group(self, group_id: str) -> dict:
+        """Revierte las entradas del journal con ese ``group_id`` (F5.2).
+
+        Recorre las entradas del grupo de la última a la primera y, por cada
+        una, journaliza una REVERSIÓN (before/after intercambiados) y la aplica
+        sobre el árbol en vivo: el replay del export conserva el estado
+        deshecho (R2) porque la reversión es una entrada más del journal.
+        Eliminar un ``<param>`` creado por la edición se journaliza con
+        ``value=None`` y la replay lo interpreta como borrado.
+
+        Requiere sesión con GPKG (`edit_session`); sobre escenario sin conexión
+        lanza ValueError. Devuelve ``{"reverted": n, "skipped": [...]}``; los
+        skips (entidad inexistente, JSON roto) NUNCA abortan el lote.
+        """
+        if self.conn is None:
+            raise ValueError(
+                "undo_group requiere una sesión de edición con GPKG "
+                "(Scenario.edit_session); un escenario sin conexión no tiene "
+                "journal que deshacer.")
+        entries = [e for e in storage.journal_read(self.conn)
+                   if e["group_id"] == group_id]
+        reverted = 0
+        skipped: list[dict] = []
+        for entry in reversed(entries):
+            reversal = self._reversal_entry(entry)
+            if reversal is None:
+                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
+                                "reason": "sin estado previo registrable"})
+                continue
+            try:
+                reason = self._replay_entry(reversal)
+            except Exception as exc:  # noqa: BLE001 - una reversión rota no aborta el lote
+                reason = f"error al revertir: {exc}"
+            if reason is None:
+                with storage.transactional(self.conn):
+                    storage.journal_append(self.conn, f"undo:{group_id}",
+                                           entry["entity_type"], entry["entity_id"],
+                                           reversal["before"], reversal["after"])
+                reverted += 1
+            else:
+                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
+                                "reason": reason})
+        return {"reverted": reverted, "skipped": skipped}
+
+    def redo_group(self, group_id: str) -> dict:
+        """Reaplica en orden original las entradas de ese ``group_id``.
+
+        Complemento de `undo_group`: tras deshacer, vuelve a aplicar las
+        entradas ORIGINALES del grupo (primera→última) y journaliza cada
+        reaplicación, así el replay del export también reproduce el rehacer.
+        Reaplicar un grupo que nunca se deshizo es un no-op en los datos
+        (reescribe los mismos valores) pero añade entradas al journal.
+        """
+        if self.conn is None:
+            raise ValueError(
+                "redo_group requiere una sesión de edición con GPKG "
+                "(Scenario.edit_session).")
+        entries = [e for e in storage.journal_read(self.conn)
+                   if e["group_id"] == group_id]
+        reapplied = 0
+        skipped: list[dict] = []
+        for entry in entries:
+            if entry["after"] is None:
+                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
+                                "reason": "after ausente o inválido"})
+                continue
+            try:
+                reason = self._replay_entry(entry)
+            except Exception as exc:  # noqa: BLE001 - una reaplicación rota no aborta el lote
+                reason = f"error al reaplicar: {exc}"
+            if reason is None:
+                with storage.transactional(self.conn):
+                    storage.journal_append(self.conn, f"redo:{group_id}",
+                                           entry["entity_type"], entry["entity_id"],
+                                           entry["before"], entry["after"])
+                reapplied += 1
+            else:
+                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
+                                "reason": reason})
+        return {"reapplied": reapplied, "skipped": skipped}
+
+    @staticmethod
+    def _reversal_entry(entry: dict) -> dict | None:
+        """Entrada de journal que revierte una operación, o ``None`` si no hay
+        estado previo registrable (before sin dict y sin param que borrar)."""
+        before, after = entry["before"], entry["after"]
+        if entry["entity_type"] == "module":
+            name = (after or {}).get("name") or (before or {}).get("name")
+            if not name:
+                return None
+            if before is None:
+                # el <param> no existía: la reversión lo elimina (value=None)
+                return {"entity_type": "module", "entity_id": entry["entity_id"],
+                        "before": after, "after": {"name": name, "value": None}}
+            return {"entity_type": "module", "entity_id": entry["entity_id"],
+                    "before": after, "after": dict(before)}
+        if not isinstance(before, dict):
+            return None
+        return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
+                "before": after, "after": dict(before)}
+
+    def sync_links_table(self) -> int:
+        """Reescribe ``mk_links`` del GPKG de sesión desde la red cargada.
+
+        El registro de ediciones sincroniza vía `commitChanges` de QGIS; undo/
+        redo no pasan por el buffer, así que la tabla se reescribe aquí (mismo
+        camino que `_fill_gpkg`: filas de `network_rows` + geometría de
+        nodos). Devuelve el número de links reescritos.
+        """
+        net = self.docs.get("network")
+        if self.conn is None or not (isinstance(net, TypedDoc)
+                                     and net.format == "network"):
+            return 0
+        srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
+        self.conn.execute("DELETE FROM mk_links")
+        count = 0
+        for kind, row in network_rows(net):
+            if kind != "link":
+                continue
+            coords = None
+            if srs_id:
+                a = net.nodes.get(row["from_id"])
+                b = net.nodes.get(row["to_id"])
+                if a and b:
+                    coords = [(float(a.node.get("x", 0)), float(a.node.get("y", 0))),
+                              (float(b.node.get("x", 0)), float(b.node.get("y", 0)))]
+            geom = storage.line_blob(coords, srs_id) if coords else None
+            storage.insert_feature(self.conn, "mk_links", row["id"], row, geom)
+            count += 1
+        return count
+
     # ---------------------------------------------------------------- replay
 
     def replay_journal(self, conn: sqlite3.Connection) -> dict:
@@ -740,6 +873,11 @@ class Scenario:
             name = after.get("name") or before.get("name")
             if name and "value" in after:
                 param = _find_param(module, name)
+                if param is not None and after["value"] is None:
+                    # reversión de un <param> creado por la edición: borrarlo
+                    module.children.remove(param)
+                    doc.info.edited = True
+                    return None
                 if param is None:
                     param = MNode("param", {"name": name})
                     module.children.append(param)

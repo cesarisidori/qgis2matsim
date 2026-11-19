@@ -8,15 +8,15 @@ export aplica el journal; la tabla `mk_links` se sincroniza al confirmar la
 capa.
 
 Solo se registran los atributos de escenario que existen como columna
-(`capacity`, `freespeed`, `length`, `modes`): la topología (`id`, `from_id`,
-`to_id`) y la proyección (`geom`, `attrs_json`) se rechazan con motivo
-accionable. `permlanes` aún no es columna del esquema C3 (ver BACKLOG.md).
+(`capacity`, `freespeed`, `length`, `permlanes`, `modes`): la topología
+(`id`, `from_id`, `to_id`) y la proyección (`geom`, `attrs_json`) se
+rechazan con motivo accionable.
 """
 
 from __future__ import annotations
 
 #: Atributos del <link> que la tabla mk_links expone y el journal acepta.
-EDITABLE_LINK_ATTRS = ("capacity", "freespeed", "length", "modes")
+EDITABLE_LINK_ATTRS = ("capacity", "freespeed", "length", "permlanes", "modes")
 
 #: Campos de la tabla que jamás se registran, con el motivo que ve el usuario.
 _REJECT_REASONS = {
@@ -96,6 +96,21 @@ def format_rejections(rejected: list[dict]) -> str:
         if text not in seen:
             seen.append(text)
     return "; ".join(seen)
+
+
+def format_undo_result(result: dict) -> str:
+    """Resumen de `undo_group`/`redo_group` para la barra de mensajes.
+
+    Acepta cualquiera de los dos resultados: usa ``reverted`` si está y si no
+    ``reapplied``; los skips se listan con su motivo (nunca en silencio).
+    """
+    n = result.get("reverted", result.get("reapplied", 0))
+    skips = result.get("skipped", [])
+    text = f"{n} cambio(s)"
+    if skips:
+        reasons = "; ".join(sorted({str(s.get("reason", "")) for s in skips}))
+        text += f"; {len(skips)} salto(s): {reasons}"
+    return text
 
 
 def layer_gpkg_path(source: str) -> str | None:
