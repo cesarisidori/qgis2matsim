@@ -24,8 +24,8 @@ from .io.readers import (config_rows, facilities_rows, network_rows, population_
 from .io.writers import write_doc
 from .compress import CompressUnavailable, detect_kind
 from .io.xmlmini import MNode, ParseError, parse_header, serialize_doc
-from .model import (FileInfo, PopulationDoc, ScenarioMeta, TypedDoc, parse_epsg,
-                    sha256_file)
+from .model import (Entity, FileInfo, PopulationDoc, ScenarioMeta, TypedDoc,
+                    parse_epsg, sha256_file)
 
 #: Umbral (MB descomprimidos ESTIMADOS) del modo automático de streaming de
 #: población: por encima, el árbol completo (~×13 el XML) no cabe con holgura y
@@ -701,6 +701,71 @@ class Scenario:
         doc.info.edited = True
         return True
 
+    # ------------------------------------------------------------- altas (F5.3)
+
+    def add_node(self, entity_id: str, attrs: dict, group_id: str = "edit") -> bool:
+        """Alta de un ``<node>`` vía journal (F5.3).
+
+        ``attrs`` usa los NOMBRES DE COLUMNA de ``mk_nodes``: ``x``/``y``
+        obligatorios y parseables (``id`` va en ``entity_id`` y se ignora si
+        viene; el resto de columnas pasan tal cual). Rechaza (``False``, sin
+        escribir nada) un id duplicado o coordenadas ausentes/inválidas. Al
+        crear journaliza la CREACIÓN con ``before=None`` dentro de
+        ``transactional`` (el undo del grupo la elimina) y muta el árbol
+        vivo, así el export incluye el ``<node>`` solo.
+        """
+        return self._add_entity("node", entity_id, attrs, group_id)
+
+    def add_link(self, entity_id: str, attrs: dict, group_id: str = "edit") -> bool:
+        """Alta de un ``<link>`` vía journal (F5.3).
+
+        ``attrs`` usa los NOMBRES DE COLUMNA de ``mk_links``: ``from_id``/
+        ``to_id`` obligatorios y existentes en la red, length/freespeed/
+        capacity/permlanes (si vienen) parseables a float, ``modes``
+        opcional (``id`` va en ``entity_id``). Rechaza (``False``, sin
+        escribir nada) un id duplicado, un extremo inexistente o un número
+        inválido; journaliza con ``before=None`` igual que `add_node`.
+        """
+        return self._add_entity("link", entity_id, attrs, group_id)
+
+    def _add_entity(self, etype: str, entity_id: str, attrs: dict,
+                    group_id: str) -> bool:
+        """Alta común de nodo/link: valida, muta el árbol y journaliza."""
+        doc = self.docs.get("network")
+        if doc is None:
+            return False
+        container = doc.root.find("links" if etype == "link" else "nodes")
+        if container is None:
+            return False
+        registry = doc.links if etype == "link" else doc.nodes
+        if entity_id in registry:
+            return False
+        if etype == "link":
+            from_id, to_id = attrs.get("from_id"), attrs.get("to_id")
+            if from_id not in doc.nodes or to_id not in doc.nodes:
+                return False
+            for column in ("length", "freespeed", "capacity", "permlanes"):
+                if column in attrs and not _float_ok(attrs[column]):
+                    return False
+        else:
+            x, y = attrs.get("x"), attrs.get("y")
+            if x is None or y is None or not (_float_ok(x) and _float_ok(y)):
+                return False
+        xml_attrs: dict[str, str] = {"id": str(entity_id)}
+        for column, value in attrs.items():
+            if column == "id" or value is None:
+                continue
+            xml_attrs[_CREATE_ATTR_MAP.get(column, column)] = str(value)
+        registry[entity_id] = Entity(_append_entity(container, etype, xml_attrs),
+                                     entity_id)
+        doc.info.edited = True
+        if self.conn is not None:
+            with storage.transactional(self.conn):
+                storage.journal_append(self.conn, group_id, etype, entity_id,
+                                       None, dict(xml_attrs))
+                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+        return True
+
     # ------------------------------------------------------- undo / redo
 
     def undo_group(self, group_id: str) -> dict:
@@ -799,6 +864,12 @@ class Scenario:
                         "before": after, "after": {"name": name, "value": None}}
             return {"entity_type": "module", "entity_id": entry["entity_id"],
                     "before": after, "after": dict(before)}
+        if entry["entity_type"] in ("link", "node") and before is None \
+                and isinstance(after, dict):
+            # alta: la reversión es el BORRADO de la entidad (after=None);
+            # `_replay_entry` lo interpreta como tal.
+            return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
+                    "before": after, "after": None}
         if not isinstance(before, dict):
             return None
         return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
@@ -863,6 +934,31 @@ class Scenario:
         eid = entry["entity_id"]
         before = entry["before"] or {}
         after = entry["after"]
+        if etype in ("link", "node"):
+            if after is None:
+                # BORRADO (reversión de una alta): quitar la entidad.
+                if not isinstance(before, dict):
+                    return "after ausente o inválido"
+                return self._replay_delete(etype, eid)
+            if not before and isinstance(after, dict):
+                # CREACIÓN (alta del journal): crear si aún no existe; si ya
+                # existe cae al camino normal de edición (reescritura de attrs).
+                # `not before` cubre before=None y before={} (sin estado previo).
+                doc = self.docs.get("network")
+                if doc is None:
+                    return "red no cargada"
+                registry = doc.links if etype == "link" else doc.nodes
+                if eid not in registry:
+                    container = doc.root.find("links" if etype == "link" else "nodes")
+                    if container is None:
+                        return "contenedor inexistente"
+                    if etype == "link" and (after.get("from") not in doc.nodes
+                                            or after.get("to") not in doc.nodes):
+                        return "nodo from/to inexistente"
+                    node = _append_entity(container, etype, dict(after))
+                    registry[eid] = Entity(node, eid)
+                    doc.info.edited = True
+                    return None
         if not isinstance(after, dict):
             return "after ausente o inválido"
         if etype == "module":
@@ -899,6 +995,24 @@ class Scenario:
         for key, val in after.items():
             if before.get(key) != val:
                 entity.set(key, val)
+        doc.info.edited = True
+        return None
+
+    def _replay_delete(self, etype: str, eid: str) -> str | None:
+        """Replay de un BORRADO (reversión de una alta): idempotente.
+
+        Quitar una entidad que ya no existe no es error (devuelve None): la
+        entrada del journal puede reaplicarse tras un replay parcial.
+        """
+        doc = self.docs.get("network")
+        if doc is None:
+            return "red no cargada"
+        entity = (doc.links if etype == "link" else doc.nodes).pop(eid, None)
+        if entity is None:
+            return None
+        container = doc.root.find("links" if etype == "link" else "nodes")
+        if container is not None:
+            container.children.remove(entity.node)
         doc.info.edited = True
         return None
 
@@ -1025,6 +1139,40 @@ _JOURNAL_FORMATS = {
     "link": "network", "node": "network", "person": "population",
     "facility": "facilities", "transitLine": "transitSchedule",
 }
+
+
+#: Columnas mk_* de altas cuyo atributo XML cambia de nombre.
+_CREATE_ATTR_MAP = {"from_id": "from", "to_id": "to"}
+
+
+def _float_ok(value) -> bool:
+    """¿El valor de una columna numérica opcional parsea a float?
+
+    ``None`` cuenta como ausente (la columna es opcional); una cadena vacía o
+    no numérica NO vale (``float("")``/``float("mucho")`` levantan).
+    """
+    if value is None:
+        return True
+    try:
+        float(str(value))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _append_entity(container: MNode, tag: str, xml_attrs: dict[str, str]) -> MNode:
+    """Agrega un elemento nuevo al contenedor copiando la sangría del último hijo.
+
+    El export re-serializa el árbol: sin tail, la entidad nueva quedaría
+    pegada al elemento anterior y ensuciaría el diff del XML.
+    """
+    node = MNode(tag, xml_attrs)
+    for child in reversed(container.children):
+        if child.tail:
+            node.tail = child.tail
+            break
+    container.children.append(node)
+    return node
 
 
 def _find_param(module, name: str):

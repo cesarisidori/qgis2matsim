@@ -114,6 +114,120 @@ def attr_text(value) -> str:
     return str(value).strip()
 
 
+#: Columnas de altas de «MATSim links» que viajan al journal (sin ``id``, que
+#: va en ``link_id``; el orden fija el orden de los atributos XML del <link>).
+LINK_CREATE_COLUMNS = ("from_id", "to_id", "length", "freespeed",
+                       "capacity", "permlanes", "modes")
+
+#: Columnas de altas de «MATSim nodes» (el orden fija el orden del <node>).
+NODE_CREATE_COLUMNS = ("x", "y")
+
+#: Columnas de altas que DEBEN parsear a número cuando vienen (vacío = ausente
+#: en el link, obligatorio en el nodo).
+_LINK_CREATE_NUMERIC = ("length", "freespeed", "capacity", "permlanes")
+_NODE_CREATE_NUMERIC = ("x", "y")
+
+
+def session_table(source: str) -> str | None:
+    """Tabla de sesión de una capa OGR (mk_links/mk_nodes) desde su URI, o ``None``."""
+    for table in ("mk_links", "mk_nodes"):
+        if f"layername={table}" in (source or ""):
+            return table
+    return None
+
+
+def _create_rows(added: dict, ids: dict, id_key: str, columns: tuple[str, ...],
+                 numeric: tuple[str, ...], kind: str) -> tuple[list[dict], list[dict]]:
+    """Altas comunes de link/nodo: filas del buffer → entradas y rechazos.
+
+    La fila se rechaza COMPLETA si trae algún campo inválido (todos sus
+    motivos van al rechazo): nada se journaliza a medias ni se descarta en
+    silencio.
+    """
+    entries: list[dict] = []
+    rejected: list[dict] = []
+    for fid, attrs in added.items():
+        raw_id = ids.get(fid)
+        entity_id = attr_text(raw_id) if raw_id is not None else ""
+        row_rejects: list[dict] = []
+        if not entity_id:
+            row_rejects.append({"fid": fid, "field": "id",
+                                "reason": f"alta de {kind} sin id: rellena el "
+                                          "campo id (o deja que el autoid lo "
+                                          "complete) y reintenta"})
+        values: dict[str, str] = {}
+        for field in columns:
+            text = attr_text(attrs.get(field))
+            if field in ("from_id", "to_id") and not text:
+                row_rejects.append({"fid": fid, "field": field,
+                                    "reason": f"alta sin {field}: el link debe "
+                                              "conectar nodos que existan en "
+                                              "la red"})
+                continue
+            if field in numeric:
+                if not text:
+                    if kind == "node":
+                        row_rejects.append({"fid": fid, "field": field,
+                                            "reason": f"alta sin {field}: un "
+                                                      "nodo necesita "
+                                                      "coordenadas"})
+                    continue
+                try:
+                    float(text)
+                except ValueError:
+                    row_rejects.append({"fid": fid, "field": field,
+                                        "reason": f"{field}='{text}' no es un "
+                                                  "número"})
+                    continue
+            elif not text:
+                continue  # opcional (modes): el add_* del core lo omite
+            values[field] = text
+        if row_rejects:
+            rejected.extend(row_rejects)
+            continue
+        entries.append({"fid": fid, id_key: entity_id, "attrs": values})
+    return entries, rejected
+
+
+def link_create_rows(added: dict, link_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Features AÑADIDOS a «MATSim links» → altas del journal y rechazos.
+
+    Args:
+        added: ``{fid: {campo: valor_qgis}}`` tal cual
+            ``QgsVectorLayerEditBuffer.addedFeatures()`` con los índices ya
+            resueltos a nombres de campo (los attrs están en el PROPIO
+            feature del buffer: los fids negativos no existen en el provider).
+        link_ids: ``{fid: id}`` (el campo ``id`` del feature del buffer; el
+            autoid ya lo llenó).
+
+    Returns:
+        ``(entradas, rechazos)``: las entradas son ``{"fid", "link_id",
+        "attrs"}`` (attrs = columnas mk_links excepto id, texto XML) listas
+        para `Scenario.add_link`; los rechazos son ``{"fid", "field",
+        "reason"}`` y JAMÁS se descartan en silencio.
+    """
+    return _create_rows(added, link_ids, "link_id", LINK_CREATE_COLUMNS,
+                        _LINK_CREATE_NUMERIC, "link")
+
+
+def node_create_rows(added: dict, node_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Features AÑADIDOS a «MATSim nodes» → altas del journal y rechazos.
+
+    Args:
+        added: ``{fid: {campo: valor_qgis}}`` tal cual
+            ``QgsVectorLayerEditBuffer.addedFeatures()``.
+        node_ids: ``{fid: id}`` (el campo ``id`` del feature del buffer).
+
+    Returns:
+        ``(entradas, rechazos)``: las entradas son ``{"fid", "node_id",
+        "attrs"}`` (attrs = ``x``/``y``, texto XML) listas para
+        `Scenario.add_node`; los rechazos son ``{"fid", "field", "reason"}``
+        y JAMÁS se descartan en silencio.
+    """
+    return _create_rows(added, node_ids, "node_id", NODE_CREATE_COLUMNS,
+                        _NODE_CREATE_NUMERIC, "node")
+
+
 def link_edit_rows(changed: dict, link_ids: dict) -> tuple[list[dict], list[dict]]:
     """Cambios del buffer de QGIS → entradas del journal y rechazos.
 

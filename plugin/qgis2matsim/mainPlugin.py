@@ -38,8 +38,9 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
                            load_volumes, network_midpoints,
                            volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
-from .edit_logic import (format_rejections, format_undo_result,
-                         layer_gpkg_path, link_edit_rows)
+from .edit_logic import (format_rejections, format_undo_result, layer_gpkg_path,
+                         link_create_rows, link_edit_rows, node_create_rows,
+                         session_table)
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
 from .report_logic import REPORT_FILENAME, build_calibration_report
@@ -786,35 +787,37 @@ class MatsimPlugin:
 
 
     def _register_network_edits(self, _checked=False):
-        """«Registrar ediciones de red»: buffer de «MATSim links» → journal.
+        """«Registrar ediciones de red»: buffer de la capa de red → journal.
 
-        El usuario edita capacity/freespeed/length/permlanes/modes en la tabla de
-        atributos de la capa «MATSim links» (mk_links del GPKG de sesión);
-        esta acción journaliza los cambios SIN CONFIRMAR en el mismo GPKG
-        (`Scenario.edit_session`: solo parsea la red, no el escenario
-        entero) y confirma la capa para que la tabla quede sincronizada. El
-        export ya aplica el journal como siempre (R2: solo los cambios).
-        Topología e id se rechazan con motivo; la geometría no existe en el
-        XML de red y solo se avisa.
+        El usuario edita capacity/freespeed/length/permlanes/modes en la tabla
+        de atributos de «MATSim links» (mk_links del GPKG de sesión) o DIBUJA
+        nodos/links en «MATSim nodes»/«MATSim links»; esta acción journaliza
+        los cambios SIN CONFIRMAR en el mismo GPKG (`Scenario.edit_session`:
+        solo parsea la red, no el escenario entero) y confirma la capa. Las
+        EDICIONES viajan como siempre (R2: solo los cambios); las ALTAS viajan
+        como creaciones (`Scenario.add_link`/`add_node`), así el export añade
+        los <link>/<node> nuevos al XML. Topología e id se rechazan con
+        motivo; la geometría no existe en el XML de red y solo se avisa.
         """
         try:
             layer = self.iface.activeLayer()
             gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
-            if layer is None or gpkg is None:
+            table = session_table(layer.source()) if layer is not None else None
+            if layer is None or gpkg is None or table is None:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
-                    "Activa la capa «MATSim links» del GPKG importado antes "
-                    "de registrar ediciones (la capa activa no es de un "
-                    "GeoPackage de sesión).")
+                    "Activa una capa «MATSim links» o «MATSim nodes» del "
+                    "GPKG importado antes de registrar ediciones (la capa "
+                    "activa no es de un GeoPackage de sesión).")
                 return
             buffer = layer.editBuffer()
             if buffer is None:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
                     f"«{layer.name()}» no está en edición: activa «Conmutar "
-                    "edición», cambia capacity/freespeed/length/permlanes/modes en la "
-                    "tabla de atributos y vuelve a ejecutar «Registrar "
-                    "ediciones de red».")
+                    "edición», cambia capacity/freespeed/length/permlanes/modes "
+                    "en la tabla de atributos o dibuja nodos/links y vuelve a "
+                    "ejecutar «Registrar ediciones de red».")
                 return
             changed = buffer.changedAttributeValues()
             added = buffer.addedFeatures()
@@ -824,15 +827,6 @@ class MatsimPlugin:
                     f"«{layer.name()}» no tiene cambios sin guardar que "
                     "registrar.")
                 return
-            if added:
-                self.iface.messageBar().pushWarning(
-                    "QGIS2MATSim",
-                    f"{len(added)} entidad(es) dibujada(s) NO se journalizan "
-                    "todavía (0.9.1): el export aplica el journal sobre la "
-                    "red ORIGINAL, así que los nodos/links nuevos solo "
-                    "existen en la tabla del GPKG hasta que el journal "
-                    "soporte altas (F5.3). Las ediciones de links ya "
-                    "existentes sí viajan al XML.")
             if buffer.changedGeometries():
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
@@ -843,30 +837,52 @@ class MatsimPlugin:
             fields = layer.fields()
             names = {index: fields.at(index).name()
                      for index in range(fields.count())}
-            plain = {fid: {names[index]: value
-                           for index, value in per_field.items()}
-                     for fid, per_field in changed.items()}
-            link_ids = {}
-            for fid in plain:
-                # id del PROVIDER (valor confirmado), no del buffer: si el
-                # usuario cambió el id en esta edición, el journal debe apuntar
-                # al link que existe en la red; el cambio de id ya se rechaza
-                # como topología (link_edit_rows).
-                request = QgsFeatureRequest(fid)
-                request.setFlags(QgsFeatureRequest.NoGeometry)
-                committed = layer.dataProvider().getFeature(request)
-                value = committed["id"] if committed.isValid() else None
-                if value is not None and hasattr(value, "isNull") \
-                        and value.isNull():
-                    value = None  # QVariant NULL (PyQt no lo convierte)
-                link_ids[fid] = value
-            entries, rejected = link_edit_rows(plain, link_ids)
-            if not entries:
-                detail = format_rejections(rejected)
+            # Altas: los attrs están en el PROPIO feature del buffer (los fids
+            # negativos no existen en el provider todavía); el autoid ya llenó
+            # el campo id.
+            created_plain = {fid: {names[index]: feature.attribute(index)
+                                   for index in range(fields.count())}
+                             for fid, feature in added.items()}
+            created_ids = {fid: values.get("id")
+                           for fid, values in created_plain.items()}
+            if table == "mk_links":
+                creates, create_rejected = link_create_rows(created_plain,
+                                                            created_ids)
+                plain = {fid: {names[index]: value
+                               for index, value in per_field.items()}
+                         for fid, per_field in changed.items()}
+                link_ids = {}
+                for fid in plain:
+                    # id del PROVIDER (valor confirmado), no del buffer: si el
+                    # usuario cambió el id en esta edición, el journal debe
+                    # apuntar al link que existe en la red; el cambio de id ya
+                    # se rechaza como topología (link_edit_rows).
+                    request = QgsFeatureRequest(fid)
+                    request.setFlags(QgsFeatureRequest.NoGeometry)
+                    committed = layer.dataProvider().getFeature(request)
+                    value = committed["id"] if committed.isValid() else None
+                    if value is not None and hasattr(value, "isNull") \
+                            and value.isNull():
+                        value = None  # QVariant NULL (PyQt no lo convierte)
+                    link_ids[fid] = value
+                edits, edit_rejected = link_edit_rows(plain, link_ids)
+            else:
+                creates, create_rejected = node_create_rows(created_plain,
+                                                            created_ids)
+                edits, edit_rejected = [], []
+                if changed:
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"{len(changed)} cambio(s) de nodos YA existentes no "
+                        "viajan al journal todavía (solo las altas de nodos): "
+                        "el export mantiene el nodo original.")
+            if not creates and not edits:
+                detail = format_rejections(create_rejected + edit_rejected)
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
-                    "Ningún cambio es de un atributo registrable "
-                    "(capacity/freespeed/length/permlanes/modes)."
+                    "Nada de lo dibujado/editado es registrable (altas con id "
+                    "y datos completos; ediciones de links de "
+                    "capacity/freespeed/length/permlanes/modes)."
                     + (f" Rechazos: {detail}" if detail else ""))
                 return
 
@@ -874,38 +890,63 @@ class MatsimPlugin:
 
             sc = Scenario.edit_session(gpkg)
             try:
-                failed = [entry for entry in entries
-                          if not sc.edit_attr("network", entry["link_id"],
-                                              entry["attr"], entry["value"])]
+                doc = sc.docs["network"]
+                failed: list[str] = []
+                for entry in creates:
+                    eid = (entry["link_id"] if table == "mk_links"
+                           else entry["node_id"])
+                    attrs = entry["attrs"]
+                    if eid in (doc.links if table == "mk_links" else doc.nodes):
+                        failed.append(f"{eid}: id duplicado en la red")
+                        continue
+                    if table == "mk_links":
+                        faltan = [n for n in (attrs.get("from_id"),
+                                              attrs.get("to_id"))
+                                  if n not in doc.nodes]
+                        if faltan:
+                            failed.append(
+                                f"{eid}: nodo(s) extremo(s) inexistente(s): "
+                                + ", ".join(faltan))
+                            continue
+                        ok = sc.add_link(eid, attrs)
+                    else:
+                        ok = sc.add_node(eid, attrs)
+                    if not ok:
+                        failed.append(f"{eid}: la red no aceptó el alta")
+                for entry in edits:
+                    if not sc.edit_attr("network", entry["link_id"],
+                                        entry["attr"], entry["value"]):
+                        failed.append(f"{entry['link_id']}: el link no existe "
+                                      "en la red")
                 if not failed:
                     sc.conn.commit()
             finally:
                 sc.close()
             if failed:
-                links = ", ".join(sorted({entry["link_id"]
-                                          for entry in failed}))
+                detail = "; ".join(failed[:5])
+                if len(failed) > 5:
+                    detail += f" …y {len(failed) - 5} más"
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
-                    f"No se pudo registrar {len(failed)} cambio(s): el link "
-                    f"no existe en la red ({links}). El resto SÍ quedó "
-                    "registrado, pero la capa NO se confirmó: corrige el id "
-                    "y reintenta.")
+                    f"No se pudo registrar {len(failed)} alta(s)/cambio(s): "
+                    f"{detail}. NADA quedó registrado y la capa sigue sin "
+                    "confirmar: corrige y reintenta.")
                 return
             if not layer.commitChanges():
                 errors = "; ".join(layer.commitErrors() or ["sin detalle"])
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
-                    f"Registrados {len(entries)} cambio(s) en el journal del "
-                    f"GPKG, pero QGIS no pudo confirmar la capa ({errors}): "
-                    "la tabla mk_links quedó desincronizada. Confirma la "
-                    "capa a mano; NO reimportes sin confirmar (reimportar "
-                    "recrea el GPKG y perdería el journal).")
+                    f"Registradas {len(creates)} alta(s) y {len(edits)} "
+                    "cambio(s) en el journal del GPKG, pero QGIS no pudo "
+                    f"confirmar la capa ({errors}): las tablas mk_* quedaron "
+                    "desincronizadas. Confirma la capa a mano; NO reimportes "
+                    "sin confirmar (reimportar recrea el GPKG y perdería el "
+                    "journal).")
                 return
-            message = (f"Registrados {len(entries)} cambio(s) de "
-                       f"{len({entry['link_id'] for entry in entries})} "
-                       "link(s) en el journal: el export los aplicará (solo "
-                       "esos cambios) y la capa quedó confirmada.")
-            detail = format_rejections(rejected)
+            message = (f"Registradas {len(creates)} alta(s) y {len(edits)} "
+                       "cambio(s) en el journal: el export los aplicará y la "
+                       "capa quedó confirmada.")
+            detail = format_rejections(create_rejected + edit_rejected)
             if detail:
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim", f"{message} Rechazos: {detail}")

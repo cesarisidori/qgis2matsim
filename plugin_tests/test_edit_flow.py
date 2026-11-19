@@ -140,6 +140,51 @@ def test_undo_exige_capa_fuera_de_edicion(tmp_path):
     layer.rollBack()
 
 
+def test_alta_de_link_via_journal_y_undo_la_elimina(tmp_path):
+    """Una ALTA registrada (sc.add_link + sync_links_table) sale en el export
+    y «Deshacer ediciones de red» la elimina (el XML vuelve al original)."""
+    from matsimkit.cli import main
+    from qgis.core import QgsVectorLayer
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links",
+                           "MATSim links", "ogr")
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+
+    # una alta registrada (lo que deja «Registrar ediciones de red» con un
+    # feature dibujado)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1",
+                                  "length": "300.0", "capacity": "1800"})
+        assert sc.sync_links_table() == 7
+        sc.conn.commit()
+    finally:
+        sc.close()
+    layer.reload()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert '<link capacity="1800" from="n4" id="l9" length="300.0" to="n1"/>' \
+        in network
+
+    # undo: el link desaparece de la tabla y del journal
+    plugin._undo_network_edits()
+    assert iface.bar.critical == []
+    assert iface.bar.success and "Deshechas" in iface.bar.success[0]
+    layer.reload()
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert "l9" not in sc.docs["network"].links
+        assert sc.journal_report["applied"] == 2  # alta + reversión
+    finally:
+        sc.close()
+
+
 def test_undo_sin_gpkg_de_sesion_da_mensaje_critico():
     from qgis.core import QgsVectorLayer
 

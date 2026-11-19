@@ -51,8 +51,11 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
       «Deshacer/Rehacer ediciones de red» (0.9.0) reversen/reaplican el
       grupo «edit» del journal (`Scenario.undo_group`/`redo_group`, cada
       operación se journaliza así el export la reproduce) y reescriben
-      mk_links. La topología (from/to/id) sigue sin ser editable (ver
-      BACKLOG.md).
+      mk_links. **Altas (0.9.3)**: dibujar nodos/links y «Registrar
+      ediciones de red» los journaliza como creaciones (`Scenario.add_node`
+      /`add_link`); el export añade los tags al XML y el undo de la alta los
+      elimina (export verbatim R0). Renombrar/recablear entidades EXISTENTES
+      sigue sin ser editable (ver BACKLOG.md).
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 

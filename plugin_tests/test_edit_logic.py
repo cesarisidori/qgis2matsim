@@ -141,3 +141,74 @@ def test_layer_gpkg_path_rechaza_otras_fuentes():
     assert edit_logic.layer_gpkg_path("memory:mk_links") is None
     assert edit_logic.layer_gpkg_path("") is None
     assert edit_logic.layer_gpkg_path(None) is None
+
+
+# ------------------------------------------------------------- altas (F5.3)
+
+
+def test_session_table_detecta_las_tablas_de_sesion():
+    assert edit_logic.session_table("/dir/e.gpkg|layername=mk_links") == "mk_links"
+    assert edit_logic.session_table("/dir/e.gpkg|layername=mk_nodes") == "mk_nodes"
+    assert edit_logic.session_table("/dir/links.shp") is None
+    assert edit_logic.session_table("") is None
+
+
+def test_link_create_rows_mapea_columnas_en_orden():
+    entries, rejected = edit_logic.link_create_rows(
+        {1: {"id": "l9", "from_id": "n1", "to_id": "n2", "length": 300.0,
+             "freespeed": 13.9, "capacity": 1800, "permlanes": 1,
+             "modes": "car,pt", "attrs_json": "{}"}},
+        {1: "l9"})
+    assert rejected == []
+    # el orden de LINK_CREATE_COLUMNS fija el orden de los atributos XML
+    assert entries == [{"fid": 1, "link_id": "l9",
+                        "attrs": {"from_id": "n1", "to_id": "n2",
+                                  "length": "300", "freespeed": "13.9",
+                                  "capacity": "1800", "permlanes": "1",
+                                  "modes": "car,pt"}}]
+
+
+def test_link_create_rows_acepta_columnas_opcionales_vacias():
+    entries, rejected = edit_logic.link_create_rows(
+        {1: {"id": "l9", "from_id": "n1", "to_id": "n2", "length": None,
+             "freespeed": "", "capacity": None, "permlanes": None,
+             "modes": None}},
+        {1: "l9"})
+    assert rejected == []
+    assert entries == [{"fid": 1, "link_id": "l9",
+                        "attrs": {"from_id": "n1", "to_id": "n2"}}]
+
+
+def test_link_create_rows_rechaza_vacios_y_numeros_con_motivo():
+    entries, rejected = edit_logic.link_create_rows(
+        {1: {"id": None, "from_id": "n1", "to_id": "n2"},
+         2: {"id": "l9", "from_id": "", "to_id": "n2"},
+         3: {"id": "l9", "from_id": "n1", "to_id": "n2",
+             "capacity": "mucho"}},
+        {1: None, 2: "l9", 3: "l9"})
+    assert entries == []
+    fields = {(r["fid"], r["field"]) for r in rejected}
+    assert (1, "id") in fields and (2, "from_id") in fields \
+        and (3, "capacity") in fields
+    # nada se descarta en silencio
+    assert all(r["reason"] for r in rejected)
+
+
+def test_node_create_rows_mapea_x_y():
+    entries, rejected = edit_logic.node_create_rows(
+        {1: {"id": "n9", "x": 900.0, "y": 200.5, "attrs_json": "{}"}},
+        {1: "n9"})
+    assert rejected == []
+    assert entries == [{"fid": 1, "node_id": "n9",
+                        "attrs": {"x": "900", "y": "200.5"}}]
+
+
+def test_node_create_rows_rechaza_x_y_ausentes_o_invalidas():
+    entries, rejected = edit_logic.node_create_rows(
+        {1: {"id": "n9", "x": None, "y": 2},
+         2: {"id": "n9", "x": "a", "y": 2}},
+        {1: "n9", 2: "n9"})
+    assert entries == []
+    fields = {(r["fid"], r["field"]) for r in rejected}
+    assert (1, "x") in fields and (2, "x") in fields
+    assert all(r["reason"] for r in rejected)

@@ -1,8 +1,8 @@
 # 📝 Borrador — próximos pasos (sesión pendiente de retomar)
 
-Estado (2026-11-19, retomada en otra PC): **0.9.0 en `origin/main`** — el
+Estado (2026-11-19): **0.9.3 en `origin/main`** — el límite de altas del journal quedó resuelto (dibujar nodos/links → «Registrar ediciones de red» → export los añade al XML; undo/redo incluidos). El
 punto 1 original (undo/redo del journal + `permlanes`) quedó entregado en
-0.9.0 y F5.2 está completa. Objetivo de fondo: un «MobilityStudio»
+0.9.0 y F5.2 está completa con altas de red (0.9.3). Objetivo de fondo: un «MobilityStudio»
 dentro de QGIS.
 
 ## Puntos siguientes (por prioridad)

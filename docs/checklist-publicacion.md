@@ -1,4 +1,4 @@
-# Checklist de publicación — QGIS2MATSim 0.9.2
+# Checklist de publicación — QGIS2MATSim 0.9.3
 
 Checklist operativo para subir el plugin al repositorio oficial
 ([plugins.qgis.org](https://plugins.qgis.org/)). El formato de subida es un ZIP
@@ -28,7 +28,7 @@ Campos obligatorios para plugins.qgis.org (todos presentes y no vacíos):
 | `qgisMinimumVersion` | `3.28` |
 | `description` | descripción de una línea (importar/validar/exportar MATSim) |
 | `about` | descripción larga con el motor matsimkit |
-| `version` | `0.9.1` |
+| `version` | `0.9.3` |
 | `author` | `Cesar Sidori` |
 | `email` | `cesarisidori@gmail.com` |
 | `repository` | `https://github.com/cesarisidori/qgis2matsim` |
@@ -63,7 +63,7 @@ del archivo y con `metadata.txt` del árbol.
 Generar y validar (stdlib, sin dependencias):
 
 ```bash
-python scripts/package_plugin.py          # dist/qgis2matsim-0.9.2.zip
+python scripts/package_plugin.py          # dist/qgis2matsim-0.9.3.zip
 ```
 
 - [ ] Estructura: `qgis2matsim/` en la **raíz** del ZIP (requisito del
@@ -96,7 +96,7 @@ python scripts/package_plugin.py          # dist/qgis2matsim-0.9.2.zip
       `qgis2matsim/src/matsimkit/` (con `config_enrich.py`, el post-proceso del
       config del export). El plugin sigue importando `matsimkit` desde el Python
       de QGIS (ver §5).
-- [ ] `--check` termina con `OK ... (42 archivos, versión 0.9.2)`, un único
+- [ ] `--check` termina con `OK ... (42 archivos, versión 0.9.3)`, un único
       `sha256:` y, si existe el sidecar, una línea `sidecar: ... (verificado)`.
 
 ## 5. Requisito externo: matsimkit
@@ -208,5 +208,5 @@ idempotente). Debe imprimir siete líneas `OK` y salir con código 0
 - [ ] Sin secretos (grep vacío).
 - [ ] Repo público y URL de `repository`/`tracker` correctas.
 - [ ] Requisito externo matsimkit documentado.
-- [ ] `dist/qgis2matsim-0.9.2.zip.sha256` generado y verificado; su sha256
+- [ ] `dist/qgis2matsim-0.9.3.zip.sha256` generado y verificado; su sha256
       anotado para la submission.

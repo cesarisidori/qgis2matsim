@@ -349,3 +349,216 @@ def test_edit_session_permlanes_viaja_al_export(tmp_path, fx):
     network = (out / "network.xml").read_text(encoding="utf-8")
     assert 'permlanes="3"' in network
     assert 'id="l2" from="n2" to="n3" length="200.0" freespeed="13.888888888888889" capacity="3600" modes="car,pt" permlanes="1"' in network
+
+
+# -------------------------------------------------------------- altas (F5.3)
+
+def test_add_link_exporta_y_conserva_el_resto(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1",
+                                  "length": "300.0", "freespeed": "10.0",
+                                  "capacity": "1800", "modes": "car,pt"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    # el journal guarda el after con sort_keys: los attrs del <link> nuevo
+    # salen en orden alfabético
+    assert '<link capacity="1800" freespeed="10.0" from="n4" id="l9" ' \
+           'length="300.0" modes="car,pt" to="n1"/>' in network
+    # R2: los demás links quedan intactos
+    assert 'id="l1" from="n1" to="n2" length="200.0" freespeed="13.888888888888889" capacity="3600"' in network
+
+
+def test_add_node_y_add_link_encadenados_con_replay(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_node("n9", {"x": "900.0", "y": "200.5"})
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n9",
+                                  "length": "200.0"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    # una segunda sesión ve el replay de las altas sobre su árbol
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report == {"applied": 2, "deferred": 0}
+        assert sc.docs["network"].nodes["n9"].get("x") == "900.0"
+        assert sc.docs["network"].links["l9"].get("from") == "n4"
+        assert sc.docs["network"].links["l9"].get("to") == "n9"
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert '<node id="n9" x="900.0" y="200.5"/>' in network
+    assert '<link from="n4" id="l9" length="200.0" to="n9"/>' in network
+
+
+def test_undo_group_elimina_la_alta_y_export_vuelve_verbatim(tmp_path, fx):
+    """alta → undo → export: el <link> desaparece y el network vuelve a
+    byte-idéntico al original (R0 verbatim)."""
+    import json
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1",
+                                  "length": "300.0"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report["applied"] == 1
+        result = sc.undo_group("edit")
+        assert result["reverted"] == 1 and result["skipped"] == []
+        # el árbol en vivo quedó sin el link
+        assert "l9" not in sc.docs["network"].links
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+    ej = json.loads((out / "export.json").read_text())
+    assert ej["journal"]["applied"] == 2
+    assert ej["journal"]["ignored"] == []
+    statuses = {e["file"]: e["status"] for e in ej["files"]}
+    assert statuses["network.xml"] == "verbatim"
+
+
+def test_redo_group_recrea_la_alta(tmp_path, fx):
+    import json
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1",
+                                  "length": "300.0"})
+        sc.conn.commit()
+        assert sc.undo_group("edit")["reverted"] == 1
+        result = sc.redo_group("edit")
+        assert result["reapplied"] == 1 and result["skipped"] == []
+        assert sc.docs["network"].links["l9"].get("from") == "n4"
+        assert sc.sync_links_table() == 7
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert '<link from="n4" id="l9" length="300.0" to="n1"/>' in network
+    ej = json.loads((out / "export.json").read_text())
+    assert ej["journal"]["applied"] == 3  # alta + undo + redo
+
+
+def test_add_rechaza_duplicados_extremos_y_numeros(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert not sc.add_link("l1", {"from_id": "n1", "to_id": "n2"})  # duplicado
+        assert not sc.add_link("l9", {"from_id": "nX", "to_id": "n2"})  # from inexistente
+        assert not sc.add_link("l9", {"from_id": "n1", "to_id": "nX"})  # to inexistente
+        assert not sc.add_link("l9", {"from_id": "n1", "to_id": "n2",
+                                      "capacity": "mucho"})  # número inválido
+        assert not sc.add_node("n1", {"x": "1", "y": "2"})  # nodo duplicado
+        assert not sc.add_node("n9", {"y": "2"})  # x ausente
+        assert not sc.add_node("n9", {"x": "a", "y": "2"})  # x no numérica
+        # nada viajó al journal ni al árbol
+        assert "l9" not in sc.docs["network"].links
+        assert "n9" not in sc.docs["network"].nodes
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
+def test_sync_links_table_incluye_la_alta(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1",
+                                  "length": "300.0"})
+        assert sc.sync_links_table() == 7
+        sc.conn.commit()
+        row = sc.conn.execute(
+            "SELECT from_id, to_id FROM mk_links WHERE id='l9'").fetchone()
+        assert row == ("n4", "n1")
+    finally:
+        sc.close()
+
+
+def test_replay_ignora_alta_con_extremos_inexistentes(tmp_path, fx):
+    """Una alta del journal cuyo from/to ya no está se ignora con motivo,
+    nunca aborta el replay."""
+    import json
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n1"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    # se apunta manualmente una alta contra un nodo que no existe
+    conn = open_gpkg(gpkg)
+    from matsimkit.storage import journal_append
+    journal_append(conn, "edit", "link", "l8",
+                   None, {"id": "l8", "from": "nX", "to": "n1"})
+    conn.commit()
+    conn.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report["applied"] == 1
+        assert "l8" not in sc.docs["network"].links
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    ej = json.loads((out / "export.json").read_text())
+    reasons = {i["entity_id"]: i["reason"] for i in ej["journal"]["ignored"]}
+    assert reasons["l8"] == "nodo from/to inexistente"
+
+
+def test_reglas_net_sin_errores_con_la_alta(tmp_path, fx):
+    """El escenario con la alta aplicada no agrega errores NET (ids conectados)."""
+    from matsimkit.validation import ValidationCtx, run_rules
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_node("n9", {"x": "900.0", "y": "200.5"})
+        assert sc.add_link("l9", {"from_id": "n4", "to_id": "n9",
+                                  "length": "200.0"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.load(str(fx / "scenario_min"), crs="EPSG:2154", journal=gpkg)
+    try:
+        assert "l9" in sc.docs["network"].links
+        findings = run_rules(ValidationCtx(sc))
+        errs = [f for f in findings
+                if f.rule_id.startswith("NET") and f.severity == "error"
+                and not f.waived]
+        assert errs == [], f"la alta no debió agregar errores NET: {errs}"
+    finally:
+        sc.close()

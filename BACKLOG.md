@@ -62,10 +62,12 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 ## Edición de red (F5.2)
 
-- **Topología no editable**: `id`/`from`/`to` se rechazan (el journal
-  localiza entidades por id; renombrar o recablear en sitio no tiene
-  semántica de replay). Un editor de topología real necesita entradas
-  delete/add en el journal.
+- **Topología de entidades EXISTENTES no editable**: `id`/`from`/`to` se
+  rechazan al editar (el journal localiza entidades por id; renombrar o
+  recablear en sitio no tiene semántica de replay). Las ALTAS sí están
+  soportadas desde 0.9.3 (`Scenario.add_node`/`add_link`, creación y
+  borrado-via-undo en el journal); borrar entidades PREEXISTENTES y
+  recablear links existentes siguen pendientes (delete explícito).
 - Undo/redo del journal y la columna `permlanes` quedaron entregados en
   0.9.0 (`Scenario.undo_group`/`redo_group`/`sync_links_table`, acciones
   «Deshacer/Rehacer ediciones de red»); reimportar un escenario es necesario
