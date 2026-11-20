@@ -54,8 +54,16 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
       mk_links. **Altas (0.9.3)**: dibujar nodos/links y «Registrar
       ediciones de red» los journaliza como creaciones (`Scenario.add_node`
       /`add_link`); el export añade los tags al XML y el undo de la alta los
-      elimina (export verbatim R0). Renombrar/recablear entidades EXISTENTES
-      sigue sin ser editable (ver BACKLOG.md).
+      elimina (export verbatim R0). **Autollenado (0.9.4)**: al dibujar, el
+      formulario llega precargado — id consecutivo libre, length de la
+      geometría, x/y del nodo, from_id/to_id del nodo más cercano a cada
+      extremo (1 m) — editable y sin pisar lo que el usuario escribe.
+      **Corte de link (F5.4, 0.9.5)**: «Dividir link en un punto» parte un
+      link existente en dos mitades sobre un nodo nuevo (o interior
+      existente), journalizado atómicamente (borrado + altas en el grupo
+      «edit»), con undo byte-identical, `sync_nodes_table` y aviso de
+      entradas de replay ignoradas. Renombrar/recablear entidades
+      EXISTENTES sigue sin ser editable (ver BACKLOG.md).
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 

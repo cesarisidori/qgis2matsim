@@ -11,9 +11,10 @@ from qgis.core import (QgsDefaultValue, QgsFeatureRequest,
                        QgsFieldConstraints, QgsProject, QgsVectorLayer)
 from qgis.PyQt.QtCore import QObject
 
-from .edit_logic import (LINK_DEFAULTS, MANDATORY_FIELDS,
-                         format_commit_blockers, mandatory_nulls,
-                         next_numeric_id)
+from .edit_logic import (EDITABLE_LINK_ATTRS, LINK_DEFAULTS,
+                         MANDATORY_FIELDS, NODE_DEFAULTS,
+                         endpoint_node_expression, format_commit_blockers,
+                         mandatory_nulls, next_id_expression, next_numeric_id)
 
 # Títulos legibles para las tablas espaciales de matsimkit (esquema C3).
 LAYER_TITLES = {
@@ -80,54 +81,226 @@ def _layer_table(layer) -> str | None:
     return None
 
 
-def _session_autoid(layer, fid):
-    """Slot de `featureAdded`: completa el ``id`` NULL con el siguiente libre.
+def _blank(value):
+    """NULL QGIS o cadena vacía → ``True`` (campo sin llenar por el usuario)."""
+    value = _pythonize(value)
+    return value is None or str(value).strip() == ""
 
-    Ids numéricos existentes definen el máximo; ids con texto se ignoran.
-    Se llama en el hilo GUI (señal del buffer de edición).
+
+def _meter_tolerance(layer):
+    """1 m expresado en las unidades de la capa (tolerancia de snapping).
+
+    Con CRS proyectado es 1.0 (unidades = metros); con CRS geográfico el
+    factor metros→grados (≈9e-6). Si el CRS no declara unidades, 0.01.
+    """
+    try:
+        from qgis.core import Qgis, QgsUnitTypes
+        factor = QgsUnitTypes.fromUnitToUnitFactor(
+            Qgis.DistanceUnit.Meters, layer.crs().mapUnits())
+        if factor and factor > 0:
+            return factor
+    except Exception:  # noqa: BLE001 - CRS raro: tolerancia conservadora
+        pass
+    return 0.01
+
+
+def _sibling_session_layer(layer, table):
+    """Capa de sesión `table` del MISMO dataset, o ``None``.
+
+    Las capas OGR se emparejan por ruta del dataset normalizada; las de
+    memoria (tests, plantillas) por título («MATSim nodes»/«MATSim links»).
+    """
+    source = layer.source() or ""
+    path = _normalized(_dataset_path(source)) if "|layername=" in source else None
+    for other in QgsProject.instance().mapLayers().values():
+        if other is layer:
+            continue
+        if _layer_table(other) != table:
+            continue
+        other_path = _normalized(_dataset_path(other.source() or "")) \
+            if "|layername=" in (other.source() or "") else None
+        if path is not None and other_path is not None:
+            if other_path == path:
+                return other
+        elif path is None and other_path is None:
+            return other  # dos memory layers del mismo título (tests)
+    return None
+
+
+def _link_endpoint_defaults(links_layer, nodes_layer):
+    """Defaults de ``from_id``/``to_id`` apuntando a `nodes_layer`."""
+    tolerance = _meter_tolerance(links_layer)
+    return {"from_id": endpoint_node_expression(nodes_layer.id(),
+                                                 "start_point", tolerance),
+            "to_id": endpoint_node_expression(nodes_layer.id(),
+                                               "end_point", tolerance)}
+
+
+def _patch_sibling_links_defaults(nodes_layer):
+    """Completa from/to de los ``mk_links`` del dataset cuando llegan tarde.
+
+    El import añade las capas en orden de tabla: ``mk_links`` se configura
+    ANTES de que exista ``mk_nodes`` en el proyecto y sus defaults de
+    extremos quedan sin armar. Aquí se corrigen al configurar la capa de
+    nodos, sea desde el import, el reimport (Reemplazar) o la reapertura
+    del proyecto. Idempotente: un links que ya tiene el default no se toca
+    (respeta una versión que apunte a otra capa de nodos).
+    """
+    for links in QgsProject.instance().mapLayers().values():
+        if links is nodes_layer or _layer_table(links) != "mk_links":
+            continue
+        source = links.source() or ""
+        nodes_source = nodes_layer.source() or ""
+        links_path = (_normalized(_dataset_path(source))
+                      if "|layername=" in source else None)
+        nodes_path = (_normalized(_dataset_path(nodes_source))
+                      if "|layername=" in nodes_source else None)
+        if (links_path, nodes_path) != (None, None) \
+                and links_path != nodes_path:
+            continue  # datasets distintos: no es su hermano
+        fields = links.fields()
+        index = fields.indexOf("from_id")
+        if index < 0:
+            continue
+        current = fields.at(index).defaultValueDefinition().expression()
+        if "geometry(@parent)" in current:
+            continue  # ya armado
+        for name, value in _link_endpoint_defaults(links, nodes_layer).items():
+            index = fields.indexOf(name)
+            if index >= 0:
+                links.setDefaultValueDefinition(
+                    index, QgsDefaultValue(value, False))
+
+
+def _nearest_node_id(nodes_layer, point, tolerance):
+    """Id del nodo más cercano a ``point`` (QgsPointXY) dentro de tolerance.
+
+    ``None`` si no hay nodo cerca (el extremo queda a mano del usuario).
+    Incluye nodos sin confirmar del buffer (recién dibujados).
+    """
+    point_geom = None
+    best = best_distance = None
+    for node in nodes_layer.getFeatures():
+        geom = node.geometry()
+        if geom.isEmpty():
+            continue
+        if point_geom is None:
+            from qgis.core import QgsGeometry, QgsPointXY
+            point_geom = QgsGeometry.fromPointXY(point)
+        distance = point_geom.distance(geom)
+        if distance <= tolerance and (best_distance is None
+                                      or distance < best_distance):
+            best, best_distance = node, distance
+    return None if best is None else _pythonize(best["id"])
+
+
+def _session_autofill(layer, fid):
+    """Slot de `featureAdded`: completa los campos vacíos del feature nuevo.
+
+    - ``id`` (nodos y links): siguiente número libre; ids numéricos
+      existentes definen el máximo, los de texto se ignoran.
+    - ``x``/``y`` (nodos): coordenadas de la geometría dibujada (unidades
+      de la capa, las mismas con las que el export materializa el <node>).
+    - ``length`` (links): longitud planar de la geometría dibujada.
+    - ``from_id``/``to_id`` (links): id del nodo más cercano a cada extremo
+      dentro de 1 m; sin nodo cerca quedan NULL para llenar a mano.
+
+    Solo completa campos VACÍOS: lo que el usuario escribió en la forma
+    gana. Se llama en el hilo GUI (señal del buffer de edición).
     """
     try:
         feature = layer.getFeature(fid)
-        if not feature.isValid() or feature.fields().indexOf("id") < 0:
+        if not feature.isValid():
             return
-        current = _pythonize(feature["id"])
-        if current is not None and str(current) != "":
+        fields = layer.fields()
+        if fields.indexOf("id") < 0:
             return
-        # Escaneo ligero: sin geometría y solo el campo id (dibujar N links
-        # hace N escaneos; sin el subset sería la capa completa por feature).
-        request = QgsFeatureRequest()
-        request.setFlags(QgsFeatureRequest.NoGeometry)
-        request.setSubsetOfAttributes(["id"], layer.fields())
-        existing = []
-        for other in layer.getFeatures(request):
-            if other.id() != fid:
-                existing.append(_pythonize(other["id"]))
-        layer.changeAttributeValue(fid, feature.fields().indexOf("id"),
-                                   next_numeric_id(existing))
+        if _blank(feature["id"]):
+            # Escaneo ligero: sin geometría y solo el campo id (dibujar N
+            # links hace N escaneos; sin el subset sería la capa completa).
+            request = QgsFeatureRequest()
+            request.setFlags(QgsFeatureRequest.NoGeometry)
+            request.setSubsetOfAttributes(["id"], fields)
+            existing = []
+            for other in layer.getFeatures(request):
+                if other.id() != fid:
+                    existing.append(_pythonize(other["id"]))
+            layer.changeAttributeValue(fid, fields.indexOf("id"),
+                                       next_numeric_id(existing))
+        table = _layer_table(layer)
+        geometry = feature.geometry()
+        if geometry is None or geometry.isEmpty():
+            return
+        if table == "mk_nodes":
+            point = geometry.constGet()
+            if not hasattr(point, "x"):
+                return
+            for name, value in (("x", point.x()), ("y", point.y())):
+                index = fields.indexOf(name)
+                if index >= 0 and _blank(feature[name]):
+                    layer.changeAttributeValue(fid, index, value)
+            return
+        if table != "mk_links":
+            return
+        index = fields.indexOf("length")
+        if index >= 0 and _blank(feature["length"]):
+            layer.changeAttributeValue(fid, index, geometry.length())
+        nodes = _sibling_session_layer(layer, "mk_nodes")
+        if nodes is None:
+            return
+        curve = geometry.constGet()
+        if not hasattr(curve, "startPoint"):
+            return
+        from qgis.core import QgsPointXY
+        tolerance = _meter_tolerance(layer)
+        for name, point in (("from_id", curve.startPoint()),
+                            ("to_id", curve.endPoint())):
+            index = fields.indexOf(name)
+            if index < 0 or not _blank(feature[name]):
+                continue
+            node_id = _nearest_node_id(
+                nodes, QgsPointXY(point.x(), point.y()), tolerance)
+            if node_id is not None:
+                layer.changeAttributeValue(fid, index, node_id)
     except Exception as exc:  # noqa: BLE001 - un slot no puede tirar a QGIS
         from qgis.core import Qgis, QgsMessageLog
-        QgsMessageLog.logMessage(f"autoid falló: {exc}", "QGIS2MATSim",
+        QgsMessageLog.logMessage(f"autofill falló: {exc}", "QGIS2MATSim",
                                  Qgis.Warning)
 
 
 def _session_commit_guard(layer):
-    """Slot de `beforeCommitChanges`: avisa de obligatorios NULL al guardar.
+    """Slot de `beforeCommitChanges`: avisa al guardar directo.
 
     El veto nativo del commit (`QgsVectorLayer.setAllowCommit`) NO está
-    expuesto en los bindings de PyQGIS 3.44, así que este guardia AVISA con la
-    lista de filas inválidas; la red MATSim queda protegida igualmente porque
-    «Registrar ediciones de red» rechaza las ediciones con id ilegible y el
-    XML se genera desde el journal, no desde la tabla.
+    expuesto en los bindings de PyQGIS 3.44, así que este guardia AVISA y no
+    veta. Dos avisos:
+
+    - obligatorios NULL en las filas que se guardan;
+    - guardado directo (0.9.4): el buffer trae altas o ediciones de links
+      registrables y NO es el commit del propio «Registrar ediciones de
+      red» — es el «Guardar» de QGIS, que escribe la tabla SIN pasar por el
+      journal, y el export NO incluiría esos cambios.
     """
     try:
         blockers = []
+        direct_added = direct_changed = 0
         buffer = layer.editBuffer()
         if buffer is not None:
+            table = _layer_table(layer)
             for fid, feature in buffer.addedFeatures().items():
+                direct_added += 1
                 missing = mandatory_nulls(_python_attrs(feature))
                 if missing:
                     blockers.append({"fid": fid, "fields": missing})
-            for fid, changes in buffer.changedAttributeValues().items():
+            changed = buffer.changedAttributeValues()
+            editable = set()
+            if table == "mk_links":
+                fields = layer.fields()
+                editable = {fields.indexOf(name)
+                            for name in EDITABLE_LINK_ATTRS}
+            for fid, changes in changed.items():
+                if any(index in editable for index in changes):
+                    direct_changed += 1
                 feature = layer.getFeature(fid)
                 if not feature.isValid():
                     continue
@@ -150,18 +323,69 @@ def _session_commit_guard(layer):
                        "tabla; «Registrar ediciones de red» rechazará los "
                        "cambios con id ilegible.")
             QgsMessageLog.logMessage(message, "QGIS2MATSim", Qgis.Critical)
-            iface = None
-            try:
-                from qgis.utils import iface as iface
-            except Exception:  # noqa: BLE001 - sin GUI (tests) no hay barra
-                iface = None
+            iface = _message_bar()
             if iface is not None:
                 iface.messageBar().pushCritical("QGIS2MATSim", message)
+        if (direct_added or direct_changed) and not _JOURNAL_COMMIT["active"]:
+            from qgis.core import Qgis, QgsMessageLog
+            message = (f"Guardado directo en «{layer.name()}»: "
+                       f"{direct_added} alta(s) y {direct_changed} cambio(s) "
+                       "de red quedan en la tabla SIN pasar por «Registrar "
+                       "ediciones de red» — el journal no los vio y el "
+                       "export NO los incluirá. Para que lleguen al XML: "
+                       "borra esos features, redibuja/corrige y usa "
+                       "«Registrar ediciones de red».")
+            QgsMessageLog.logMessage(message, "QGIS2MATSim", Qgis.Warning)
+            iface = _message_bar()
+            if iface is not None:
+                iface.messageBar().pushWarning("QGIS2MATSim", message)
     except Exception as exc:  # noqa: BLE001 - un slot no puede tirar a QGIS
         from qgis.core import Qgis, QgsMessageLog
         QgsMessageLog.logMessage(f"guardia de commit falló: {exc}",
                                  "QGIS2MATSim", Qgis.Warning)
 
+
+_JOURNAL_COMMIT = {"active": False}
+
+
+def set_journal_commit(active: bool):
+    """Marca (des)activa el commit del handler «Registrar ediciones de red».
+
+    `beforeCommitChanges` del propio handler dispararía el aviso de guardado
+    directo; con la marca puesta, el guardia sabe que ese commit SÍ pasa por
+    el journal.
+    """
+    _JOURNAL_COMMIT["active"] = bool(active)
+
+
+def _message_bar():
+    """`iface` de QGIS si hay GUI (tests headless: None)."""
+    try:
+        from qgis.utils import iface
+        return iface
+    except Exception:  # noqa: BLE001 - sin GUI (tests) no hay barra
+        return None
+
+def pending_node_altas(links_layer):
+    """Ids de nodos dibujados SIN confirmar en la capa «MATSim nodes» hermana.
+
+    Vacío si no hay hermana, no está en edición o no trae altas. Sirve para
+    que «Registrar ediciones de red» sobre links pueda explicar que los
+    extremos faltantes están dibujados pero aún sin registrar (el alta de un
+    link exige que sus nodos ya estén en el journal).
+    """
+    nodes = _sibling_session_layer(links_layer, "mk_nodes")
+    if nodes is None:
+        return set()
+    buffer = nodes.editBuffer()
+    if buffer is None:
+        return set()
+    ids = set()
+    for feature in buffer.addedFeatures().values():
+        value = _pythonize(feature["id"])
+        if value is not None and str(value) != "":
+            ids.add(str(value))
+    return ids
 
 def configure_session_editing(layer) -> bool:
     """Configura la capa de sesión para crear nodos/links dibujando (0.9.1).
@@ -169,10 +393,20 @@ def configure_session_editing(layer) -> bool:
     - valores por defecto de «MATSim links»: ``modes='car'``,
       ``capacity=3600``, ``freespeed=13.89``, ``permlanes=1`` (solo al crear:
       sin `applyOnUpdate`, que pisaría ediciones del usuario);
+    - autollenado al crear (0.9.4): ``length=$length`` (longitud dibujada),
+      ``id`` = siguiente número libre y, si la capa «MATSim nodes» está en el
+      proyecto, ``from_id``/``to_id`` = id del nodo más cercano a cada
+      extremo dentro de 1 m; la forma de digitalización trae los valores
+      precargados (editables) y satisfacen las restricciones NotNull. Si
+      ``mk_nodes`` llega DESPUÉS al proyecto (el import añade las tablas en
+      orden), configurar la capa de nodos completa los defaults del hermano
+      links (`_patch_sibling_links_defaults`) — el orden de carga jamás
+      deja los extremos sin autodetectar;
     - restricciones NotNull duras de los campos obligatorios: el formulario
       de digitalización no acepta el feature hasta llenarlos;
-    - autoid: `featureAdded` completa el ``id`` NULL con el siguiente número
-      libre de la capa;
+    - autofill: `featureAdded` completa los campos VACÍOS del feature nuevo
+      (id consecutivo, length de la geometría, extremos por nodo cercano) —
+      cubre la creación sin formulario y es la vía si el default no evaluó;
     - guardia de `beforeCommitChanges`: avisa de filas con obligatorios NULL
       al guardar.
 
@@ -191,21 +425,38 @@ def configure_session_editing(layer) -> bool:
     if key in _SESSION_CONFIGURED and layer.id() in _SESSION_SLOTS:
         return False
     fields = layer.fields()
+    defaults: dict[str, str] = {}
     if table == "mk_links":
-        for name, value in LINK_DEFAULTS.items():
-            index = fields.indexOf(name)
-            if index >= 0:
-                layer.setDefaultValueDefinition(index, QgsDefaultValue(value, False))
+        defaults = dict(LINK_DEFAULTS)
+        defaults["length"] = "$length"
+        defaults["id"] = next_id_expression(layer.id())
+        nodes = _sibling_session_layer(layer, "mk_nodes")
+        if nodes is not None:
+            defaults.update(_link_endpoint_defaults(layer, nodes))
+        # sin nodos todavía NO se avisa: el import añade mk_nodes después y
+        # su propio configure completa estos defaults (patch del hermano);
+        # add_gpkg_layers avisa al final si el GPKG no trae mk_nodes.
+    else:
+        defaults["id"] = next_id_expression(layer.id())
+        defaults.update(NODE_DEFAULTS)  # x/y de la geometría ($x/$y)
+    for name, value in defaults.items():
+        index = fields.indexOf(name)
+        if index >= 0:
+            layer.setDefaultValueDefinition(index, QgsDefaultValue(value, False))
     for name in MANDATORY_FIELDS.get(table, ()):
         index = fields.indexOf(name)
         if index >= 0:
             layer.setFieldConstraint(index, QgsFieldConstraints.ConstraintNotNull,
                                      QgsFieldConstraints.ConstraintStrengthHard)
     slots = _SessionSlots(layer, table)
-    layer.featureAdded.connect(slots.autoid)
+    layer.featureAdded.connect(slots.autofill)
     layer.beforeCommitChanges.connect(slots.commit_guard)
     _SESSION_SLOTS[layer.id()] = slots
     _SESSION_CONFIGURED.add(key)
+    if table == "mk_nodes":
+        # llegó (o se recargó) la capa de nodos: arma los extremos de los
+        # links del mismo dataset que se configuraron antes sin ella.
+        _patch_sibling_links_defaults(layer)
     return True
 
 
@@ -217,8 +468,8 @@ class _SessionSlots(QObject):
         self._layer = layer
         self.table = table
 
-    def autoid(self, fid):
-        _session_autoid(self._layer, fid)
+    def autofill(self, fid):
+        _session_autofill(self._layer, fid)
 
     def commit_guard(self):
         _session_commit_guard(self._layer)
@@ -285,4 +536,24 @@ def add_gpkg_layers(gpkg_path, layer_names):
         project.addMapLayer(layer)
         configure_session_editing(layer)
         loaded.append(name)
+    # mk_links sin extremos armados tras cargar todo: el dataset no trajo
+    # mk_nodes (o no se pudo abrir) — sin nodos no hay from/to que detectar.
+    for layer in project.mapLayers().values():
+        if not isinstance(layer, QgsVectorLayer) \
+                or _layer_table(layer) != "mk_links":
+            continue
+        if _normalized(_dataset_path(layer.source())) != _normalized(gpkg_path):
+            continue
+        index = layer.fields().indexOf("from_id")
+        current = (layer.fields().at(index).defaultValueDefinition()
+                   .expression() if index >= 0 else "")
+        if "geometry(@parent)" in current:
+            continue
+        from qgis.core import Qgis, QgsMessageLog
+        QgsMessageLog.logMessage(
+            "El GPKG no trae una capa «MATSim nodes» utilizable: "
+            "from_id/to_id de los links nuevos quedan a mano (el resto "
+            "del autollenado funciona igual).",
+            "QGIS2MATSim", Qgis.Warning)
+        break
     return loaded, missing

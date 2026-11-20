@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -19,8 +20,8 @@ from typing import Any, Iterable
 
 from . import config_enrich, storage
 from .io import classify_root, discover_scenario, file_base_name, load_file
-from .io.readers import (config_rows, facilities_rows, network_rows, population_rows,
-                         population_rows_stream, transit_rows)
+from .io.readers import (_coord, config_rows, facilities_rows, network_rows,
+                         population_rows, population_rows_stream, transit_rows)
 from .io.writers import write_doc
 from .compress import CompressUnavailable, detect_kind
 from .io.xmlmini import MNode, ParseError, parse_header, serialize_doc
@@ -140,6 +141,17 @@ class Scenario:
         self.gpkg_path: str | None = None
         self.conn: sqlite3.Connection | None = None
         self.journal_report: dict | None = None  # {"applied": n, "ignored": [...]}
+        #: Entidades desregistradas por un borrado del journal, por
+        #: ``(entity_type, entity_id)``: ``(contenedor, índice, MNode)``. Una
+        #: recreación con el MISMO id la consume y la reinserta en su posición
+        #: y con su orden de attrs originales: el journal serializa con
+        #: sort_keys y recrear desde ese dict rompería la identidad byte a byte
+        #: del XML tras undo. La garantía es LIFO (el undo revierte en orden
+        #: inverso); `_add_entity` también la consume, de modo que
+        #: delete+add del mismo id deja el árbol vivo idéntico al replay. Las
+        #: entradas nunca recreadas quedan en la caché, acotadas por los
+        #: borrados de la sesión.
+        self._removed_entities: dict[tuple[str, str], tuple[MNode, int, MNode]] = {}
         #: True si la población se materializó en streaming (sin árbol).
         self.streamed_population = False
 
@@ -286,9 +298,11 @@ class Scenario:
         no están cargados): nada se pierde, siguen en el journal y el export
         las reaplica con el escenario completo.
 
-        `journal_report` queda como ``{"applied": n, "deferred": m}``, donde
-        ``deferred`` cuenta las entradas de otros formatos que esta sesión no
-        tocó (no son errores).
+        `journal_report` queda como ``{"applied": n, "deferred": m,
+        "ignored": [...]}``: ``deferred`` cuenta las entradas de otros
+        formatos que esta sesión no tocó (no son errores) e ``ignored`` las de
+        red que no se pudieron reaplicar (entidad/extremos inexistentes, JSON
+        roto) con su motivo, para que el handler avise de la desincronización.
 
         Raises:
             FileNotFoundError: el GPKG no existe.
@@ -311,7 +325,13 @@ class Scenario:
                     f"el GPKG '{gpkg}' no registra ningún archivo network con "
                     "ruta existente (¿se movió el escenario desde "
                     f"'{src or '?'}'?): reimporta el escenario y reintenta.")
-            meta = ScenarioMeta()
+            meta = ScenarioMeta(crs=storage.get_meta(conn, "scenario:crs") or None)
+            # El CRS confirmado viaja en el GPKG: sin él `sync_links_table` y
+            # `sync_nodes_table` escribirían geom NULL y las capas perderían
+            # sus trazados tras undo/redo o un corte (F5.4).
+            meta.crs_confirmed = bool(
+                meta.crs
+                and storage.get_meta(conn, "scenario:crs_confirmed") == "True")
             sc = cls(src, meta)
             for path in paths:
                 try:
@@ -334,6 +354,7 @@ class Scenario:
         # (person/facility/transitLine/module) queda para el export.
         applied = 0
         deferred = 0
+        ignored: list[dict] = []
         for entry in storage.journal_read(conn):
             if _JOURNAL_FORMATS.get(entry["entity_type"]) != "network":
                 deferred += 1
@@ -344,7 +365,16 @@ class Scenario:
                 reason = f"error al reaplicar: {exc}"
             if reason is None:
                 applied += 1
-        sc.journal_report = {"applied": applied, "deferred": deferred}
+            else:
+                ignored.append({"gid": entry["gid"],
+                                "entity_type": entry["entity_type"],
+                                "entity_id": entry["entity_id"],
+                                "reason": reason})
+        # `ignored` viaja al handler: una entrada descartada deja el GPKG
+        # desincronizado del journal y el usuario debe saberlo, no reportarlo
+        # como un split «a medias» sin motivo.
+        sc.journal_report = {"applied": applied, "deferred": deferred,
+                             "ignored": ignored}
         return sc
 
     def _try_stream_population(self, path: str,
@@ -730,7 +760,13 @@ class Scenario:
 
     def _add_entity(self, etype: str, entity_id: str, attrs: dict,
                     group_id: str) -> bool:
-        """Alta común de nodo/link: valida, muta el árbol y journaliza."""
+        """Alta común de nodo/link: valida, muta el árbol y journaliza.
+
+        Si el id lo dejó libre un borrado de ESTA sesión, consume el stash y
+        reinserta en su posición/orden originales (mismo camino que el replay):
+        delete+add del mismo id deja el árbol vivo idéntico al replay desde
+        cero, requisito para que el export directo y el del CLI coincidan.
+        """
         doc = self.docs.get("network")
         if doc is None:
             return False
@@ -756,8 +792,13 @@ class Scenario:
             if column == "id" or value is None:
                 continue
             xml_attrs[_CREATE_ATTR_MAP.get(column, column)] = str(value)
-        registry[entity_id] = Entity(_append_entity(container, etype, xml_attrs),
-                                     entity_id)
+        # Un delete_link + add_link del MISMO id en la misma sesión debe dejar
+        # el árbol vivo igual que el replay desde cero: ambas vías consumen el
+        # stash y reinsertan en la posición/orden originales (no al final).
+        stash = self._removed_entities.pop((etype, entity_id), None)
+        node = (_restore_entity(stash, etype, xml_attrs) if stash is not None
+                else _append_entity(container, etype, xml_attrs))
+        registry[entity_id] = Entity(node, entity_id)
         doc.info.edited = True
         if self.conn is not None:
             with storage.transactional(self.conn):
@@ -765,6 +806,150 @@ class Scenario:
                                        None, dict(xml_attrs))
                 storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
         return True
+
+    # ------------------------------------------------- bajas y cortes (F5.4)
+
+    def delete_link(self, entity_id: str, group_id: str = "edit") -> bool:
+        """Baja de un ``<link>`` PREEXISTENTE vía journal (F5.4).
+
+        Devuelve ``False`` (sin escribir nada) si el link no existe. Si existe,
+        journaliza el BORRADO (``before=attrs actuales``, ``after=None``) y
+        quita la entidad del árbol vivo en la MISMA transacción, así que el
+        undo del grupo la recrea con sus attrs y el replay del export la
+        aplica igual. Es la pieza que faltaba para editar topología: hasta
+        0.9.3 solo se journalizaban altas.
+
+        La baja conserva la POSICIÓN del nodo en el contenedor (ver
+        `_replay_delete`): recrear el link al final cambiaría el orden del XML
+        y el undo dejaría de ser byte-idéntico.
+        """
+        doc = self.docs.get("network")
+        if not (isinstance(doc, TypedDoc) and doc.format == "network"):
+            return False
+        entity = doc.links.get(entity_id)
+        if entity is None:
+            return False
+        before = dict(entity.node.attrs)
+        with storage.transactional(self.conn) if self.conn else _null_ctx():
+            if self.conn is not None:
+                storage.journal_append(self.conn, group_id, "link", entity_id,
+                                       before, None)
+                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+            reason = self._replay_delete("link", entity_id)
+        if reason is not None:  # imposible tras comprobar que existe
+            raise RuntimeError(f"no se pudo borrar '{entity_id}': {reason}")
+        return True
+
+    def split_link(self, link_id: str, node_id: str, x, y, second_id: str,
+                   length_first, length_second, group_id: str = "edit",
+                   create_node: bool = True) -> dict:
+        """Divide un link en dos mitades alrededor de un nodo (F5.4).
+
+        El link original se BORRA y se recrean dos mitades: la mitad-1
+        conserva el id y el extremo ``from`` originales; la mitad-2 toma
+        ``second_id`` y el extremo ``to`` original; ambas heredan el resto de
+        attrs (freespeed/capacity/modes/permlanes). Las longitudes se reparten
+        sobre el punto de corte que calcula el plugin (proporción sobre la
+        longitud DECLARADA, no la geométrica).
+
+        ``create_node=True`` da de alta ``<node id=node_id x=... y=...>``;
+        ``create_node=False`` REUSA un nodo existente (corte pegado a un
+        extremo o a una intersección ya modelada).
+
+        Valida todo ANTES de escribir: link inexistente, ids de nodo/mitad
+        ocupados, coordenadas o longitudes no numéricas/≤ 0 lanzan
+        ``ValueError`` con el motivo, y el journal/árbol quedan intactos. La
+        ejecución journaliza (en una sola transacción, en este orden) el
+        borrado, el alta del nodo y las altas de ambas mitades, y muta el
+        árbol vivo en el MISMO orden. Devuelve ``{"node_id", "first_id",
+        "second_id"}``.
+        """
+        doc = self.docs.get("network")
+        if not (isinstance(doc, TypedDoc) and doc.format == "network"):
+            raise ValueError(
+                "la sesión no tiene la red cargada: el corte requiere "
+                "Scenario.edit_session sobre un GPKG de sesión.")
+        if link_id not in doc.links:
+            raise ValueError(
+                f"el link '{link_id}' no existe en la red; no hay nada que dividir.")
+
+        self._split_number(x, "la coordenada x")
+        self._split_number(y, "la coordenada y")
+        first = self._split_number(length_first, "la longitud de la mitad 1")
+        second = self._split_number(length_second, "la longitud de la mitad 2")
+        if first <= 0 or second <= 0:
+            raise ValueError(
+                "las longitudes de ambas mitades deben ser > 0: el punto de "
+                "corte cayó sobre un extremo del link; elige un punto interno.")
+        if create_node:
+            if node_id in doc.nodes:
+                raise ValueError(
+                    f"el nodo '{node_id}' ya existe en la red; elige otro id o "
+                    "reutiliza ese nodo (create_node=False).")
+        elif node_id not in doc.nodes:
+            raise ValueError(
+                f"create_node=False exige que el nodo '{node_id}' exista en la red.")
+        if second_id in doc.links:
+            raise ValueError(
+                f"el id '{second_id}' de la segunda mitad ya existe en la red.")
+
+        entity = doc.links[link_id]
+        attrs = dict(entity.node.attrs)
+        if not attrs.get("from") or not attrs.get("to"):
+            raise ValueError(
+                f"el link '{link_id}' no declara from/to; no se puede dividir.")
+        if not create_node and node_id in (attrs.get("from"), attrs.get("to")):
+            raise ValueError(
+                f"el nodo de corte '{node_id}' es un extremo del link "
+                f"'{link_id}': produciría un self-loop (from==to) o una mitad "
+                "de longitud 0. Elige un punto INTERIOR del trazado.")
+        first_attrs = dict(attrs)
+        first_attrs["id"] = str(link_id)
+        first_attrs["to"] = str(node_id)
+        first_attrs["length"] = str(length_first)
+        second_attrs = dict(attrs)
+        second_attrs["id"] = str(second_id)
+        second_attrs["from"] = str(node_id)
+        second_attrs["length"] = str(length_second)
+        node_attrs = {"id": str(node_id), "x": str(x), "y": str(y)}
+
+        entries: list[tuple[str, str, dict | None, dict | None]] = [
+            ("link", link_id, attrs, None),
+        ]
+        if create_node:
+            entries.append(("node", node_id, None, node_attrs))
+        entries.append(("link", link_id, None, first_attrs))
+        entries.append(("link", str(second_id), None, second_attrs))
+
+        with storage.transactional(self.conn) if self.conn else _null_ctx():
+            # árbol primero (mismo orden que el journal); la validación previa
+            # garantiza que ninguna reaplicación rebote.
+            for etype, eid, before, after in entries:
+                reason = (self._replay_delete(etype, eid) if after is None
+                          else self._replay_entry(
+                              {"entity_type": etype, "entity_id": eid,
+                               "before": before, "after": after}))
+                if reason is not None:
+                    raise RuntimeError(
+                        f"no se pudo aplicar el corte en el árbol ({eid}): {reason}")
+            if self.conn is not None:
+                for etype, eid, before, after in entries:
+                    storage.journal_append(self.conn, group_id, etype, eid,
+                                           before, after)
+                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+        return {"node_id": str(node_id), "first_id": str(link_id),
+                "second_id": str(second_id)}
+
+    @staticmethod
+    def _split_number(value, label: str) -> float:
+        """Coordenada/longitud del corte como float finito, o ValueError."""
+        try:
+            number = float(str(value))
+        except (TypeError, ValueError):
+            raise ValueError(f"{label} '{value}' no es un número.") from None
+        if not math.isfinite(number):
+            raise ValueError(f"{label} '{value}' no es un número finito.")
+        return number
 
     # ------------------------------------------------------- undo / redo
 
@@ -898,12 +1083,76 @@ class Scenario:
                 a = net.nodes.get(row["from_id"])
                 b = net.nodes.get(row["to_id"])
                 if a and b:
-                    coords = [(float(a.node.get("x", 0)), float(a.node.get("y", 0))),
-                              (float(b.node.get("x", 0)), float(b.node.get("y", 0)))]
+                    # Misma convención que el import (`readers._coord`): una
+                    # coordenada basura da NaN y la fila se escribe igual, en
+                    # vez de reventar el sync y dejar el journal a medias.
+                    coords = [(_coord(a.node.get("x")), _coord(a.node.get("y"))),
+                              (_coord(b.node.get("x")), _coord(b.node.get("y")))]
             geom = storage.line_blob(coords, srs_id) if coords else None
             storage.insert_feature(self.conn, "mk_links", row["id"], row, geom)
             count += 1
         return count
+
+    def sync_nodes_table(self) -> int:
+        """Reescribe ``mk_nodes`` del GPKG de sesión desde la red cargada.
+
+        Espejo de `sync_links_table` para el otro lado del corte: undo/redo y
+        `split_link` mutan el árbol sin pasar por el buffer de QGIS, así que la
+        fila del nodo nuevo (o la que desaparece al deshacer) solo llega al
+        GPKG reescribiendo la tabla. La geometría es el point del nodo, con el
+        MISMO srs_id que usan los links (`meta.crs` confirmado; sin CRS no hay
+        capa espacial). No hace commit: el caller decide, igual que en
+        `sync_links_table`. Devuelve el número de nodos reescritos.
+        """
+        net = self.docs.get("network")
+        if self.conn is None or not (isinstance(net, TypedDoc)
+                                     and net.format == "network"):
+            return 0
+        srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
+        self.conn.execute("DELETE FROM mk_nodes")
+        count = 0
+        for kind, row in network_rows(net):
+            if kind != "node":
+                continue
+            geom = (storage.point_blob(row["x"], row["y"], srs_id)
+                    if srs_id else None)
+            storage.insert_feature(
+                self.conn, "mk_nodes", row["id"],
+                {key: row[key] for key in ("id", "x", "y")}, geom)
+            count += 1
+        return count
+
+    def rollback_journal_since(self, gid: int) -> None:
+        """Descarta y revierte las entradas del journal posteriores a ``gid``.
+
+        Semántica LIFO: las revierte de la ÚLTIMA a la PRIMERA con
+        `_reversal_entry` + `_replay_entry`, **sin journalizar** las
+        reversiones (no deben quedar en el journal: el objetivo es que el
+        estado quede EXACTAMENTE como antes del intento fallido), y luego
+        borra las filas ``gid > gid`` en bloque + commit. Uso exclusivo del
+        corte fallido (`split_logic.apply_split`): si el sync de tablas revienta
+        tras journalizar el split, sin esto un reintento encontraría el link
+        ya borrado y destruiría una mitad.
+
+        Una reversión que no se pueda aplicar no aborta la limpieza: se salta
+        para que el DELETE siempre corra (dejar las filas en el journal sería
+        peor: el próximo replay las aplicaría sobre un árbol ya revertido).
+        """
+        if self.conn is None:
+            raise ValueError(
+                "rollback_journal_since requiere una sesión de edición con "
+                "GPKG (Scenario.edit_session).")
+        entries = [e for e in storage.journal_read(self.conn) if e["gid"] > gid]
+        for entry in reversed(entries):
+            reversal = self._reversal_entry(entry)
+            if reversal is None:
+                continue
+            try:
+                self._replay_entry(reversal)
+            except Exception:  # noqa: BLE001 - la limpieza del journal manda
+                continue
+        self.conn.execute("DELETE FROM mk_journal WHERE gid > ?", (gid,))
+        self.conn.commit()
 
     # ---------------------------------------------------------------- replay
 
@@ -955,7 +1204,14 @@ class Scenario:
                     if etype == "link" and (after.get("from") not in doc.nodes
                                             or after.get("to") not in doc.nodes):
                         return "nodo from/to inexistente"
-                    node = _append_entity(container, etype, dict(after))
+                    stash = self._removed_entities.pop((etype, eid), None)
+                    if stash is not None:
+                        # Recreación de algo que se borró antes en este mismo
+                        # replay (undo del delete de un split): reinsertar en su
+                        # posición y orden de attrs conserva el XML original.
+                        node = _restore_entity(stash, etype, dict(after))
+                    else:
+                        node = _append_entity(container, etype, dict(after))
                     registry[eid] = Entity(node, eid)
                     doc.info.edited = True
                     return None
@@ -1012,7 +1268,14 @@ class Scenario:
             return None
         container = doc.root.find("links" if etype == "link" else "nodes")
         if container is not None:
+            try:
+                index = container.children.index(entity.node)
+            except ValueError:
+                index = len(container.children)
             container.children.remove(entity.node)
+            # guarda posición/attrs: una creación posterior con el mismo id
+            # (mitad-1 del split o undo de un delete) restaura el XML exacto.
+            self._removed_entities[(etype, eid)] = (container, index, entity.node)
         doc.info.edited = True
         return None
 
@@ -1172,6 +1435,41 @@ def _append_entity(container: MNode, tag: str, xml_attrs: dict[str, str]) -> MNo
             node.tail = child.tail
             break
     container.children.append(node)
+    return node
+
+
+def _ordered_attrs(base: dict[str, str], values: dict[str, str]) -> dict[str, str]:
+    """Attrs con el ORDEN de ``base`` y los VALORES de ``values``.
+
+    El journal serializa con ``sort_keys``, así que recrear un ``<link>``
+    borrado desde el dict del journal emitiría los atributos en orden
+    alfabético y el undo dejaría de ser byte-idéntico al XML original. Aquí el
+    orden lo aporta el nodo que se guardó al borrarlo y del journal solo se
+    toman los valores; las claves que no estaban en ``base`` se añaden al
+    final (altas con atributos extra).
+    """
+    ordered = {key: values[key] for key in base if key in values}
+    ordered.update({key: value for key, value in values.items()
+                    if key not in ordered})
+    return ordered
+
+
+def _restore_entity(stash, etype: str, xml_attrs: dict[str, str]) -> MNode:
+    """Nodo recreado en la posición/attrs guardados por un borrado.
+
+    ``stash`` viene de `Scenario._removed_entities`:
+    ``(contenedor, índice, MNode original)``. Se reinserta el mismo ``<link>``/
+    ``<node>`` donde estaba (con su ``tail``/``children``) y solo se cambian
+    los valores de sus atributos: recrearlo al final con los attrs ordenados
+    del journal rompería tanto el orden del XML como la identidad byte a byte
+    tras undo. Un ``índice`` fuera de rango (se borraron otros hermanos) cae
+    al final del contenedor.
+    """
+    container, index, old = stash
+    node = MNode(etype, _ordered_attrs(dict(old.attrs), xml_attrs),
+                 text=old.text, tail=old.tail)
+    node.children = list(old.children)
+    container.children.insert(min(index, len(container.children)), node)
     return node
 
 

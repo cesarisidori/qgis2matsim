@@ -185,6 +185,59 @@ def test_alta_de_link_via_journal_y_undo_la_elimina(tmp_path):
         sc.close()
 
 
+
+def test_alta_de_link_con_nodos_pendientes_explica_el_orden(tmp_path):
+    """REGRESIÓN: registrar links con nodos dibujados-sin-registrar avisa
+    el orden correcto («MATSim nodes» primero), no solo «inexistente(s)»."""
+    from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
+                           QgsVectorLayer)
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    nodes = QgsVectorLayer(f"{gpkg}|layername=mk_nodes",
+                           "MATSim nodes", "ogr")
+    links = QgsVectorLayer(f"{gpkg}|layername=mk_links",
+                           "MATSim links", "ogr")
+    project = QgsProject.instance()
+    project.addMapLayers([nodes, links])
+    iface = _Iface(links)
+    plugin = MatsimPlugin(iface)
+    try:
+        # nodo dibujado SIN registrar + link que lo usa como extremo
+        nodes.startEditing()
+        node = QgsFeature(nodes.fields())
+        node.setAttribute("id", "n9")
+        node.setAttribute("x", 100.0)
+        node.setAttribute("y", 100.0)
+        node.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(100, 100)))
+        assert nodes.addFeature(node)
+        links.startEditing()
+        link = QgsFeature(links.fields())
+        link.setAttribute("id", "l9")
+        link.setAttribute("from_id", "n9")
+        link.setAttribute("to_id", "n1")
+        link.setAttribute("length", 300.0)
+        link.setAttribute("freespeed", 13.89)
+        link.setAttribute("capacity", 1800.0)
+        link.setAttribute("permlanes", 1.0)
+        link.setAttribute("modes", "car")
+        link.setGeometry(QgsGeometry.fromPolylineXY(
+            [QgsPointXY(100, 100), QgsPointXY(0, 0)]))
+        assert links.addFeature(link)
+
+        plugin._register_network_edits()
+        assert iface.bar.critical
+        text = iface.bar.critical[0]
+        assert "n9 están dibujados SIN registrar" in text
+        assert "nodo(s) extremo(s) inexistente(s): n9" in text
+        assert "«MATSim nodes»" in text
+        assert "ANTES que esta capa" in text
+    finally:
+        nodes.rollBack()
+        links.rollBack()
+        project.removeMapLayers([nodes.id(), links.id()])
+
 def test_undo_sin_gpkg_de_sesion_da_mensaje_critico():
     from qgis.core import QgsVectorLayer
 
@@ -196,3 +249,26 @@ def test_undo_sin_gpkg_de_sesion_da_mensaje_critico():
     plugin._undo_network_edits()
     assert iface.bar.success == []
     assert iface.bar.critical and "GeoPackage" in iface.bar.critical[0]
+
+
+def test_add_gpkg_layers_devuelve_cargadas_y_ausentes(tmp_path):
+    """REGRESIÓN: el aviso post-import (mk_links sin extremos) se quedó sin
+    `return` y la función devolvía None — el diálogo de import reventaba
+    ``added, missing = add_gpkg_layers(...)`` al terminar la tarea."""
+    from qgis.core import QgsProject
+
+    from qgis2matsim.layers import add_gpkg_layers
+
+    gpkg = _session_gpkg(tmp_path)
+    project = QgsProject.instance()
+    before = set(project.mapLayers())
+    try:
+        loaded, missing = add_gpkg_layers(
+            gpkg, ["mk_nodes", "mk_links", "no_existe"])
+        assert isinstance(loaded, list) and isinstance(missing, list)
+        assert "mk_nodes" in loaded and "mk_links" in loaded
+        assert missing == ["no_existe"]
+    finally:
+        added = set(project.mapLayers()) - before
+        if added:
+            project.removeMapLayers(list(added))

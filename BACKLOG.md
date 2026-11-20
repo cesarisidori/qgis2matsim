@@ -62,12 +62,23 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 ## Edición de red (F5.2)
 
-- **Topología de entidades EXISTENTES no editable**: `id`/`from`/`to` se
-  rechazan al editar (el journal localiza entidades por id; renombrar o
-  recablear en sitio no tiene semántica de replay). Las ALTAS sí están
-  soportadas desde 0.9.3 (`Scenario.add_node`/`add_link`, creación y
-  borrado-via-undo en el journal); borrar entidades PREEXISTENTES y
-  recablear links existentes siguen pendientes (delete explícito).
+- **Topología de entidades EXISTENTES parcialmente editable**: `id` se
+  sigue rechazando al editar (el journal localiza entidades por id;
+  renombrar en sitio no tiene semántica de replay). Las ALTAS están
+  soportadas desde 0.9.3 (`Scenario.add_node`/`add_link`) y el CORTE de
+  links desde 0.9.5 (`Scenario.delete_link`/`split_link`: borrar un link
+  preexistente ya journaliza con before/after=None y el undo lo re-crea
+  byte-identical). Borrar NODOS usados y recablear links existentes
+  siguen pendientes (delete explícito de nodos).
+- Corte de link (F5.4) ENTREGADO en 0.9.5: acción «Dividir link en un
+  punto» (menú Edición) parte un link existente en dos mitades sobre un
+  nodo nuevo en el punto del clic (o un nodo interior a ≤1 m; los
+  extremos del propio link se excluyen para no crear self-loops), con
+  journal atómico de las 4 operaciones en el grupo «edit», longitudes
+  proporcionales a la DECLARADA, `sync_nodes_table`, confirmación previa
+  con facilities referenciadas y `rollback_journal_since` si el sync
+  falla. El caso real de la sesión Berlín (calle de sentido único
+  colgando de los links 22/23) ya se resuelve dentro de QGIS.
 - Undo/redo del journal y la columna `permlanes` quedaron entregados en
   0.9.0 (`Scenario.undo_group`/`redo_group`/`sync_links_table`, acciones
   «Deshacer/Rehacer ediciones de red»); reimportar un escenario es necesario

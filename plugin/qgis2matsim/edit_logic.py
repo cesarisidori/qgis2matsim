@@ -29,6 +29,11 @@ LINK_DEFAULTS: dict[str, str] = {
     "permlanes": "1",
 }
 
+#: Valores por defecto de los campos de «MATSim nodes» al dibujar (0.9.4):
+#: x/y salen de la GEOMETRÍA del punto dibujado — sin esto el alta del nodo
+#: rechazaba «x='NULL' no es un número». Expresiones QGIS `$x`/`$y`.
+NODE_DEFAULTS: dict[str, str] = {"x": "$x", "y": "$y"}
+
 #: Campos obligatorios por tabla del GPKG de sesión (0.9.1): un feature con
 #: alguno de estos en NULL no es un nodo/link MATSim válido.
 MANDATORY_FIELDS: dict[str, tuple[str, ...]] = {
@@ -153,7 +158,7 @@ def _create_rows(added: dict, ids: dict, id_key: str, columns: tuple[str, ...],
         if not entity_id:
             row_rejects.append({"fid": fid, "field": "id",
                                 "reason": f"alta de {kind} sin id: rellena el "
-                                          "campo id (o deja que el autoid lo "
+                                          "campo id (o deja que el autollenado "
                                           "complete) y reintenta"})
         values: dict[str, str] = {}
         for field in columns:
@@ -291,6 +296,40 @@ def format_undo_result(result: dict) -> str:
         reasons = "; ".join(sorted({str(s.get("reason", "")) for s in skips}))
         text += f"; {len(skips)} salto(s): {reasons}"
     return text
+
+
+def next_id_expression(layer_ref: str) -> str:
+    """Expresión QGIS del default del campo ``id``: siguiente número libre.
+
+    ``coalesce`` cubre la capa vacía y las capas con solo ids de texto
+    (``'l1'``): el máximo numérico no existe y el default es ``'1'``. El
+    usuario puede editar el valor que la forma trae precargado; si lo deja,
+    gana el consecutivo. Los ids que se van agregando (sin confirmar) ya
+    entran al cálculo: ``getFeatures`` del buffer los incluye.
+
+    ``to_string`` es OBLIGATORIO: ``aggregate('max', …)`` devuelve double en
+    QGIS (QgsAggregateCalculator trabaja en doubles) y ``24.0 + 1`` caería
+    en el campo String como ``'25.0'`` — un id MATSim inválido.
+    """
+    return ("coalesce(to_string(aggregate("
+            f"'{layer_ref}', 'max', to_int(\"id\")) + 1), '1')")
+
+
+def endpoint_node_expression(node_ref: str, endpoint: str,
+                             tolerance: float) -> str:
+    """Expresión QGIS del default de ``from_id``/``to_id`` de un link dibujado.
+
+    Id del nodo más cercano al punto inicial (``start_point``) o final
+    (``end_point``) de la geometría que se acaba de dibujar, dentro de
+    ``tolerance`` (en unidades de la capa, metros por defecto). Sin nodo
+    cerca devuelve NULL: el usuario lo escribe a mano (con snapping el
+    extremo coincide con el nodo y la detección es exacta).
+    """
+    if endpoint not in ("start_point", "end_point"):
+        raise ValueError(f"endpoint inválido: {endpoint}")
+    return (f"aggregate('{node_ref}', 'min', \"id\", "
+            f"filter:=distance($geometry, {endpoint}(geometry(@parent))) "
+            f"<= {tolerance:.10g})")
 
 
 def layer_gpkg_path(source: str) -> str | None:

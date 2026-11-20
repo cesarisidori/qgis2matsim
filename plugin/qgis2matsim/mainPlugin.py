@@ -46,6 +46,9 @@ from .panel import ValidationPanel
 from .report_logic import REPORT_FILENAME, build_calibration_report
 from .run_logic import KEY_EXPORT_OUT_DIR, KEY_RUN_CONFIG, KEY_RUN_OUTPUT
 from .run_panel import RunPanel, cancel_active_run
+from .split_logic import (apply_split, count_referencing_facilities,
+                          format_split_summary, nearest_link, split_plan)
+from .split_tool import SplitLinkTool, map_point_to_layer, pixel_tolerance
 
 MENU_NAME = "&MATSim"
 
@@ -59,6 +62,7 @@ COUNTS_ACTION = "qgis2matsimCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
 REPORT_ACTION = "qgis2matsimReport"
 EDIT_ACTION = "qgis2matsimEditNetwork"
+SPLIT_ACTION = "qgis2matsimSplitNetworkLink"
 UNDO_ACTION = "qgis2matsimUndoNetwork"
 REDO_ACTION = "qgis2matsimRedoNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
@@ -72,7 +76,7 @@ MENU_GROUPS = (
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION)),
     ("Simulación", (RUN_ACTION,)),
-    ("Edición", (EDIT_ACTION, UNDO_ACTION,
+    ("Edición", (EDIT_ACTION, SPLIT_ACTION, UNDO_ACTION,
                  REDO_ACTION, RESTORE_STYLE_ACTION)),
 )
 
@@ -103,6 +107,9 @@ class MatsimPlugin:
         self.run_dock = None
         self.about_to_quit_connected = False
         self.project_read_connected = False
+        #: Map tool del corte (F5.4) y el que estaba activo antes de lanzarlo.
+        self.split_tool = None
+        self.split_previous_tool = None
 
     def initGui(self):
         """Crea las acciones, el menú y los iconos de toolbar."""
@@ -169,6 +176,12 @@ class MatsimPlugin:
                 icon_path,
             ),
             self._create_action(
+                "Dividir link en un punto",
+                SPLIT_ACTION,
+                self._split_network_link,
+                icon_path,
+            ),
+            self._create_action(
                 "Deshacer ediciones de red",
                 UNDO_ACTION,
                 self._undo_network_edits,
@@ -214,6 +227,7 @@ class MatsimPlugin:
 
     def unload(self):
         """Elimina menú, toolbar, diálogos, docks y provider de initGui()."""
+        self._finish_split_tool()
         self._disconnect_about_to_quit()
         self._disconnect_project_read()
         panel = None
@@ -332,7 +346,7 @@ class MatsimPlugin:
         QTimer.singleShot(0, self._warn_stale_geh_style)
 
     def _rearm_session_editing(self):
-        """Vuelve a conectar autoid/guardia en las capas de sesión del proyecto.
+        """Vuelve a conectar autofill/guardia en las capas de sesión del proyecto.
 
         Las conexiones PyQGIS no se serializan con el proyecto: al reabrirlo,
         `configure_session_editing` las rearma (idempotente por sesión).
@@ -838,8 +852,8 @@ class MatsimPlugin:
             names = {index: fields.at(index).name()
                      for index in range(fields.count())}
             # Altas: los attrs están en el PROPIO feature del buffer (los fids
-            # negativos no existen en el provider todavía); el autoid ya llenó
-            # el campo id.
+            # negativos no existen en el provider todavía); el autollenado ya
+            # llenó id/length/extremos si el usuario no los escribió.
             created_plain = {fid: {names[index]: feature.attribute(index)
                                    for index in range(fields.count())}
                              for fid, feature in added.items()}
@@ -892,6 +906,7 @@ class MatsimPlugin:
             try:
                 doc = sc.docs["network"]
                 failed: list[str] = []
+                faltan_extremos: set[str] = set()
                 for entry in creates:
                     eid = (entry["link_id"] if table == "mk_links"
                            else entry["node_id"])
@@ -904,6 +919,7 @@ class MatsimPlugin:
                                               attrs.get("to_id"))
                                   if n not in doc.nodes]
                         if faltan:
+                            faltan_extremos.update(faltan)
                             failed.append(
                                 f"{eid}: nodo(s) extremo(s) inexistente(s): "
                                 + ", ".join(faltan))
@@ -926,13 +942,26 @@ class MatsimPlugin:
                 detail = "; ".join(failed[:5])
                 if len(failed) > 5:
                     detail += f" …y {len(failed) - 5} más"
+                if table == "mk_links":
+                    from .layers import pending_node_altas
+                    dibujados = faltan_extremos & pending_node_altas(layer)
+                    if dibujados:
+                        detail += (" — los nodo(s) "
+                                   + ", ".join(sorted(dibujados))
+                                   + " están dibujados SIN registrar: activa "
+                                   "«MATSim nodes» y ejecuta «Registrar "
+                                   "ediciones de red» ANTES que esta capa")
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
                     f"No se pudo registrar {len(failed)} alta(s)/cambio(s): "
                     f"{detail}. NADA quedó registrado y la capa sigue sin "
                     "confirmar: corrige y reintenta.")
                 return
-            if not layer.commitChanges():
+            from .layers import set_journal_commit
+            set_journal_commit(True)
+            committed = layer.commitChanges()
+            set_journal_commit(False)
+            if not committed:
                 errors = "; ".join(layer.commitErrors() or ["sin detalle"])
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
@@ -954,6 +983,180 @@ class MatsimPlugin:
                 self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "registrar las ediciones de red")
+
+    def _warn_ignored_replay(self, source):
+        """Avisa de entradas del journal que el replay de red NO pudo aplicar.
+
+        Acepta un `Scenario` (usa su ``journal_report``) o el dict que devuelve
+        `split_logic.apply_split` (con la clave ``ignored``). Una entrada
+        descartada deja el GPKG desincronizado del journal: el usuario debe ver
+        el motivo, no descubrirlo al exportar.
+        """
+        report = getattr(source, "journal_report", None)
+        if report is None and isinstance(source, dict):
+            report = source
+        ignored = (report or {}).get("ignored") or []
+        if not ignored:
+            return
+        detail = "; ".join(
+            f"{entry.get('entity_type')} '{entry.get('entity_id')}': "
+            f"{entry.get('reason')}" for entry in ignored[:5])
+        if len(ignored) > 5:
+            detail += f" …y {len(ignored) - 5} más"
+        self.iface.messageBar().pushWarning(
+            "QGIS2MATSim",
+            f"{len(ignored)} entrada(s) del journal no se pudieron reaplicar "
+            f"({detail}): el GPKG puede quedar desincronizado del journal.")
+
+    def _split_network_link(self, _checked=False):
+        """«Dividir link en un punto»: corte interactivo de un link (F5.4).
+
+        Exige una capa de sesión activa y su hermana «MATSim links» SIN
+        edición (un buffer abierto pisaría las tablas que reescribe el corte).
+        Activa un `QgsMapTool` que captura un clic, calcula el link y el plan
+        de corte y pide confirmación; la aplicación del plan (journal + tablas
+        + recarga de AMBAS capas) la hace `_on_split_click`.
+        """
+        try:
+            # relanzar la acción con el tool ya activo no debe apilar tools
+            self._finish_split_tool()
+            layer = self.iface.activeLayer()
+            gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
+            table = session_table(layer.source()) if layer is not None else None
+            if layer is None or gpkg is None or table is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "Activa una capa «MATSim links» o «MATSim nodes» del "
+                    "GPKG importado antes de dividir un link (la capa activa "
+                    "no es de un GeoPackage de sesión).")
+                return
+            from .layers import _sibling_session_layer
+
+            links = (layer if table == "mk_links"
+                     else _sibling_session_layer(layer, "mk_links"))
+            nodes = (layer if table == "mk_nodes"
+                     else _sibling_session_layer(layer, "mk_nodes"))
+            if links is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No se encontró la capa «MATSim links» del mismo "
+                    "GeoPackage: el corte necesita el trazado para proyectar "
+                    "el punto.")
+                return
+            if nodes is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No se encontró la capa «MATSim nodes» del mismo "
+                    "GeoPackage: el corte crea/reusa un nodo y necesita sus "
+                    "ids.")
+                return
+            for target in (links, nodes):
+                if target.isEditable():
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"«{target.name()}» está en edición: confirma o "
+                        "descarta sus cambios antes de dividir un link (un "
+                        "buffer sin confirmar pisaría las tablas reescritas).")
+                    return
+            canvas = self.iface.mapCanvas()
+            self.split_previous_tool = canvas.mapTool()
+            self.split_tool = SplitLinkTool(
+                canvas,
+                lambda point: self._on_split_click(point, links, nodes, gpkg),
+                self._finish_split_tool)
+            canvas.setMapTool(self.split_tool)
+            self.iface.messageBar().pushInfo(
+                "QGIS2MATSim",
+                "Haz clic sobre el link que quieres dividir (Esc para "
+                "cancelar).")
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "activar «Dividir link en un punto»")
+
+    def _on_split_click(self, point, links, nodes, gpkg):
+        """Clic del map tool: busca el link, confirma el plan y lo aplica."""
+        try:
+            # La capa pudo ENTRAR en edición entre activar el tool y el clic:
+            # un buffer sin confirmar pisaría las tablas que reescribe el corte,
+            # así que se aborta y se desactiva el tool.
+            for target in (links, nodes):
+                if target.isEditable():
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"«{target.name()}» entró en edición: confirma o "
+                        "descarta sus cambios antes de dividir un link. El "
+                        "corte no se aplicó.")
+                    self._finish_split_tool()
+                    return
+            canvas = self.iface.mapCanvas()
+            layer_point = map_point_to_layer(canvas, links, point)
+            hit = nearest_link(links, layer_point, pixel_tolerance(canvas, links))
+            if hit is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "No hay ningún link a menos de ~12 px del clic: pulsa "
+                    "sobre el trazado o acerca el mapa.")
+                return
+            _fid, feature = hit
+            plan = split_plan(links, nodes, feature, layer_point)
+            if plan is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "No se pudo calcular el corte: el link no tiene geometría "
+                    "usable o no declara una length válida (> 0).")
+                return
+            if plan.get("reason"):
+                self.iface.messageBar().pushWarning("QGIS2MATSim", plan["reason"])
+                return
+            facilities = count_referencing_facilities(gpkg, plan["link_id"])
+            answer = QMessageBox.question(
+                self.iface.mainWindow(), "QGIS2MATSim",
+                format_split_summary(plan, facilities),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes)
+            if answer != QMessageBox.StandardButton.Yes:
+                self._finish_split_tool()
+                return
+            try:
+                result = apply_split(gpkg, plan)
+            except ValueError as exc:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim", f"No se aplicó el corte: {exc}")
+                return
+            self._warn_ignored_replay(result)
+            for target in (links, nodes):
+                target.reload()
+                target.triggerRepaint()
+            self._finish_split_tool()
+            message = (
+                f"Link '{result['first_id']}' dividido en el nodo "
+                f"'{result['node_id']}': mitad-1 '{result['first_id']}' y "
+                f"mitad-2 '{result['second_id']}' registradas en el journal.")
+            if facilities:
+                message += (f" {facilities} facility(ies) siguen enlazadas a "
+                            f"'{result['first_id']}' (conserva el id).")
+            self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"No se pudo dividir el link: {exc}")
+
+    def _finish_split_tool(self):
+        """Desactiva el tool del corte y restaura el map tool anterior."""
+        if self.split_tool is None:
+            return
+        try:
+            canvas = self.iface.mapCanvas()
+            tool = self.split_tool
+            previous = self.split_previous_tool
+            self.split_tool = None
+            self.split_previous_tool = None
+            if canvas.mapTool() is tool:
+                canvas.unsetMapTool(tool)
+                if previous is not None:
+                    canvas.setMapTool(previous)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self.split_tool = None
+            self.split_previous_tool = None
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Warning)
 
     def _undo_network_edits(self, _checked=False):
         """«Deshacer ediciones de red»: revierte el grupo «edit» del journal."""
@@ -992,6 +1195,7 @@ class MatsimPlugin:
             from matsimkit import Scenario
 
             sc = Scenario.edit_session(gpkg)
+            self._warn_ignored_replay(sc)
             try:
                 if undo:
                     result = sc.undo_group("edit")
@@ -1008,11 +1212,18 @@ class MatsimPlugin:
                          "reaplicar es un no-op."))
                     return
                 sc.sync_links_table()
+                sc.sync_nodes_table()
                 sc.conn.commit()
             finally:
                 sc.close()
             layer.reload()
             layer.triggerRepaint()
+            from .layers import _sibling_session_layer
+
+            nodes = _sibling_session_layer(layer, "mk_nodes")
+            if nodes is not None:
+                nodes.reload()
+                nodes.triggerRepaint()
             message = (f"Deshechas {format_undo_result(result)} del journal: "
                        "el export ya no las aplicará."
                        if undo else

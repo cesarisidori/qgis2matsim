@@ -31,7 +31,7 @@ def test_edit_session_replay_y_export_aplica(tmp_path, fx):
 
     sc = Scenario.edit_session(gpkg)
     try:
-        assert sc.journal_report == {"applied": 0, "deferred": 0}
+        assert sc.journal_report == {"applied": 0, "deferred": 0, "ignored": []}
         assert sc.edit_attr("network", "l1", "capacity", "3000")
         sc.conn.commit()
     finally:
@@ -40,7 +40,7 @@ def test_edit_session_replay_y_export_aplica(tmp_path, fx):
     # una segunda sesión ve el replay de la primera y edita ENCIMA
     sc = Scenario.edit_session(gpkg)
     try:
-        assert sc.journal_report == {"applied": 1, "deferred": 0}
+        assert sc.journal_report == {"applied": 1, "deferred": 0, "ignored": []}
         assert sc.docs["network"].links["l1"].get("capacity") == "3000"
         assert sc.edit_attr("network", "l1", "capacity", "3500")
         sc.conn.commit()
@@ -70,7 +70,7 @@ def test_edit_session_defiere_entradas_de_otros_formatos(tmp_path, fx):
     try:
         # la entrada de config no se toca aquí (su doc no está cargado),
         # pero el export la sigue aplicando
-        assert sc.journal_report == {"applied": 0, "deferred": 1}
+        assert sc.journal_report == {"applied": 0, "deferred": 1, "ignored": []}
         assert "config" not in sc.docs
     finally:
         sc.close()
@@ -159,7 +159,7 @@ def test_undo_group_revierte_y_export_vuelve_al_original(tmp_path, fx):
 
     sc = Scenario.edit_session(gpkg)
     try:
-        assert sc.journal_report == {"applied": 1, "deferred": 0}
+        assert sc.journal_report == {"applied": 1, "deferred": 0, "ignored": []}
         result = sc.undo_group("edit")
         assert result["reverted"] == 1 and result["skipped"] == []
         # el árbol en vivo quedó revertido
@@ -389,7 +389,7 @@ def test_add_node_y_add_link_encadenados_con_replay(tmp_path, fx):
     # una segunda sesión ve el replay de las altas sobre su árbol
     sc = Scenario.edit_session(gpkg)
     try:
-        assert sc.journal_report == {"applied": 2, "deferred": 0}
+        assert sc.journal_report == {"applied": 2, "deferred": 0, "ignored": []}
         assert sc.docs["network"].nodes["n9"].get("x") == "900.0"
         assert sc.docs["network"].links["l9"].get("from") == "n4"
         assert sc.docs["network"].links["l9"].get("to") == "n9"
@@ -560,5 +560,27 @@ def test_reglas_net_sin_errores_con_la_alta(tmp_path, fx):
                 if f.rule_id.startswith("NET") and f.severity == "error"
                 and not f.waived]
         assert errs == [], f"la alta no debió agregar errores NET: {errs}"
+    finally:
+        sc.close()
+
+
+def test_edit_session_reporta_entradas_ignoradas(tmp_path, fx):
+    """El replay de red ya no descarta entradas en silencio: van a
+    ``journal_report['ignored']`` para que el handler avise (F5.4 B3)."""
+    gpkg = _gpkg(tmp_path, fx)
+    conn = open_gpkg(gpkg)
+    journal_append(conn, "edit", "link", "l8", None,
+                   {"id": "l8", "from": "nX", "to": "n1"})
+    conn.commit()
+    conn.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        report = sc.journal_report
+        assert report["applied"] == 0 and report["deferred"] == 0
+        assert [(entry["entity_id"], entry["reason"])
+                for entry in report["ignored"]] == [
+            ("l8", "nodo from/to inexistente")]
+        assert report["ignored"][0]["entity_type"] == "link"
     finally:
         sc.close()
