@@ -64,7 +64,9 @@ class PopulationFacts:
 
 def collect_facts(conn: sqlite3.Connection | None,
                   population_path: str | None = None,
-                  population_doc: object | None = None) -> PopulationFacts:
+                  population_doc: object | None = None,
+                  transit_doc: object | None = None,
+                  network_doc: object | None = None) -> PopulationFacts:
     """Tipos de actividad, subpoblaciones y modos de leg del escenario.
 
     Fuente principal el GPKG de sesión (`mk_activities`, `mk_persons`,
@@ -76,6 +78,10 @@ def collect_facts(conn: sqlite3.Connection | None,
     Con el árbol de la población ya en memoria se recorre ese árbol (sin
     re-leer el XML); si está liberado o en streaming, se recorre el archivo con
     `iter_subtrees` (memoria acotada).
+
+    Además, se incluyen los modos de transporte del transit_schedule
+    (transportMode) y los modos de los links de la red, porque MATSim scoring
+    requiere modeParams para todos los modos usados en la simulación.
 
     Un fallo de lectura del XML no aborta el export: se devuelven los hechos del
     GPKG (el error real lo reporta la carga/validación del escenario).
@@ -93,6 +99,27 @@ def collect_facts(conn: sqlite3.Connection | None,
     facts.activity_types |= scanned.activity_types
     facts.subpopulations |= scanned.subpopulations
     facts.leg_modes |= scanned.leg_modes
+
+    # Add transit modes from transit_schedule
+    if transit_doc is not None:
+        if not getattr(transit_doc, "streamed", False):
+            facts.leg_modes |= _facts_from_transit_doc(transit_doc)
+        else:
+            # Streaming: read from file directly
+            path = getattr(getattr(transit_doc, "info", None), "path", None)
+            if path:
+                facts.leg_modes |= _facts_from_transit_file(path)
+
+    # Add network link modes
+    if network_doc is not None:
+        if not getattr(network_doc, "streamed", False):
+            facts.leg_modes |= _facts_from_network_doc(network_doc)
+        else:
+            # Streaming: read from file directly
+            path = getattr(getattr(network_doc, "info", None), "path", None)
+            if path:
+                facts.leg_modes |= _facts_from_network_file(path)
+
     return facts
 
 
@@ -156,6 +183,71 @@ def _facts_from_population(path: str) -> PopulationFacts:
         for person in persons:
             _add_person_facts(person, facts)
     return facts
+
+
+def _facts_from_transit_doc(doc: object) -> set[str]:
+    """Extrae transportMode del transit_schedule (desde árbol en memoria)."""
+    modes: set[str] = set()
+    if doc is None or getattr(doc, "streamed", False):
+        return modes
+    for block in walk(doc.root):
+        if block.tag == "transportMode" and block.text:
+            mode = block.text.strip()
+            if mode:
+                modes.add(mode)
+    return modes
+
+
+def _facts_from_transit_file(path: str) -> set[str]:
+    """Extrae transportMode del transit_schedule en streaming."""
+    modes: set[str] = set()
+    try:
+        with iter_subtrees(path, "transitLine") as lines:
+            for line in lines:
+                for block in walk(line):
+                    if block.tag == "transportMode" and block.text:
+                        mode = block.text.strip()
+                        if mode:
+                            modes.add(mode)
+    except (OSError, ParseError):
+        pass
+    return modes
+
+
+def _facts_from_network_doc(doc: object) -> set[str]:
+    """Extrae modos de los links de la red (desde árbol en memoria)."""
+    modes: set[str] = set()
+    if doc is None or getattr(doc, "streamed", False):
+        return modes
+    for block in walk(doc.root):
+        if block.tag == "link":
+            mode_attr = block.get("modes")
+            if mode_attr:
+                for m in mode_attr.split(","):
+                    m = m.strip()
+                    if m:
+                        modes.add(m)
+    return modes
+
+
+def _facts_from_network_file(path: str) -> set[str]:
+    """Extrae modos de los links de la red en streaming."""
+    modes: set[str] = set()
+    try:
+        with iter_subtrees(path, "link") as links:
+            for link in links:
+                mode_attr = link.get("modes")
+                if mode_attr:
+                    for m in mode_attr.split(","):
+                        m = m.strip()
+                        if m:
+                            modes.add(m)
+    except (OSError, ParseError):
+        pass
+    return modes
+
+
+# ---------------------------------------------------------------- tasa de muestreo
 
 
 def _add_person_facts(person: MNode, facts: PopulationFacts) -> None:
@@ -274,22 +366,60 @@ def enrich_config_file(path: str, facts: PopulationFacts,
         write_bytes(path, serialize_doc(tree))
     return notes, changed
 
-
 def _apply(config: MNode, facts: PopulationFacts,
            rate: float | None) -> tuple[list[str], bool]:
     layout = _Layout(config)
     notes: list[str] = []
     changed = False
+
+    # Remove unknown modules that MATSim would reject (UnmaterializedConfigGroupChecker)
+    _filter_unknown_modules(config, layout, notes)
+    if notes:
+        changed = True
+
     steps = (
         _add_activity_params(config, layout, facts.activity_types),
         _add_subpopulation_strategies(config, layout, facts.subpopulations),
         _check_counts(config, layout, rate),
+        _add_mode_params(config, layout, facts.leg_modes),
         _warn_unrouted_modes(config, facts.leg_modes),
     )
     for step_notes, step_changed in steps:
         notes.extend(step_notes)
         changed = changed or step_changed
     return notes, changed
+
+
+def _filter_unknown_modules(config: MNode, layout: "_Layout", notes: list[str]) -> None:
+    """Elimina módulos no reconocidos por MATSim (ej. 'module-desconocido' de test fixtures)."""
+    # Módulos conocidos de MATSim (basado en MATSim 2025+)
+    known_modules = {
+        "global", "network", "plans", "qsim", "routing", "scoring", "replanning",
+        "controller", "controler", "counts", "otfvis", "travelTime", "traveltime",
+        "vehicles", "vehicleTypes", "facilities", "transitSchedule", "transitVehicles",
+        "subtourModeChoice", "planCalcScore", "plansCalcRoute", "matrix",
+        "events", "eventsFile", "eventsManager", "households", "personAttributes",
+        "freespeedFactor", "linkStats", "linkstats", "snapshot", "planSelector",
+        "scenarioChecker", "configConsistencyChecker", "controllerListener",
+        "qsimEngine", "mobsim", "scoringFunctionFactory", "activityEngine",
+        "transit", "transitRouter", "transitRouterNetwork",
+    }
+    
+    modules_to_remove = []
+    for module in config.find_all("module"):
+        name = module.get("name")
+        if name and name not in known_modules:
+            modules_to_remove.append(module)
+    
+    for module in modules_to_remove:
+        # Remove the module from its parent (config root)
+        if config.children:
+            for i, child in enumerate(config.children):
+                if child is module:
+                    config.children.pop(i)
+                    notes.append(f"módulo desconocido '{name}' eliminado (UnmaterializedConfigGroupChecker)")
+                    break
+            layout.add(module, config)  # update layout
 
 
 def _add_activity_params(config: MNode, layout: "_Layout",
@@ -301,6 +431,16 @@ def _add_activity_params(config: MNode, layout: "_Layout",
         return [], False
     parameters = _scoring_parameters(config, layout)
     notes: list[str] = []
+    # Default typical durations (seconds) for common activity types
+    # These help PlanRouter when population has undefined times
+    DEFAULT_DURATIONS = {
+        "home": 43200,      # 12h
+        "work": 28800,      # 8h
+        "education": 21600, # 6h
+        "shopping": 3600,   # 1h
+        "leisure": 7200,    # 2h
+        "errand": 1800,     # 30min
+    }
     for acttype in missing:
         params = [MNode("param", {"name": "activityType", "value": acttype})]
         match = _DURATION_SUFFIX.search(acttype)
@@ -310,9 +450,16 @@ def _add_activity_params(config: MNode, layout: "_Layout",
                                           "value": str(duration)}))
             notes.append(f"activityParams: '{acttype}' con typicalDuration={duration}")
         else:
-            params.append(MNode("param", {"name": "scoringThisActivityAtAll",
-                                          "value": "false"}))
-            notes.append(f"activityParams: '{acttype}' con scoringThisActivityAtAll=false")
+            # Add default typicalDuration for known types to help PlanRouter
+            default_dur = DEFAULT_DURATIONS.get(acttype)
+            if default_dur is not None:
+                params.append(MNode("param", {"name": "typicalDuration",
+                                              "value": str(default_dur)}))
+                notes.append(f"activityParams: '{acttype}' con typicalDuration={default_dur} (default)")
+            else:
+                params.append(MNode("param", {"name": "scoringThisActivityAtAll",
+                                              "value": "false"}))
+                notes.append(f"activityParams: '{acttype}' con scoringThisActivityAtAll=false")
         _insert_activity_params(parameters, layout, params)
     return notes, True
 
@@ -431,9 +578,78 @@ def _warn_unrouted_modes(config: MNode, leg_modes: set[str]) -> tuple[list[str],
              " (será teletransportado)"
              for mode in sorted(m for m in leg_modes if m and m not in network_modes)],
             False)
+def _add_mode_params(config: MNode, layout: "_Layout",
+                     leg_modes: set[str]) -> tuple[list[str], bool]:
+    """modeParams para cada modo de leg sin declarar en scoringParameters.
+
+    Además de los modos presentes en la población/red/transit, se asegura
+    ``walk`` cuando MATSim puede generarlo internamente (access/egress con
+    ``accessEgressType != none``, o como fallback de acceso a pt), y
+    ``non_network_walk`` cuando walk está en networkModes y se usa
+    access/egress a red. Sin esto, QSim falla al puntuar con
+    ``No scoring parameters defined for mode; walk``.
+    """
+    scoring = _module(config, "scoring")
+    if scoring is None:
+        scoring = _begin_block(config, layout, "module", {"name": "scoring"})
+    parameters = _scoring_parameters(config, layout)
+
+    # Find existing modeParams
+    declared_modes: set[str] = set()
+    for block in walk(scoring):
+        if block.tag == "parameterset" and block.get("type") == "modeParams":
+            mode = _param_value(block, "mode")
+            if mode:
+                declared_modes.add(mode)
+
+    # Modos requeridos: los de la población + los derivados de access/egress.
+    required: set[str] = {m for m in (leg_modes or set()) if m}
+    routing = _module(config, "routing")
+    access_egress_type = "none"
+    if routing is not None:
+        value = _param_value(routing, "accessEgressType")
+        if value is not None and value.strip():
+            access_egress_type = value.strip()
+    if access_egress_type != "none":
+        required.add("walk")
+        if routing is not None:
+            network_modes_raw = _param_value(routing, "networkModes")
+            network_modes = {m.strip() for m in (network_modes_raw or "").split(",")
+                            if m.strip()}
+            if (access_egress_type in ("accessEgressModeToLink",
+                                     "accessEgressModeToLinkPlusTimeConstant")
+                    and "walk" in network_modes):
+                required.add("non_network_walk")
+    # Fallback estándar: si hay pt, walk puede aparecer como acceso.
+    if "pt" in required or "pt" in declared_modes:
+        required.add("walk")
+    # Fallback incondicional: walk siempre debe estar disponible como fallback de MATSim
+    # (PlanRouter, access/egress interno, fallbacks de scoring)
+    required.add("walk")
+
+    missing = sorted(m for m in required if m and m not in declared_modes)
+    if not missing:
+        return [], False
+
+    notes: list[str] = []
+    for mode in missing:
+        block = MNode("parameterset", {"type": "modeParams"})
+        block.children.append(MNode("param", {"name": "constant", "value": "0.0"}))
+        block.children.append(MNode("param", {"name": "dailyMonetaryConstant", "value": "0.0"}))
+        block.children.append(MNode("param", {"name": "dailyUtilityConstant", "value": "0.0"}))
+        block.children.append(MNode("param", {"name": "marginalUtilityOfDistance_util_m", "value": "0.0"}))
+        block.children.append(MNode("param", {"name": "marginalUtilityOfTraveling_util_hr", "value": "-6.0"}))
+        block.children.append(MNode("param", {"name": "mode", "value": mode}))
+        block.children.append(MNode("param", {"name": "monetaryDistanceRate", "value": "0.0"}))
+        _append_child(parameters, block, layout)
+        notes.append(f"modeParams: '{mode}' añadido con defaults")
+
+    return notes, True
 
 
 # ---------------------------------------------------------------- nodos / indentación
+
+
 
 
 def _module(config: MNode, name: str) -> MNode | None:

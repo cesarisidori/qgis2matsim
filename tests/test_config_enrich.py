@@ -309,12 +309,27 @@ def test_no_op_sin_poblacion_ni_counts(tmp_path):
     (src / "config.xml").write_text(config, encoding="utf-8")
     _, out, payload = _export(tmp_path, src)
 
-    assert "enriched" not in payload
-    assert _statuses(payload)["config.xml"] == "verbatim"
-    assert (out / "config.xml").read_bytes() == (src / "config.xml").read_bytes()
+    # Sin población, el config AÚN se enriquece para añadir walk (fallback MATSim)
+    assert "enriched" in payload
+    assert _statuses(payload)["config.xml"] == "reserialized"
+    # Verificar que se añadió walk
+    config_out = parse_file(str(out / "config.xml")).root_elem
+    scoring = next(m for m in config_out.find_all("module") if m.get("name") == "scoring")
+    scoring_params = None
+    for block in scoring.find_all("parameterset"):
+        if block.get("type") == "scoringParameters":
+            scoring_params = block
+            break
+    assert scoring_params is not None
+    walk_mode = False
+    for block in scoring_params.find_all("parameterset"):
+        if block.get("type") == "modeParams":
+            for p in block.find_all("param"):
+                if p.get("name") == "mode" and p.get("value") == "walk":
+                    walk_mode = True
+    assert walk_mode, "walk modeParams no encontrado en config sin población"
     exported = json.loads((out / "export.json").read_text())
-    assert "enriched" not in exported
-
+    assert "enriched" in exported
 
 def test_export_sin_config_no_toca_nada(tmp_path, escenario):
     src = tmp_path / "sin_config"
@@ -402,3 +417,210 @@ def test_config_gz_conserva_compresion_y_doctype(tmp_path):
     data = raw.decode("utf-8")
     assert 'value="home_86400"' in data  # enriquecido dentro del .gz
     assert _statuses(payload)["config.xml.gz"] == "reserialized"
+
+
+def test_mode_params_para_todos_los_modos_incluyendo_pt(tmp_path):
+    """El config enriquecido incluye modeParams para todos los modos presentes en la red (especialmente pt)."""
+    # Config básico
+    config = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">
+<config>
+  <module name="global">
+    <param name="coordinateSystem" value="EPSG:2154"/>
+  </module>
+  <module name="network">
+    <param name="inputNetworkFile" value="network.xml"/>
+  </module>
+  <module name="plans">
+    <param name="inputPlansFile" value="plans.xml"/>
+  </module>
+  <module name="qsim">
+    <param name="startTime" value="00:00:00"/>
+    <param name="endTime" value="30:00:00"/>
+  </module>
+  <module name="routing">
+    <param name="networkModes" value="car,pt"/>
+  </module>
+</config>"""
+    # Population con modo car
+    population = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
+<population>
+  <person id="p1">
+    <plan selected="yes">
+      <activity type="home" x="0" y="0" end_time="08:00:00" link="l1"/>
+      <leg mode="car" dep_time="08:00:00" trav_time="00:10:00"/>
+      <activity type="work" x="1000" y="0" start_time="08:10:00" link="l2"/>
+    </plan>
+  </person>
+</population>"""
+    # Network con modos car Y pt
+    network = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">
+<network>
+  <nodes>
+    <node id="n1" x="0" y="0"/>
+    <node id="n2" x="1000" y="0"/>
+  </nodes>
+  <links>
+    <link id="l1" from="n1" to="n2" length="1000" freespeed="13.89" capacity="1800" modes="car" permlanes="1"/>
+    <link id="l2" from="n2" to="n1" length="1000" freespeed="13.89" capacity="1800" modes="car,pt" permlanes="1"/>
+  </links>
+</network>"""
+    
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.xml").write_text(config, encoding="utf-8")
+    (src / "plans.xml").write_text(population, encoding="utf-8")
+    (src / "network.xml").write_text(network, encoding="utf-8")
+    
+    from matsimkit import Scenario
+    sc = Scenario.load(str(src), crs="EPSG:2154")
+    out = tmp_path / "out"
+    out.mkdir()
+    payload = sc.export(str(out))
+    sc.close()
+    
+    # Leer config exportado
+    config_out = parse_file(str(out / "config.xml")).root_elem
+    scoring = next(m for m in config_out.find_all("module") if m.get("name") == "scoring")
+    
+    # Encontrar scoringParameters
+    scoring_params = None
+    for block in scoring.find_all("parameterset"):
+        if block.get("type") == "scoringParameters":
+            scoring_params = block
+            break
+    
+    assert scoring_params is not None, "scoringParameters no encontrado"
+    
+    # Verificar modeParams para car y pt (dentro de scoringParameters)
+    mode_params = {}
+    for block in scoring_params.find_all("parameterset"):
+        if block.get("type") == "modeParams":
+            # Find mode param
+            mode = None
+            for p in block.find_all("param"):
+                if p.get("name") == "mode":
+                    mode = p
+                    break
+            if mode is not None:
+                mode_params[mode.get("value")] = block
+    
+    assert "car" in mode_params, "modeParams para 'car' no encontrado"
+    assert "pt" in mode_params, "modeParams para 'pt' no encontrado"
+    
+    # Verificar que tienen valores por defecto sensatos
+    for mode_name, block in mode_params.items():
+        params = {p.get("name"): p.get("value") for p in block.find_all("param")}
+        assert params.get("mode") == mode_name
+        assert params.get("constant") == "0.0"
+        assert params.get("mode") == mode_name
+        assert params.get("constant") == "0.0"
+        assert params.get("dailyMonetaryConstant") == "0.0"
+        assert params.get("marginalUtilityOfTraveling_util_hr") == "-6.0"
+
+
+def test_mode_params_con_streaming(tmp_path):
+    """El config enriquecido incluye modeParams incluso con population en streaming."""
+    # Config básico
+    config = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE config SYSTEM "http://www.matsim.org/files/dtd/config_v2.dtd">
+<config>
+  <module name="global">
+    <param name="coordinateSystem" value="EPSG:2154"/>
+  </module>
+  <module name="network">
+    <param name="inputNetworkFile" value="network.xml"/>
+  </module>
+  <module name="plans">
+    <param name="inputPlansFile" value="plans.xml"/>
+  </module>
+  <module name="qsim">
+    <param name="startTime" value="00:00:00"/>
+    <param name="endTime" value="30:00:00"/>
+  </module>
+  <module name="routing">
+    <param name="networkModes" value="car,pt"/>
+  </module>
+</config>"""
+    # Population con modo car
+    population = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">
+<population>
+  <person id="p1">
+    <plan selected="yes">
+      <activity type="home" x="0" y="0" end_time="08:00:00" link="l1"/>
+      <leg mode="car" dep_time="08:00:00" trav_time="00:10:00"/>
+      <activity type="work" x="1000" y="0" start_time="08:10:00" link="l2"/>
+    </plan>
+  </person>
+</population>"""
+    # Network con modos car Y pt
+    network = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v2.dtd">
+<network>
+  <nodes>
+    <node id="n1" x="0" y="0"/>
+    <node id="n2" x="1000" y="0"/>
+  </nodes>
+  <links>
+    <link id="l1" from="n1" to="n2" length="1000" freespeed="13.89" capacity="1800" modes="car" permlanes="1"/>
+    <link id="l2" from="n2" to="n1" length="1000" freespeed="13.89" capacity="1800" modes="car,pt" permlanes="1"/>
+  </links>
+</network>"""
+    
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.xml").write_text(config, encoding="utf-8")
+    (src / "plans.xml").write_text(population, encoding="utf-8")
+    (src / "network.xml").write_text(network, encoding="utf-8")
+    
+    from matsimkit import Scenario
+    # Forzar streaming de population
+    sc = Scenario.load(str(src), crs="EPSG:2154", stream_population=True)
+    out = tmp_path / "out"
+    out.mkdir()
+    payload = sc.export(str(out))
+    sc.close()
+    
+    # Verificar que population se cargó en streaming
+    assert sc.streamed_population is True
+    
+    # Leer config exportado
+    config_out = parse_file(str(out / "config.xml")).root_elem
+    scoring = next(m for m in config_out.find_all("module") if m.get("name") == "scoring")
+    
+    # Encontrar scoringParameters
+    scoring_params = None
+    for block in scoring.find_all("parameterset"):
+        if block.get("type") == "scoringParameters":
+            scoring_params = block
+            break
+    
+    assert scoring_params is not None, "scoringParameters no encontrado"
+    
+    # Verificar modeParams para car y pt (dentro de scoringParameters)
+    mode_params = {}
+    for block in scoring_params.find_all("parameterset"):
+        if block.get("type") == "modeParams":
+            # Find mode param
+            mode = None
+            for p in block.find_all("param"):
+                if p.get("name") == "mode":
+                    mode = p
+                    break
+            if mode is not None:
+                mode_params[mode.get("value")] = block
+    
+    assert "car" in mode_params, "modeParams para 'car' no encontrado con streaming"
+    assert "pt" in mode_params, "modeParams para 'pt' no encontrado con streaming"
+    
+    # Verificar que tienen valores por defecto sensatos
+    for mode_name, block in mode_params.items():
+        params = {p.get("name"): p.get("value") for p in block.find_all("param")}
+        assert params.get("mode") == mode_name
+        assert params.get("constant") == "0.0"
+        assert params.get("dailyMonetaryConstant") == "0.0"
+        assert params.get("marginalUtilityOfTraveling_util_hr") == "-6.0"
+        assert params.get("marginalUtilityOfTraveling_util_hr") == "-6.0"

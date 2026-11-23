@@ -26,12 +26,13 @@ edit_logic = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(edit_logic)
 
 
-def _links_layer(ids=()):
+def _links_layer(ids=(), crs="EPSG:25832"):
     from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsVectorLayer
 
     layer = QgsVectorLayer(
-        "LineString?crs=EPSG:25832&field=id:string(20)&field=from_id:string(20)"
-        "&field=to_id:string(20)&field=length:double&field=freespeed:double"
+        f"LineString?crs={crs}&field=id:string(20)"
+        "&field=from_id:string(20)&field=to_id:string(20)"
+        "&field=length:double&field=freespeed:double"
         "&field=capacity:double&field=permlanes:double&field=modes:string(30)",
         "MATSim links", "memory")
     assert layer.isValid()
@@ -320,12 +321,32 @@ def test_configure_links_defaults_con_nodos(project_pair):
         index = fields.indexOf(name)
         return fields.at(index).defaultValueDefinition().expression()
 
-    assert default("length") == "$length"
+    assert default("length") == "length($geometry)"
     assert default("id") == edit_logic.next_id_expression(links.id())
     assert default("from_id") == edit_logic.endpoint_node_expression(
         nodes.id(), "start_point", 1.0)
     assert default("to_id") == edit_logic.endpoint_node_expression(
         nodes.id(), "end_point", 1.0)
+
+
+def test_default_length_planar_en_crs_geografico(qgis_app):
+    """REGRESIÓN 0.9.6: el default era ``$length`` (longitud ELLIPSOIDAL),
+    que devuelve NaN en escenarios con CRS geográfico y coordenadas
+    planares (equil importado en EPSG:4326) y el formulario de alta abría
+    con length vacío. Ahora es la longitud planar de la geometría."""
+    from qgis.core import QgsGeometry, QgsPointXY, QgsVectorLayerUtils
+
+    from qgis2matsim import layers as layers_module
+
+    layer = _links_layer(crs="EPSG:4326")
+    assert layers_module.configure_session_editing(layer) is True
+    geometry = QgsGeometry.fromPolylineXY(
+        [QgsPointXY(-20000, -5000), QgsPointXY(-19000, -4500)])
+    feature = QgsVectorLayerUtils.createFeature(layer, geometry)
+    value = feature.attribute("length")
+    assert value is not None and value == value, value  # jamás NaN/NULL
+    assert value == pytest.approx(1118.033988749895), value
+
 
 def test_configure_nodes_default_id_consecutivo(qgis_app):
     from qgis.core import QgsPointXY, QgsProject

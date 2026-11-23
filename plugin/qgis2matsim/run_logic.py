@@ -1213,7 +1213,68 @@ SIMWRAPPER_VIZ_FILENAME = "viz-links-qgis2matsim.yaml"
 #: `[VERIFICADO 2026.0]` Sufijos de red que escribe el Controler, en orden de
 #: preferencia. `CompressionType` de `ControllerConfigGroup` es
 #: ``none(""), gzip(".gz"), lz4(".lz4"), zst(".zst")``; con `runId` vacío el
-#: archivo es `output_network.xml<ext>` y con runId `<runId>.output_network.*`.
+#: `[VERIFICADO]` Sufijos de volúmenes de links que escribe el Controler,
+#: en orden de preferencia. `output_links.csv` con compresión.
+LINKS_OUTPUT_SUFFIXES = ("output_links.csv.gz", "output_links.csv.zst",
+                         "output_links.csv")
+
+#: `[VERIFICADO]` Sufijos de trips que escribe el Controler.
+TRIPS_OUTPUT_SUFFIXES = ("output_trips.xml.gz", "output_trips.xml.zst",
+                         "output_trips.xml")
+
+
+def find_output_links(output_dir) -> str:
+    """Nombre (sin ruta) del archivo de volúmenes de links, o ``""`` si no hay."""
+    if not output_dir:
+        return ""
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return ""
+    for suffix in LINKS_OUTPUT_SUFFIXES:
+        matches = [name for name in names
+                   if name.endswith(suffix)
+                   and os.path.isfile(os.path.join(output_dir, name))]
+        if not matches:
+            continue
+        exact = [name for name in matches if name == suffix]
+        if exact:
+            return exact[0]
+        try:
+            matches.sort(
+                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
+                reverse=True)
+        except OSError:
+            matches.sort()
+        return matches[0]
+    return ""
+
+
+def find_output_trips(output_dir) -> str:
+    """Nombre (sin ruta) del archivo de trips, o ``""`` si no hay."""
+    if not output_dir:
+        return ""
+    try:
+        names = os.listdir(output_dir)
+    except OSError:
+        return ""
+    for suffix in TRIPS_OUTPUT_SUFFIXES:
+        matches = [name for name in names
+                   if name.endswith(suffix)
+                   and os.path.isfile(os.path.join(output_dir, name))]
+        if not matches:
+            continue
+        exact = [name for name in matches if name == suffix]
+        if exact:
+            return exact[0]
+        try:
+            matches.sort(
+                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
+                reverse=True)
+        except OSError:
+            matches.sort()
+        return matches[0]
+    return ""
 NETWORK_OUTPUT_SUFFIXES = ("output_network.xml.gz", "output_network.xml.lz4",
                            "output_network.xml.zst", "output_network.xml")
 

@@ -186,53 +186,131 @@ def test_alta_de_link_via_journal_y_undo_la_elimina(tmp_path):
 
 
 
-def test_alta_de_link_con_nodos_pendientes_explica_el_orden(tmp_path):
-    """REGRESIÓN: registrar links con nodos dibujados-sin-registrar avisa
-    el orden correcto («MATSim nodes» primero), no solo «inexistente(s)»."""
+def _pending_network_layers(gpkg):
+    """Capas de sesión hermana con un nodo y un link dibujados pendientes."""
     from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
                            QgsVectorLayer)
 
-    from qgis2matsim.mainPlugin import MatsimPlugin
-
-    gpkg = _session_gpkg(tmp_path)
     nodes = QgsVectorLayer(f"{gpkg}|layername=mk_nodes",
                            "MATSim nodes", "ogr")
     links = QgsVectorLayer(f"{gpkg}|layername=mk_links",
                            "MATSim links", "ogr")
     project = QgsProject.instance()
     project.addMapLayers([nodes, links])
+    nodes.startEditing()
+    node = QgsFeature(nodes.fields())
+    node.setAttribute("id", "n9")
+    node.setAttribute("x", 100.0)
+    node.setAttribute("y", 100.0)
+    node.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(100, 100)))
+    assert nodes.addFeature(node)
+    links.startEditing()
+    link = QgsFeature(links.fields())
+    link.setAttribute("id", "l9")
+    link.setAttribute("from_id", "n9")
+    link.setAttribute("to_id", "n1")
+    link.setAttribute("length", 300.0)
+    link.setAttribute("freespeed", 13.89)
+    link.setAttribute("capacity", 1800.0)
+    link.setAttribute("permlanes", 1.0)
+    link.setAttribute("modes", "car")
+    link.setGeometry(QgsGeometry.fromPolylineXY(
+        [QgsPointXY(100, 100), QgsPointXY(0, 0)]))
+    assert links.addFeature(link)
+    return project, nodes, links
+
+
+def test_registrar_links_con_nodos_pendientes_registra_en_un_paso(tmp_path):
+    """REGRESIÓN 0.9.6: un link nuevo con extremos dibujados-sin-registrar
+    se registra en UNA acción — el alta de los nodos de la hermana
+    «MATSim nodes» entra al journal antes que los links y AMBAS capas se
+    confirman (antes exigía registrar los nodos primero y el error dejaba
+    el flujo del corte de link sin salida)."""
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    project, nodes, links = _pending_network_layers(gpkg)
     iface = _Iface(links)
     plugin = MatsimPlugin(iface)
     try:
-        # nodo dibujado SIN registrar + link que lo usa como extremo
-        nodes.startEditing()
-        node = QgsFeature(nodes.fields())
-        node.setAttribute("id", "n9")
-        node.setAttribute("x", 100.0)
-        node.setAttribute("y", 100.0)
-        node.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(100, 100)))
-        assert nodes.addFeature(node)
-        links.startEditing()
-        link = QgsFeature(links.fields())
-        link.setAttribute("id", "l9")
-        link.setAttribute("from_id", "n9")
-        link.setAttribute("to_id", "n1")
-        link.setAttribute("length", 300.0)
-        link.setAttribute("freespeed", 13.89)
-        link.setAttribute("capacity", 1800.0)
-        link.setAttribute("permlanes", 1.0)
-        link.setAttribute("modes", "car")
-        link.setGeometry(QgsGeometry.fromPolylineXY(
-            [QgsPointXY(100, 100), QgsPointXY(0, 0)]))
-        assert links.addFeature(link)
+        plugin._register_network_edits()
+        assert iface.bar.critical == [], iface.bar.critical
+        text = iface.bar.success[0]
+        assert "alta(s) de nodos dibujados en «MATSim nodes»" in text
+        # ambas capas quedaron confirmadas (buffer vacío, fuera de edición)
+        assert not links.isEditable() and not nodes.isEditable()
+        # journal: nodo primero, link después; export los lleva al XML
+        sc = Scenario.edit_session(gpkg)
+        try:
+            assert sc.journal_report["applied"] == 2
+            assert "n9" in sc.docs["network"].nodes
+            assert "l9" in sc.docs["network"].links
+        finally:
+            sc.close()
+        out = tmp_path / "out"
+        from matsimkit.cli import main
+        assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+        network = (out / "network.xml").read_text(encoding="utf-8")
+        assert '<node id="n9" x="100" y="100"/>' in network
+        assert 'from="n9" id="l9"' in network
+    finally:
+        project.removeMapLayers([nodes.id(), links.id()])
+
+
+def test_registrar_links_con_fallo_parcial_revienta_el_journal(tmp_path):
+    """REGRESIÓN B1 (0.9.6): un fallo a mitad (nodo válido ya journalizado
+    + nodo inválido) debe revertir DE VERDAD — cada add_* commitea su
+    savepoint y close() no deshace nada, así que el reintento no puede
+    chocar con ids duplicados."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    project, nodes, links = _pending_network_layers(gpkg)
+    iface = _Iface(links)
+    plugin = MatsimPlugin(iface)
+    try:
+        # n9 es válido; n10 llega dibujado SIN coordenadas (se rechaza):
+        # el registro journaliza n9 y luego falla por n10.
+        junk = QgsFeature(nodes.fields())
+        junk.setAttribute("id", "n10")
+        junk.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(50, 50)))
+        assert nodes.addFeature(junk)
 
         plugin._register_network_edits()
-        assert iface.bar.critical
+
+        assert iface.bar.critical, iface.bar.success
         text = iface.bar.critical[0]
-        assert "n9 están dibujados SIN registrar" in text
-        assert "nodo(s) extremo(s) inexistente(s): n9" in text
-        assert "«MATSim nodes»" in text
-        assert "ANTES que esta capa" in text
+        assert "n10" in text and "alta sin x" in text
+        assert "NADA quedó registrado" in text
+        # el alta de n9 (journalizada ANTES del fallo) quedó revertida
+        sc = Scenario.edit_session(gpkg)
+        try:
+            assert sc.journal_report["applied"] == 0
+            assert "n9" not in sc.docs["network"].nodes
+        finally:
+            sc.close()
+        assert links.isEditable() and nodes.isEditable()
+
+        # Clear message bars for second call
+        iface.bar.critical.clear()
+        iface.bar.success.clear()
+
+        # reintento tras corregir n10: SIN trampa de «id duplicado»
+        for feature in nodes.editBuffer().addedFeatures().values():
+            if feature["id"] == "n10":
+                fid = feature.id()
+                nodes.changeAttributeValue(fid, nodes.fields().indexOf("x"),
+                                           50.0)
+                nodes.changeAttributeValue(fid, nodes.fields().indexOf("y"),
+                                           50.0)
+        plugin._register_network_edits()
+
+        assert iface.bar.critical == [], iface.bar.critical
+        assert ("alta(s) de nodos dibujados en «MATSim nodes»"
+                in iface.bar.success[-1])
+        assert not links.isEditable() and not nodes.isEditable()
     finally:
         nodes.rollBack()
         links.rollBack()

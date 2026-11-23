@@ -58,12 +58,19 @@ Este documento registra las funcionalidades planificadas y las ideas para conver
       formulario llega precargado — id consecutivo libre, length de la
       geometría, x/y del nodo, from_id/to_id del nodo más cercano a cada
       extremo (1 m) — editable y sin pisar lo que el usuario escribe.
-      **Corte de link (F5.4, 0.9.5)**: «Dividir link en un punto» parte un
+      **Registro en un paso (0.9.6)**: «Registrar ediciones de red» sobre
+      links journaliza y confirma TAMBIÉN los nodos dibujados de la hermana
+      «MATSim nodes» cuando un link nuevo los usa como extremos (antes
+      exigía registrar la capa de nodos primero); el autollenado de length
+      usa la longitud planar (`length($geometry)`) — `$length` elipsoidal
+      devolvía NaN en CRS geográficos con coordenadas planares. **Corte de
+      link (F5.4, 0.9.5)**: «Dividir link en un punto» parte un
       link existente en dos mitades sobre un nodo nuevo (o interior
       existente), journalizado atómicamente (borrado + altas en el grupo
       «edit»), con undo byte-identical, `sync_nodes_table` y aviso de
-      entradas de replay ignoradas. Renombrar/recablear entidades
-      EXISTENTES sigue sin ser editable (ver BACKLOG.md).
+      entradas de replay ignoradas.
+      Renombrar/recablear entidades EXISTENTES sigue sin ser editable (ver
+      BACKLOG.md).
 - [ ] **Editor de Transporte Público**: Gestión visual de paradas y líneas de `transitSchedule.xml`.
 - [ ] **Changesets**: Guardar "estados" de edición (ej. "Escenario Base" vs "Con nueva línea de bus") para comparar.
 

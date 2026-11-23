@@ -7,8 +7,14 @@
     <x>0</x>
     <y>0</y>
     <width>620</width>
-    <height>600</height>
+    <height>650</height>
    </rect>
+  </property>
+  <property name="minimumSize">
+   <size>
+    <width>580</width>
+    <height>500</height>
+   </size>
   </property>
   <property name="windowTitle">
    <string>Exportar escenario MATSim</string>
@@ -197,8 +203,34 @@
         </property>
        </widget>
       </item>
+      <item>
+       <widget class="QPushButton" name="cleanPopulationButton">
+        <property name="toolTip">
+         <string>Limpia el population.xml exportado: elimina todos los atributos 'undefined' que rompen PlanRouter.</string>
+        </property>
+        <property name="text">
+         <string>Limpiar population.xml (emergencia)</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
+   </item>
+   <item>
+    <spacer name="verticalSpacer">
+     <property name="orientation">
+      <enum>Qt::Vertical</enum>
+     </property>
+     <property name="sizeHint">
+      <size>
+       <width>20</width>
+       <height>40</height>
+      </size>
+     </property>
+     <property name="sizeType">
+      <enum>QSizePolicy::Expanding</enum>
+     </property>
+    </spacer>
    </item>
    <item>
     <widget class="QDialogButtonBox" name="buttonBox">

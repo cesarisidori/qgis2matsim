@@ -136,7 +136,7 @@ def test_export_cli_replay_journal(tmp_path, fx):
     statuses = {e["file"]: e["status"] for e in ej["files"]}
     assert statuses["network.xml"] == "reserialized"
     assert statuses["config.xml"] == "reserialized"
-    assert statuses["population.xml"] == "verbatim"
+    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
 
     # releer el journal en un segundo export reproduce el mismo resultado
     out2 = tmp_path / "out2"

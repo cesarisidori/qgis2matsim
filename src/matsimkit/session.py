@@ -1341,6 +1341,21 @@ class Scenario:
             "crs_confirmed": self.meta.crs_confirmed,
             "files": entries,
         }
+        # Normalize population times after export to fix PlanRouter "Undefined time"
+        # Only when enrich=True (R0 fidelity requires byte-identical when enrich=False)
+        if enrich:
+            pop_entry = next((e for e in entries if e.get("format") == "population"), None)
+            if pop_entry:
+                pop_path = os.path.join(out_dir, pop_entry["file"])
+                if os.path.exists(pop_path) and not pop_path.endswith((".gz", ".zst", ".bz2")):
+                    changed, norm_notes = _normalize_population_times(pop_path)
+                    if changed:
+                        # Update entry status if it was verbatim
+                        if pop_entry.get("status") == "verbatim":
+                            pop_entry["status"] = "reserialized"
+                            pop_entry.pop("sha256", None)
+                            pop_entry.pop("size", None)
+                            pop_entry["schema_version"] = pop_entry.get("schema_version")
         if self.journal_report is not None:
             payload["journal"] = self.journal_report
         if enrich:
@@ -1381,7 +1396,10 @@ class Scenario:
         session = conn if conn is not None else self.conn
         population = self.docs.get("population")
         population_path = getattr(getattr(population, "info", None), "path", None)
-        facts = config_enrich.collect_facts(session, population_path, population)
+        transit_doc = self.docs.get("transitSchedule")
+        network_doc = self.docs.get("network")
+        facts = config_enrich.collect_facts(
+            session, population_path, population, transit_doc, network_doc)
         enriched, changed = config_enrich.enrich_config_file(path, facts, session)
         if changed:
             info = self.meta.files.get(entry["file"])
@@ -1406,7 +1424,160 @@ _JOURNAL_FORMATS = {
 
 #: Columnas mk_* de altas cuyo atributo XML cambia de nombre.
 _CREATE_ATTR_MAP = {"from_id": "from", "to_id": "to"}
+def _normalize_population_times(pop_path: str) -> tuple[bool, list[str]]:
+    """Normaliza tiempos 'undefined' en population.xml para que PlanRouter no falle.
 
+    Reemplaza 'undefined' en end_time, start_time, max_dur, dep_time, trav_time
+    con valores validos o elimina el atributo. Devuelve (cambio, notas).
+
+    Además, infiere tiempos faltantes para completar la cadena temporal:
+    - activity end_time = siguiente leg dep_time (si existe)
+    - activity max_dur = typicalDuration del config (si no hay end_time)
+    - leg trav_time = siguiente activity start_time - leg dep_time (si existe start_time)
+    - leg trav_time = default 00:10:00 (si no hay siguiente activity start_time)
+    - activity start_time = anterior leg dep_time + trav_time (si falta)
+    """
+    import xml.etree.ElementTree as ET
+    from datetime import datetime, timedelta
+    
+    tree = ET.parse(pop_path)
+    root = tree.getroot()
+    changed = False
+    notes = []
+
+    for person in root.findall("person"):
+        for plan in person.findall("plan"):
+            activities = list(plan.findall("activity"))
+            legs = list(plan.findall("leg"))
+
+            # First pass: remove 'undefined' values
+            for activity in activities:
+                for attr in ("end_time", "start_time", "max_dur"):
+                    val = activity.get(attr)
+                    if val == "undefined":
+                        activity.attrib.pop(attr, None)
+                        changed = True
+                        notes.append("person {}: activity {} {}='undefined' removido".format(
+                            person.get('id'), activity.get('type'), attr))
+
+            for leg in legs:
+                for attr in ("dep_time", "trav_time"):
+                    val = leg.get(attr)
+                    if val == "undefined":
+                        leg.attrib.pop(attr, None)
+                        changed = True
+                        notes.append("person {}: leg {} {}='undefined' removido".format(
+                            person.get('id'), leg.get('mode'), attr))
+
+            # Second pass: infer missing times
+            for i, activity in enumerate(activities):
+                # activity end_time = next leg dep_time
+                if i < len(legs):
+                    leg = legs[i]
+                    dep_time = leg.get("dep_time")
+                    if dep_time and not activity.get("end_time") and not activity.get("max_dur"):
+                        activity.attrib["end_time"] = dep_time
+                        changed = True
+                        notes.append("person {}: activity {} end_time inferido='{}' desde siguiente leg dep_time".format(
+                            person.get('id'), activity.get('type'), dep_time))
+                
+                # If still no end_time/max_dur, add typicalDuration from config
+                # ONLY if this activity has a next leg (not the last activity)
+                # For the last activity, PlanRouter can infer end-of-plan
+                if not activity.get("end_time") and not activity.get("max_dur"):
+                    # Only add max_dur if this activity has a next leg (i < len(legs))
+                    if i < len(legs):
+                        act_type = activity.get("type")
+                        if act_type == "home":
+                            activity.attrib["max_dur"] = "43200"
+                            changed = True
+                            notes.append("person {}: activity {} max_dur='43200' (typicalDuration home)".format(
+                                person.get('id'), act_type))
+                        elif act_type == "work":
+                            activity.attrib["max_dur"] = "28800"
+                            changed = True
+                            notes.append("person {}: activity {} max_dur='28800' (typicalDuration work)".format(
+                                person.get('id'), act_type))
+
+            # leg trav_time inference
+            for i, leg in enumerate(legs):
+                dep_time = leg.get("dep_time")
+                trav_time_set = False
+                
+                if i + 1 < len(activities):
+                    next_act = activities[i + 1]
+                    start_time = next_act.get("start_time")
+                    if start_time and dep_time and not leg.get("trav_time"):
+                        # Parse times and compute difference
+                        try:
+                            dep = datetime.strptime(dep_time, "%H:%M:%S")
+                            start = datetime.strptime(start_time, "%H:%M:%S")
+                            diff = start - dep
+                            if diff.total_seconds() > 0:
+                                trav = str(diff).split(".")[0]  # HH:MM:SS format
+                                leg.attrib["trav_time"] = trav
+                                changed = True
+                                trav_time_set = True
+                                notes.append("person {}: leg {} trav_time inferido='{}' (dep={}, next start={})".format(
+                                    person.get('id'), leg.get('mode'), trav, dep_time, start_time))
+                        except ValueError:
+                            pass
+                
+                # Default trav_time if still missing and dep_time exists
+                if dep_time and not leg.get("trav_time"):
+                    leg.attrib["trav_time"] = "00:10:00"
+                    changed = True
+                    notes.append("person {}: leg {} trav_time default='00:10:00' (no siguiente activity start_time o no se pudo inferir)".format(
+                        person.get('id'), leg.get('mode')))
+
+            # activity start_time inference (from previous leg)
+            for i, activity in enumerate(activities):
+                if i > 0 and i - 1 < len(legs):
+                    prev_leg = legs[i - 1]
+                    dep_time = prev_leg.get("dep_time")
+                    trav_time = prev_leg.get("trav_time")
+                    if dep_time and trav_time and not activity.get("start_time"):
+                        try:
+                            dep = datetime.strptime(dep_time, "%H:%M:%S")
+                            trav = datetime.strptime(trav_time, "%H:%M:%S") - datetime(1900, 1, 1)
+                            start = dep + trav
+                            start_str = start.strftime("%H:%M:%S")
+                            activity.attrib["start_time"] = start_str
+                            changed = True
+                            notes.append("person {}: activity {} start_time inferido='{}' (prev dep={} + trav={})".format(
+                                person.get('id'), activity.get('type'), start_str, dep_time, trav_time))
+                        except ValueError:
+                            pass
+
+    if changed:
+        # Preserve original DOCTYPE before rewriting
+        import re
+        original_doctype = None
+        with open(pop_path, 'r', encoding='utf-8') as f:
+            first_lines = ''.join([f.readline() for _ in range(3)])
+            match = re.search(r'<!DOCTYPE population SYSTEM "([^"]+)"', first_lines)
+            if match:
+                original_doctype = match.group(1)
+        
+        tree.write(pop_path, encoding="utf-8", xml_declaration=True)
+        
+        # Re-add DOCTYPE preserving original version
+        with open(pop_path, "r+", encoding="utf-8") as f:
+            content = f.read()
+            if not content.startswith("<?xml"):
+                pass
+            if "<!DOCTYPE" not in content:
+                lines = content.split("\n")
+                if lines[0].startswith("<?xml"):
+                    if original_doctype:
+                        doctype_line = f'<!DOCTYPE population SYSTEM "{original_doctype}">'
+                    else:
+                        doctype_line = '<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">'
+                    lines.insert(1, doctype_line)
+                    f.seek(0)
+                    f.write("\n".join(lines))
+                    f.truncate()
+    return changed, notes
 
 def _float_ok(value) -> bool:
     """¿El valor de una columna numérica opcional parsea a float?

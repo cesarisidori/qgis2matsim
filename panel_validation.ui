@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>ValidationPanel</class>
+ <widget class="QDockWidget" name="ValidationPanel">
+  <property name="geometry">
+   <rect>
+    <x>0</x>
+    <y>0</y>
+    <width>958</width>
+    <height>725</height>
+   </rect>
+  </property>
+  <property name="windowTitle">
+   <string>Validación MATSim</string>
+  </property>
+  <widget class="QWidget" name="dockContents">
+   <layout class="QVBoxLayout" name="mainLayout">
+    <item>
+     <layout class="QFormLayout" name="gpkgLayout">
+      <item row="0" column="0">
+       <widget class="QLabel" name="gpkgLabel">
+        <property name="text">
+         <string>GPKG de sesión</string>
+        </property>
+        <property name="buddy">
+         <cstring>gpkgWidget</cstring>
+        </property>
+       </widget>
+      </item>
+      <item row="0" column="1">
+       <widget class="QgsFileWidget" name="gpkgWidget">
+        <property name="toolTip">
+         <string>GeoPackage creado al importar el escenario; sus findings persistidos (mk_findings) se leen sin revalidar.</string>
+        </property>
+        <property name="filter">
+         <string>GeoPackage (*.gpkg)</string>
+        </property>
+        <property name="storageMode">
+         <enum>QgsFileWidget::GetFile</enum>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+    <item>
+     <layout class="QHBoxLayout" name="actionsLayout">
+      <item>
+       <widget class="QPushButton" name="loadButton">
+        <property name="toolTip">
+         <string>Relee los findings persistidos en mk_findings (rápido, sin cargar el escenario).</string>
+        </property>
+        <property name="text">
+         <string>Cargar findings</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="revalidateButton">
+        <property name="toolTip">
+         <string>Ejecuta todas las reglas del escenario en segundo plano (QgsTask) y persiste el resultado en el GPKG.</string>
+        </property>
+        <property name="text">
+         <string>Revalidar</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="exportButton">
+        <property name="toolTip">
+         <string>Escribe un archivo SARIF 2.1.0 con los findings mostrados, usando el mismo formateador que la CLI de matsimkit.</string>
+        </property>
+        <property name="text">
+         <string>Exportar SARIF</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer name="actionsSpacer">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+        <property name="sizeHint" stdset="0">
+         <size>
+          <width>20</width>
+          <height>20</height>
+         </size>
+        </property>
+       </spacer>
+      </item>
+      <item>
+       <widget class="QComboBox" name="severityCombo">
+        <property name="toolTip">
+         <string>Filtra la tabla por severidad; el resumen cuenta solo findings activos.</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+    <item>
+     <widget class="QCheckBox" name="autoRevalidateCheck">
+      <property name="toolTip">
+       <string>Si el GPKG no tiene findings persistidos, valida en segundo plano al ligarlo (sin bloquear la GUI). Desactívalo para validar solo con «Revalidar».</string>
+      </property>
+      <property name="text">
+       <string>Revalidar automáticamente si el GPKG no tiene findings</string>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <layout class="QHBoxLayout" name="timeoutLayout">
+      <item>
+       <widget class="QLabel" name="timeoutLabel">
+        <property name="toolTip">
+         <string>Segundos máximos para esperar la revalidación (0 = sin límite, default 300). Si el GPKG está bloqueado o el escenario es enorme, auméntelo.</string>
+        </property>
+        <property name="text">
+         <string>Timeout revalidación (s)</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QSpinBox" name="timeoutSpin">
+        <property name="toolTip">
+         <string>Timeout en segundos (0 = sin límite, default 300).</string>
+        </property>
+        <property name="minimum">
+         <number>0</number>
+        </property>
+        <property name="maximum">
+         <number>3600</number>
+        </property>
+        <property name="singleStep">
+         <number>60</number>
+        </property>
+        <property name="value">
+         <number>300</number>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </item>
+    <item>
+     <widget class="QLabel" name="summaryLabel">
+      <property name="text">
+       <string>Sin findings.</string>
+      </property>
+      <property name="wordWrap">
+       <bool>true</bool>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QTableWidget" name="findingsTable">
+      <property name="toolTip">
+       <string>Regla / severidad / entidad / mensaje. Menú contextual por fila para crear o quitar waivers.</string>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QLabel" name="tableInfoLabel">
+      <property name="visible">
+       <bool>false</bool>
+      </property>
+      <property name="wordWrap">
+       <bool>true</bool>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QLabel" name="statusLabel">
+      <property name="visible">
+       <bool>false</bool>
+      </property>
+      <property name="wordWrap">
+       <bool>true</bool>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QProgressBar" name="progressBar">
+      <property name="visible">
+       <bool>false</bool>
+      </property>
+      <property name="value">
+       <number>0</number>
+      </property>
+      <property name="format">
+       <string>%p%</string>
+      </property>
+     </widget>
+    </item>
+   </layout>
+  </widget>
+ </widget>
+ <customwidgets>
+  <customwidget>
+   <class>QgsFileWidget</class>
+   <extends>QWidget</extends>
+   <header>qgsfilewidget.h</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
+ <resources/>
+ <connections/>
+</ui>

@@ -39,6 +39,7 @@ from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 from .counts_logic import (load_counts_scale, read_counts_scale_factor,
                            save_counts_scale)
 from .dialogs import ConfigDialog, _detach_task
+from .layers import load_simulation_outputs
 from .run_logic import (RunConfig, available_ram_mb, classify_run_end,
                         estimate_scenario_gb, load_run_paths, load_toolchain,
                         memory_warnings, save_run_paths, validate_run_inputs)
@@ -496,7 +497,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
             self._offer_results(self._last_output)
 
     def _offer_results(self, output_dir):
-        """F3.2: tras un cierre correcto, ofrece abrir la carpeta de salida.
+        """F3.2 + F3.3: tras un cierre correcto, carga resultados y ofrece abrir carpeta.
 
         Se ejecuta en el hilo de UI (slot de `taskCompleted`/`taskTerminated`),
         nunca en el hilo del task: `iface` y los diálogos son objetos del GUI.
@@ -505,6 +506,12 @@ class RunPanel(QDockWidget, FORM_CLASS):
         """
         if not output_dir or not os.path.isdir(output_dir):
             return
+
+        # F3.3: Carga automática de resultados como capas
+        loaded, warnings = load_simulation_outputs(output_dir, self.iface)
+        for warning in warnings:
+            self._push("pushWarning", warning)
+
         try:
             parent = (self.iface.mainWindow() if self.iface is not None
                       else self.window())

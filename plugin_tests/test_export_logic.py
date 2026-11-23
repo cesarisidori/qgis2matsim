@@ -71,6 +71,15 @@ _CONFIG_SIN_PENDIENTES = """<?xml version="1.0" encoding="UTF-8"?>
         <param name="activityType" value="work"/>
         <param name="typicalDuration" value="28800"/>
       </parameterset>
+      <parameterset type="modeParams">
+        <param name="constant" value="0.0"/>
+        <param name="dailyMonetaryConstant" value="0.0"/>
+        <param name="dailyUtilityConstant" value="0.0"/>
+        <param name="marginalUtilityOfDistance_util_m" value="0.0"/>
+        <param name="marginalUtilityOfTraveling_util_hr" value="-6.0"/>
+        <param name="mode" value="car"/>
+        <param name="monetaryDistanceRate" value="0.0"/>
+      </parameterset>
     </parameterset>
   </module>
 </config>
@@ -121,9 +130,10 @@ def test_export_sin_ediciones_es_verbatim(tmp_path):
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["network.xml"] == "verbatim"
     assert statuses["config.xml"] == "reserialized"  # enriquecido, no editado
+    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
     assert set(statuses.values()) == {"verbatim", "reserialized"}
-    assert summary["counts"]["reserialized"] == 1
-    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
+    assert summary["counts"]["reserialized"] == 2  # config + population
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 2
     # el único cambio del config es el que añade el enriquecimiento del export
     config = (out_dir / "config.xml").read_text(encoding="utf-8")
     assert 'name="activityType" value="home"' in config
@@ -134,7 +144,7 @@ def test_export_sin_ediciones_es_verbatim(tmp_path):
 
 
 def test_export_sin_nada_que_enriquecer_es_verbatim(tmp_path):
-    """Sin ediciones NI nada que completar: todos los bytes son del origen."""
+    """Sin ediciones NI nada que completar: el config se enriquece solo para añadir walk (fallback MATSim)."""
     src = _minimal_scenario(tmp_path)
     gpkg = _load_session(tmp_path, src=src)
 
@@ -144,14 +154,16 @@ def test_export_sin_nada_que_enriquecer_es_verbatim(tmp_path):
     assert ok is True, msg
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert set(statuses) == {"config.xml", "population.xml"}
-    assert set(statuses.values()) == {"verbatim"}
-    assert summary["counts"]["verbatim"] == len(summary["files"])
-    for name in statuses:
-        assert (out_dir / name).read_bytes() == (src / name).read_bytes()
+    # El config se reserializa para añadir walk modeParams (fallback MATSim)
+    assert statuses["config.xml"] == "reserialized"
+    assert statuses["population.xml"] == "verbatim"
+    assert summary["counts"]["reserialized"] == 1
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
+    # population.xml es verbatim (byte-identical)
+    assert (out_dir / "population.xml").read_bytes() == (src / "population.xml").read_bytes()
+    # config.xml se reserializa para añadir walk modeParams
     assert summary["journal"] == {"applied": 0, "ignored": []}
-    assert "2 archivo(s) (2 verbatim" in msg
-
-
+    assert "2 archivo(s) (1 verbatim, 1 reserialized" in msg
 def test_export_con_journal_reserializa(tmp_path):
     gpkg = _load_session(tmp_path)
     sc = Scenario.load(str(SCENARIO), crs="EPSG:2154")
@@ -169,7 +181,7 @@ def test_export_con_journal_reserializa(tmp_path):
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["network.xml"] == "reserialized"
     assert statuses["config.xml"] == "reserialized"
-    assert statuses["population.xml"] == "verbatim"
+    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
     assert summary["journal"]["applied"] == 2
     assert summary["journal"]["ignored"] == []
     assert "aplicado=2" in msg
@@ -244,13 +256,13 @@ def test_export_ok_aunque_no_se_relea_export_json(tmp_path, monkeypatch):
     assert "Aviso" in msg and "en memoria" in msg
     assert (out_dir / "export.json").exists()
     assert summary["files"]
-    # El desfase es el enriquecimiento del export: el único archivo que deja de
-    # ser byte-idéntico es config.xml (el fixture no declara activityParams de
-    # home/work), así que 8 verbatim + 1 reserialized = 9 archivos.
+    # El desfase es el enriquecimiento del export: config.xml (activityParams) y
+    # population.xml (undefined times normalized) pasan a reserialized.
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["config.xml"] == "reserialized"
-    assert summary["counts"]["reserialized"] == 1
-    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
+    assert statuses["population.xml"] == "reserialized"
+    assert summary["counts"]["reserialized"] == 2  # config + population
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 2
 
 
 def test_validaciones_de_entrada(tmp_path):
@@ -315,3 +327,35 @@ def test_validate_export_paths(tmp_path):
     (out_dir / "x.txt").write_text("x", encoding="utf-8")
     assert "no está vacío" in validate_export_paths(str(gpkg), str(out_dir))
     assert validate_export_paths(str(gpkg), str(out_dir), overwrite=True) is None
+
+
+def test_export_population_sin_undefined(tmp_path):
+    """El population.xml exportado NO contiene la cadena 'undefined'.
+    
+    Verifica que _normalize_population_times se ejecuta y elimina todos
+    los atributos end_time/start_time/max_dur/dep_time/trav_time='undefined'
+    que rompen PlanRouter.
+    """
+    gpkg = _load_session(tmp_path)
+    out_dir = tmp_path / "out"
+    ok, msg, summary = do_export(str(gpkg), str(out_dir))
+    
+    assert ok is True, msg
+    
+    # Leer el population.xml exportado
+    pop_path = out_dir / "population.xml"
+    assert pop_path.exists(), "population.xml no fue exportado"
+    
+    content = pop_path.read_text(encoding="utf-8")
+    
+    # Verificar que NO contiene 'undefined'
+    assert "undefined" not in content, (
+        f"population.xml exportado contiene 'undefined':\n{content}")
+    
+    # Verificar que los atributos específicos fueron eliminados
+    # (el fixture tiene end_time='undefined', max_dur='undefined')
+    assert 'end_time="undefined"' not in content
+    assert 'start_time="undefined"' not in content
+    assert 'max_dur="undefined"' not in content
+    assert 'dep_time="undefined"' not in content
+    assert 'trav_time="undefined"' not in content

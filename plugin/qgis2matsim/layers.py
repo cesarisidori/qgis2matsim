@@ -8,7 +8,8 @@ Solo se usa desde el hilo GUI (antes de crear el `QgsTask` o tras
 import os
 
 from qgis.core import (QgsDefaultValue, QgsFeatureRequest,
-                       QgsFieldConstraints, QgsProject, QgsVectorLayer)
+                       QgsFieldConstraints, QgsProject, QgsVectorLayer,
+                       QgsRasterLayer, QgsMessageLog, Qgis)
 from qgis.PyQt.QtCore import QObject
 
 from .edit_logic import (EDITABLE_LINK_ATTRS, LINK_DEFAULTS,
@@ -393,7 +394,9 @@ def configure_session_editing(layer) -> bool:
     - valores por defecto de «MATSim links»: ``modes='car'``,
       ``capacity=3600``, ``freespeed=13.89``, ``permlanes=1`` (solo al crear:
       sin `applyOnUpdate`, que pisaría ediciones del usuario);
-    - autollenado al crear (0.9.4): ``length=$length`` (longitud dibujada),
+    - autollenado al crear (0.9.4): ``length=length($geometry)`` (longitud
+      PLANAR dibujada — ``$length`` es elipsoidal y devuelve NaN en escenarios
+      con CRS geográfico y coordenadas planares, p. ej. equil en 4326),
       ``id`` = siguiente número libre y, si la capa «MATSim nodes» está en el
       proyecto, ``from_id``/``to_id`` = id del nodo más cercano a cada
       extremo dentro de 1 m; la forma de digitalización trae los valores
@@ -428,7 +431,7 @@ def configure_session_editing(layer) -> bool:
     defaults: dict[str, str] = {}
     if table == "mk_links":
         defaults = dict(LINK_DEFAULTS)
-        defaults["length"] = "$length"
+        defaults["length"] = "length($geometry)"
         defaults["id"] = next_id_expression(layer.id())
         nodes = _sibling_session_layer(layer, "mk_nodes")
         if nodes is not None:
@@ -557,3 +560,106 @@ def add_gpkg_layers(gpkg_path, layer_names):
             "QGIS2MATSim", Qgis.Warning)
         break
     return loaded, missing
+
+
+def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str]]:
+    """Carga los resultados de una simulación MATSim como capas en QGIS.
+
+    Busca y carga (en este orden, si existen):
+    1. ``output_network.xml*`` → capa vectorial de red (QgsVectorLayer)
+    2. ``output_links.csv*`` → capa vectorial de volúmenes (QgsVectorLayer, joinable a la red)
+    3. ``output_trips.xml*`` → capa vectorial de trips (QgsVectorLayer)
+
+    Returns:
+        ``(cargadas, avisos)``: nombres de capas cargadas y mensajes de aviso.
+    """
+    from .run_logic import (find_output_network, find_output_links,
+                            find_output_trips, NETWORK_OUTPUT_SUFFIXES,
+                            LINKS_OUTPUT_SUFFIXES, TRIPS_OUTPUT_SUFFIXES)
+
+    if not output_dir or not os.path.isdir(output_dir):
+        return [], ["Directorio de salida no existe o no es válido"]
+
+    loaded = []
+    warnings = []
+    # 1. Red de salida
+    network_file = find_output_network(output_dir)
+    if network_file:
+        network_path = os.path.join(output_dir, network_file)
+        # Si es .gz, intentar descomprimir o buscar versión sin comprimir
+        if network_file.endswith('.gz'):
+            # Intentar cargar con OGR (no soporta .gz directo para network)
+            # Buscar versión sin comprimir
+            uncompressed = network_file[:-3]  # quitar .gz
+            uncompressed_path = os.path.join(output_dir, uncompressed)
+            if os.path.exists(uncompressed_path):
+                network_path = uncompressed_path
+                network_file = uncompressed
+            else:
+                warnings.append(f"Red comprimida detectada ({network_file}): QGIS no la carga directamente. Descomprímala a {uncompressed} o use 'output_network.xml' sin comprimir.")
+                network_file = None
+        if network_file:
+            layer = QgsVectorLayer(network_path, f"MATSim Output Network ({network_file})", "ogr")
+            if layer.isValid():
+                QgsProject.instance().addMapLayer(layer)
+                loaded.append(f"Output Network: {network_file}")
+                if iface:
+                    iface.messageBar().pushSuccess("QGIS2MATSim",
+                        f"Cargada red de salida: {network_file}")
+            else:
+                warnings.append(f"No se pudo cargar la red: {network_file}")
+
+    # 2. Volúmenes de links
+    links_file = find_output_links(output_dir)
+    if links_file:
+        links_path = os.path.join(output_dir, links_file)
+        if links_file.endswith('.gz'):
+            # Buscar versión sin comprimir
+            uncompressed = links_file[:-3]
+            uncompressed_path = os.path.join(output_dir, uncompressed)
+            if os.path.exists(uncompressed_path):
+                links_path = uncompressed_path
+                links_file = uncompressed
+            else:
+                warnings.append(f"Links comprimidos ({links_file}): QGIS no los carga directamente. Descomprímalos a {uncompressed} o use 'output_links.csv' sin comprimir.")
+                links_file = None
+        if links_file:
+            # output_links.csv es CSV, cargar como vectorial delimitada
+            uri = f"file:///{links_path}?type=csv&detectTypes=yes&geomType=none&subsetIndex=no&watchFile=no"
+            layer = QgsVectorLayer(uri, f"MATSim Output Links ({links_file})", "delimitedtext")
+            if layer.isValid():
+                QgsProject.instance().addMapLayer(layer)
+                loaded.append(f"Output Links: {links_file}")
+                if iface:
+                    iface.messageBar().pushSuccess("QGIS2MATSim",
+                        f"Cargados volúmenes de links: {links_file}")
+            else:
+                warnings.append(f"No se pudo cargar volúmenes de links: {links_file}")
+
+    # 3. Trips
+    trips_file = find_output_trips(output_dir)
+    if trips_file:
+        trips_path = os.path.join(output_dir, trips_file)
+        if trips_file.endswith('.gz'):
+            uncompressed = trips_file[:-3]
+            uncompressed_path = os.path.join(output_dir, uncompressed)
+            if os.path.exists(uncompressed_path):
+                trips_path = uncompressed_path
+                trips_file = uncompressed
+            else:
+                warnings.append(f"Trips comprimidos ({trips_file}): QGIS no los carga directamente. Descomprímalos a {uncompressed} o use 'output_trips.xml' sin comprimir.")
+                trips_file = None
+        if trips_file:
+            layer = QgsVectorLayer(trips_path, f"MATSim Output Trips ({trips_file})", "ogr")
+            if layer.isValid():
+                QgsProject.instance().addMapLayer(layer)
+                loaded.append(f"Output Trips: {trips_file}")
+                if iface:
+                    iface.messageBar().pushSuccess("QGIS2MATSim",
+                        f"Cargados trips: {trips_file}")
+            else:
+                warnings.append(f"No se pudo cargar trips: {trips_file}")
+    if not loaded:
+        warnings.append("No se encontraron archivos de salida de MATSim en el directorio")
+
+    return loaded, warnings

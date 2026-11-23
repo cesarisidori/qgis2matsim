@@ -33,7 +33,6 @@ LINK_DEFAULTS: dict[str, str] = {
 #: x/y salen de la GEOMETRÍA del punto dibujado — sin esto el alta del nodo
 #: rechazaba «x='NULL' no es un número». Expresiones QGIS `$x`/`$y`.
 NODE_DEFAULTS: dict[str, str] = {"x": "$x", "y": "$y"}
-
 #: Campos obligatorios por tabla del GPKG de sesión (0.9.1): un feature con
 #: alguno de estos en NULL no es un nodo/link MATSim válido.
 MANDATORY_FIELDS: dict[str, tuple[str, ...]] = {
@@ -270,7 +269,6 @@ def link_edit_rows(changed: dict, link_ids: dict) -> tuple[list[dict], list[dict
 
     return entries, rejected
 
-
 def format_rejections(rejected: list[dict]) -> str:
     """Rechazos en una sola frase legible (vacía si no hay)."""
     if not rejected:
@@ -281,6 +279,50 @@ def format_rejections(rejected: list[dict]) -> str:
         if text not in seen:
             seen.append(text)
     return "; ".join(seen)
+
+
+def link_delete_rows(deleted_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Bajas del buffer de QGIS → entradas del journal y rechazos.
+
+    Args:
+        deleted_ids: ``{fid: link_id}`` de features borrados (ids del provider).
+
+    Returns:
+        ``(entradas, rechazos)``: las entradas son
+        ``{"fid", "link_id"}`` listas para `Scenario.delete_link`;
+        los rechazos son ``{"fid", "field", "reason"}``.
+    """
+    entries: list[dict] = []
+    rejected: list[dict] = []
+    for fid, link_id in deleted_ids.items():
+        if link_id is None:
+            rejected.append({"fid": fid, "field": "id",
+                             "reason": "no se pudo leer el id del link borrado"})
+            continue
+        entries.append({"fid": fid, "link_id": str(link_id)})
+    return entries, rejected
+
+
+def node_delete_rows(deleted_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Bajas del buffer de QGIS → entradas del journal y rechazos (nodos).
+
+    Args:
+        deleted_ids: ``{fid: node_id}`` de features borrados (ids del provider).
+
+    Returns:
+        ``(entradas, rechazos)``: las entradas son
+        ``{"fid", "node_id"}`` listas para `Scenario.delete_node`;
+        los rechazos son ``{"fid", "field", "reason"}``.
+    """
+    entries: list[dict] = []
+    rejected: list[dict] = []
+    for fid, node_id in deleted_ids.items():
+        if node_id is None:
+            rejected.append({"fid": fid, "field": "id",
+                             "reason": "no se pudo leer el id del nodo borrado"})
+            continue
+        entries.append({"fid": fid, "node_id": str(node_id)})
+    return entries, rejected
 
 
 def format_undo_result(result: dict) -> str:

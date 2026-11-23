@@ -321,7 +321,6 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
         self._show_status(message)
 
     # -------------------------------------------------------- revalidación
-
     def _start_revalidate(self, _checked=False):
         if self._task is not None:
             return
@@ -331,8 +330,11 @@ class ValidationPanel(QDockWidget, FORM_CLASS):
             return
         self._settings.setValue(KEY_VALIDATE_GPKG, gpkg_path)
         self._feedback = QgsFeedback()  # sin parent: la tarea la mantiene viva
-        timeout = self._settings.value(KEY_VALIDATE_TIMEOUT, -1, type=int)
-        timeout_s = ValidationTask.DEFAULT_TIMEOUT_S if timeout <= 0 else timeout
+        # Leer timeout del spin box (0 = sin límite)
+        # Leer timeout del spin box (0 = sin límite)
+        timeout = self.timeoutSpin.value() if hasattr(self, 'timeoutSpin') else 0
+        # 0 = sin límite (None), >0 = segundos
+        timeout_s = None if timeout <= 0 else timeout
         task = ValidationTask(gpkg_path, feedback=self._feedback,
                               timeout_s=timeout_s)
         self._task = task

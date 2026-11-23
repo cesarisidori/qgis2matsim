@@ -275,7 +275,8 @@ class ValidationTask(QgsTask):
         self.gpkg_path = gpkg_path
         self.overrides = overrides
         self.feedback = feedback  # QgsFeedback opcional del panel
-        self.timeout_s = int(timeout_s) if timeout_s else self.DEFAULT_TIMEOUT_S
+        # None = sin límite (sin timeout)
+        self.timeout_s = int(timeout_s) if timeout_s is not None else None
         self.findings = []
         self.summary = None
         self.result_msg = ""
@@ -301,7 +302,8 @@ class ValidationTask(QgsTask):
             worker = threading.Thread(target=_work, name="qgis2matsim-revalidate",
                                       daemon=True)
             worker.start()
-            deadline = time.monotonic() + self.timeout_s
+            # None = sin deadline (sin timeout)
+            deadline = time.monotonic() + self.timeout_s if self.timeout_s is not None else None
             while True:
                 worker.join(0.5)
                 if not worker.is_alive():
@@ -312,7 +314,7 @@ class ValidationTask(QgsTask):
                     self.finished_ok = False
                     self.error_msg = "Revalidación cancelada por el usuario."
                     return False
-                if time.monotonic() > deadline:
+                if deadline is not None and time.monotonic() > deadline:
                     if self.feedback is not None:
                         self.feedback.cancel()
                     self.finished_ok = False

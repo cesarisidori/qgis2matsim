@@ -367,6 +367,7 @@ class ExportDialog(QDialog, FORM_EXPORT_CLASS):
         self.overwriteCheck.toggled.connect(self._update_controls)
         self.formatsList.itemChanged.connect(lambda *_: self._update_controls())
         self.jsonButton.clicked.connect(self._open_export_json)
+        self.cleanPopulationButton.clicked.connect(self._clean_population)
         self.buttonBox.accepted.connect(self._on_accepted)
         self.buttonBox.rejected.connect(self.reject)
         self._refresh_formats()
@@ -613,6 +614,33 @@ class ExportDialog(QDialog, FORM_EXPORT_CLASS):
         msg = f"No se pudo abrir '{self._json_path}'."
         QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Warning)
         self.iface.messageBar().pushWarning(LOG_TAG, msg)
+    def _clean_population(self):
+        """Limpia population.xml eliminando atributos 'undefined' (PlanRouter fix)."""
+        if not self._json_path or not os.path.exists(self._json_path):
+            self._show_status("export.json no disponible; exporta primero.")
+            return
+        # Buscar population.xml en el directorio de export.json
+        export_dir = os.path.dirname(self._json_path)
+        pop_path = os.path.join(export_dir, "population.xml")
+        if not os.path.exists(pop_path):
+            self._show_status("population.xml no encontrado en el directorio de exportación.")
+            return
+        
+        from matsimkit.session import _normalize_population_times
+        try:
+            changed, notes = _normalize_population_times(pop_path)
+            if changed:
+                self._show_status(f"population.xml limpiado: {len(notes)} corrección(es).")
+                QgsMessageLog.logMessage(
+                    f"population.xml cleaned: {len(notes)} undefined times removed", 
+                    LOG_TAG, Qgis.Success)
+                # Refrescar la tabla si es necesario
+            else:
+                self._show_status("population.xml ya no tiene tiempos 'undefined'.")
+        except Exception as exc:
+            msg = f"Error limpiando population.xml: {exc}"
+            self._show_status(msg)
+            QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Critical)
 
     def shutdown(self):
         """Suelta la tarea en curso sin matar el hilo; el plugin se descarga."""
