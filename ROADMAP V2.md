@@ -20,6 +20,16 @@ Este documento registra ideas, mejoras de UX y funcionalidades avanzadas inspira
 - [ ] **Changesets (Escenarios What-If)**: Poder guardar "estados" de edición (ej. "Base" vs "Con nueva línea de bus") y comparar resultados.
 - [ ] **Generación de Isochronas**: Calcular áreas de accesibilidad a partir de los resultados de MATSim.
 
+## 🎨 6. Simbología y Visualización Avanzada (F5.6)
+- [ ] **Clasificación LOS (Levels of Service) para V/C**: Reemplazar la simbología actual de 3 colores (verde/amarillo/rojo) por la clasificación estándar de Niveles de Servicio (LOS) de la Highway Capacity Manual:
+  - A: < 0.4 (Verde oscuro)
+  - B: 0.4 - 0.6 (Verde claro)
+  - C: 0.6 - 0.7 (Amarillo)
+  - D: 0.7 - 0.9 (Naranja)
+  - E: 0.9 - 1.0 (Rojo)
+  - F: > 1.0 (Rojo oscuro)
+- [ ] **Campo LOS en tabla de atributos**: Que la tabla de atributos muestre la letra del LOS correspondiente (A-F) junto al valor V/C numérico.
+
 ## 🔧 5. Infraestructura y Sostenibilidad
 - [ ] **Sincronización Multiplataforma**: Asegurar que los comandos de instalación de `matsimkit` (pip install) funcionen correctamente en Windows, Linux y macOS sin mensajes hardcodeados.
 - [ ] **Tests de CI en GitHub Actions**: Corregir los tests que fallan en el entorno headless para que el pipeline de GitHub esté siempre en verde.

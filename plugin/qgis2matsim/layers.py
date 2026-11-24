@@ -7,9 +7,15 @@ Solo se usa desde el hilo GUI (antes de crear el `QgsTask` o tras
 
 import os
 
-from qgis.core import (QgsDefaultValue, QgsFeatureRequest,
-                       QgsFieldConstraints, QgsProject, QgsVectorLayer,
-                       QgsRasterLayer, QgsMessageLog, Qgis)
+from qgis.core import (QgsDefaultValue, QgsFeature, QgsFeatureRequest,
+                       QgsFieldConstraints, QgsGeometry, QgsPointXY,
+                       QgsProject, QgsVectorLayer, QgsVectorLayerJoinInfo,
+                       QgsRasterLayer, QgsMessageLog, Qgis,
+                       QgsGraduatedSymbolRenderer, QgsRendererRange, QgsSymbol,
+                       QgsRuleBasedRenderer, QgsLineSymbol,
+                       QgsExpression, QgsExpressionContext, QgsExpressionContextUtils,
+                       QgsProperty)
+from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtCore import QObject
 
 from .edit_logic import (EDITABLE_LINK_ATTRS, LINK_DEFAULTS,
@@ -560,6 +566,320 @@ def add_gpkg_layers(gpkg_path, layer_names):
             "QGIS2MATSim", Qgis.Warning)
         break
     return loaded, missing
+def _read_csv_with_detection(csv_path: str) -> tuple[list[dict], list[str]]:
+    """Lee un CSV detectando separador y convirtiendo decimales con coma a punto.
+    
+    Returns:
+        (rows, fieldnames): lista de diccionarios y lista de nombres de campo
+    """
+    import csv
+    import io
+    
+    # Leer primeras líneas para detectar dialecto
+    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
+        sample = f.read(8192)
+        f.seek(0)
+        
+        try:
+            sniffer = csv.Sniffer()
+            dialect = sniffer.sniff(sample, delimiters=',;\t')
+        except csv.Error:
+            # Fallback: asumir coma
+            dialect = csv.get_dialect('excel')
+    
+    # Leer CSV con el dialecto detectado
+    rows = []
+    fieldnames = []
+    numeric_fields = {'length', 'freespeed', 'capacity', 'vol_car', 'from_id', 'to_id', 'permlanes'}
+    
+    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
+        reader = csv.DictReader(f, dialect=dialect)
+        fieldnames = reader.fieldnames or []
+        
+        for row in reader:
+            # Convertir campos numéricos: reemplazar coma decimal por punto
+            converted_row = {}
+            for key, value in row.items():
+                if value is None:
+                    converted_row[key] = None
+                elif key in numeric_fields and isinstance(value, str):
+                    # Intentar convertir: reemplazar ',' por '.' y parsear
+                    try:
+                        converted_row[key] = float(value.replace(',', '.'))
+                    except ValueError:
+                        converted_row[key] = value  # Mantener original si falla
+                else:
+                    converted_row[key] = value
+            rows.append(converted_row)
+    
+    return rows, fieldnames
+
+
+def _create_memory_layer_from_csv(rows, fieldnames, layer_name):
+    """Crea una capa de memoria a partir de filas CSV ya parseadas."""
+    from qgis.core import QgsVectorLayer, QgsFeature, QgsField
+    from qgis.PyQt.QtCore import QVariant
+    
+    # Mapear tipos Python a tipos QVariant
+    def python_type_to_qvariant(val):
+        if val is None:
+            return QVariant()
+        elif isinstance(val, bool):
+            return QVariant(val)
+        elif isinstance(val, int):
+            return QVariant(val)
+        elif isinstance(val, float):
+            return QVariant(val)
+        else:
+            return QVariant(str(val))
+    
+    # Determinar tipos de campo a partir de la primera fila
+    field_defs = []
+    if rows:
+        first_row = rows[0]
+        for field_name in fieldnames:
+            val = first_row.get(field_name)
+            if isinstance(val, bool):
+                field_type = 'bool'
+            elif isinstance(val, int):
+                field_type = 'integer'
+            elif isinstance(val, float):
+                field_type = 'double'
+            else:
+                field_type = 'string'
+            field_defs.append(f'field={field_name}:{field_type}')
+    else:
+        # Sin datos: usar string para todos
+        for field_name in fieldnames:
+            field_defs.append(f'field={field_name}:string')
+    
+    uri_mem = 'LineString?crs=EPSG:4326&' + '&'.join(field_defs)
+    layer = QgsVectorLayer(uri_mem, layer_name, 'memory')
+    
+    if not layer.isValid():
+        return None
+    
+    provider = layer.dataProvider()
+    features = []
+    for row in rows:
+        feat = QgsFeature(layer.fields())
+        for field_name in fieldnames:
+            val = row.get(field_name)
+            feat.setAttribute(field_name, python_type_to_qvariant(val))
+        features.append(feat)
+    
+    if features:
+        provider.addFeatures(features)
+        layer.updateExtents()
+    
+    return layer
+
+
+def _decompress_to_temp(compressed_path: str) -> str | None:
+    """Descomprime un archivo .gz o .zst a un archivo temporal.
+    
+    Returns:
+        Ruta al archivo temporal descomprimido, o None si falla.
+    """
+    import tempfile
+    from matsimkit.compress import open_binary, is_zst_available
+    
+    try:
+        with open_binary(compressed_path) as f_in:
+            content = f_in.read()
+        # Determinar el sufijo según el tipo de archivo
+        suffix = '.csv'  # default para links
+        base = os.path.basename(compressed_path)
+        if base.endswith('.zst'):
+            base_no_zst = base[:-4]
+        elif base.endswith('.gz'):
+            base_no_zst = base[:-3]
+        else:
+            base_no_zst = base
+        
+        # Si es un archivo de red (output_network), usar .xml
+        if 'output_network' in base_no_zst or 'network' in base_no_zst:
+            suffix = '.xml'
+        elif 'output_links' in base_no_zst or 'link' in base_no_zst:
+            suffix = '.csv'
+        elif 'output_trips' in base_no_zst or 'trip' in base_no_zst:
+            suffix = '.xml'
+        
+        temp_suffix = f'_{base_no_zst}{suffix}'
+        with tempfile.NamedTemporaryFile(mode='wb', suffix=temp_suffix, delete=False) as f_out:
+            f_out.write(content)
+            return f_out.name
+    except Exception as e:
+        if "zstandard" in str(e).lower() or "zst" in str(e).lower():
+            if not is_zst_available():
+                return None  # zstd no disponible
+        return None
+
+
+def _apply_volume_symbology(layer, network_layer=None):
+    """Aplica simbología de volumen (vol_car) a la capa de links.
+    
+    - Grosor de línea proporcional al volumen (0.5 para 0, 3.0 para 1000+)
+    - Color con rampa: verde (bajo) → amarillo (medio) → rojo (alto)
+    """
+    # Verificar que existe el campo vol_car
+    field_names = [f.name() for f in layer.fields()]
+    if 'vol_car' not in field_names:
+        return
+    
+    # Obtener estadísticas del campo vol_car usando aggregate
+    from qgis.core import Qgis
+    min_val, min_ok = layer.aggregate(Qgis.Aggregate.Min, 'vol_car')
+    max_val, max_ok = layer.aggregate(Qgis.Aggregate.Max, 'vol_car')
+    if not min_ok or not max_ok or min_val is None or max_val is None:
+        return
+    
+    # Crear rangos para renderer graduado
+    # 5 clases usando modo EqualInterval para simplicidad
+    ranges = []
+    num_classes = 5
+    
+    # Colores: verde -> amarillo -> rojo
+    colors = [
+        QColor('#2e7d32'),  # verde oscuro (bajo)
+        QColor('#8bc34a'),  # verde claro
+        QColor('#ffeb3b'),  # amarillo
+        QColor('#ff9800'),  # naranja
+        QColor('#c62828'),  # rojo (alto)
+    ]
+    
+    for i in range(num_classes):
+        lower = min_val + (max_val - min_val) * i / num_classes
+        upper = min_val + (max_val - min_val) * (i + 1) / num_classes
+        
+        symbol = QgsLineSymbol.createSimple({
+            'color': colors[i].name(),
+            'width': '0.5',  # ancho base, se sobrescribe con data-defined
+            'line_style': 'solid',
+        })
+        
+        # Configurar ancho de línea data-defined basado en vol_car
+        # Expresión: escala lineal de 0.5 (vol=0) a 3.0 (vol>=1000)
+        width_expr = f'coalesce("vol_car", 0) * 2.5 / 1000 + 0.5'
+        symbol_layer = symbol.symbolLayer(0)
+        symbol_layer.setDataDefinedProperty(
+            symbol_layer.Property.StrokeWidth,
+            QgsProperty.fromExpression(width_expr)
+        )
+        
+        ranges.append(QgsRendererRange(lower, upper, symbol, f'{lower:.0f} - {upper:.0f}'))
+    
+    renderer = QgsGraduatedSymbolRenderer('', ranges)
+    renderer.setClassAttribute('vol_car')
+    renderer.setMode(QgsGraduatedSymbolRenderer.EqualInterval)
+    layer.setRenderer(renderer)
+    layer.triggerRepaint()
+
+
+def _apply_vc_ratio_symbology(layer):
+    """Aplica simbología de relación Volumen/Capacidad (V/C) a la capa de links.
+    
+    Categorías (semáforo):
+    - Verde: V/C < 0.5 (flujo libre)
+    - Amarillo: 0.5 ≤ V/C < 0.9 (cerca de la capacidad)
+    - Rojo: V/C ≥ 0.9 (congestión)
+    
+    TODO (F5.6): Cambiar a clasificación LOS estándar (Highway Capacity Manual):
+    - A: < 0.4 (Verde oscuro)
+    - B: 0.4 - 0.6 (Verde claro)
+    - C: 0.6 - 0.7 (Amarillo)
+    - D: 0.7 - 0.9 (Naranja)
+    - E: 0.9 - 1.0 (Rojo)
+    - F: > 1.0 (Rojo oscuro)
+    Y añadir campo 'LOS' a la tabla de atributos con la letra A-F.
+    """
+    field_names = [f.name() for f in layer.fields()]
+    
+    # Expresión para V/C ratio
+    vc_expr = 'coalesce("vol_car", 0) / nullif("capacity", 0)'
+    
+    # Crear reglas para rule-based renderer
+    root_rule = QgsRuleBasedRenderer.Rule(None)
+    
+    # Regla 1: Verde - V/C < 0.5 (flujo libre)
+    symbol_green = QgsLineSymbol.createSimple({
+        'color': '#2e7d32',
+        'width': '1.0',
+        'line_style': 'solid',
+    })
+    rule_green = QgsRuleBasedRenderer.Rule(symbol_green)
+    rule_green.setFilterExpression(f'({vc_expr}) < 0.5')
+    rule_green.setLabel('V/C < 0.5 (Flujo libre)')
+    root_rule.appendChild(rule_green)
+    
+    # Regla 2: Amarillo - 0.5 ≤ V/C < 0.9 (cerca de la capacidad)
+    symbol_yellow = QgsLineSymbol.createSimple({
+        'color': '#ffeb3b',
+        'width': '1.5',
+        'line_style': 'solid',
+    })
+    rule_yellow = QgsRuleBasedRenderer.Rule(symbol_yellow)
+    rule_yellow.setFilterExpression(f'({vc_expr}) >= 0.5 AND ({vc_expr}) < 0.9')
+    rule_yellow.setLabel('0.5 ≤ V/C < 0.9 (Cerca de capacidad)')
+    root_rule.appendChild(rule_yellow)
+    
+    # Regla 3: Rojo - V/C ≥ 0.9 (congestión)
+    symbol_red = QgsLineSymbol.createSimple({
+        'color': '#c62828',
+        'width': '2.0',
+        'line_style': 'solid',
+    })
+    rule_red = QgsRuleBasedRenderer.Rule(symbol_red)
+    rule_red.setFilterExpression(f'({vc_expr}) >= 0.9')
+    rule_red.setLabel('V/C ≥ 0.9 (Congestión)')
+    root_rule.appendChild(rule_red)
+    
+    # Regla ELSE: Sin dato (capacidad 0 o nula)
+    symbol_else = QgsLineSymbol.createSimple({
+        'color': '#a0a0a0',
+        'width': '0.5',
+        'line_style': 'dash',
+    })
+    rule_else = QgsRuleBasedRenderer.Rule(symbol_else)
+    rule_else.setFilterExpression('ELSE')
+    rule_else.setLabel('Sin dato (capacidad nula/0)')
+    root_rule.appendChild(rule_else)
+    
+    renderer = QgsRuleBasedRenderer(root_rule)
+    layer.setRenderer(renderer)
+    layer.triggerRepaint()
+
+
+def _join_links_to_network(links_layer, network_layer):
+    """Une la capa de links (volúmenes) a la capa de red por link_id."""
+    if not links_layer or not network_layer:
+        return False
+    
+    # Buscar campo de ID en la red
+    network_id_fields = ('id', 'link_id', 'link')
+    network_id_field = None
+    for fname in network_id_fields:
+        if network_layer.fields().indexFromName(fname) >= 0:
+            network_id_field = fname
+            break
+    
+    if not network_id_field:
+        return False
+    
+    # Buscar campo de ID en links (output_links.csv usa 'link_id')
+    links_id_field = 'link_id'
+    if links_layer.fields().indexFromName(links_id_field) < 0:
+        return False
+    
+    # Configurar join (usar setJoinLayer como en counts_layers.join_geh_layer)
+    join_info = QgsVectorLayerJoinInfo()
+    join_info.setJoinLayer(links_layer)
+    join_info.setJoinFieldName(links_id_field)
+    join_info.setTargetFieldName(network_id_field)
+    join_info.setPrefix('')
+    
+    network_layer.addJoin(join_info)
+    return True
 
 
 def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str]]:
@@ -576,21 +896,35 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
     from .run_logic import (find_output_network, find_output_links,
                             find_output_trips, NETWORK_OUTPUT_SUFFIXES,
                             LINKS_OUTPUT_SUFFIXES, TRIPS_OUTPUT_SUFFIXES)
+    from matsimkit.compress import is_zst_available
+    from qgis.core import QgsProject, QgsCoordinateReferenceSystem
+
+    # Determinar el CRS a usar: prioridad 1 = CRS del proyecto, 2 = CRS del canvas, 3 = EPSG:4326
+    project = QgsProject.instance()
+    crs = project.crs()
+    if not crs.isValid() and iface is not None:
+        canvas = iface.mapCanvas()
+        if canvas is not None:
+            crs = canvas.mapSettings().destinationCrs()
+    if not crs.isValid():
+        crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    crs_authid = crs.authid()
 
     if not output_dir or not os.path.isdir(output_dir):
         return [], ["Directorio de salida no existe o no es válido"]
-
     loaded = []
     warnings = []
+    network_layer = None
+    links_layer = None
+    temp_files = []  # Archivos temporales para limpieza
+
     # 1. Red de salida
     network_file = find_output_network(output_dir)
     if network_file:
         network_path = os.path.join(output_dir, network_file)
         # Si es .gz, intentar descomprimir o buscar versión sin comprimir
         if network_file.endswith('.gz'):
-            # Intentar cargar con OGR (no soporta .gz directo para network)
-            # Buscar versión sin comprimir
-            uncompressed = network_file[:-3]  # quitar .gz
+            uncompressed = network_file[:-3]
             uncompressed_path = os.path.join(output_dir, uncompressed)
             if os.path.exists(uncompressed_path):
                 network_path = uncompressed_path
@@ -598,48 +932,143 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
             else:
                 warnings.append(f"Red comprimida detectada ({network_file}): QGIS no la carga directamente. Descomprímala a {uncompressed} o use 'output_network.xml' sin comprimir.")
                 network_file = None
-        if network_file:
-            layer = QgsVectorLayer(network_path, f"MATSim Output Network ({network_file})", "ogr")
-            if layer.isValid():
-                QgsProject.instance().addMapLayer(layer)
-                loaded.append(f"Output Network: {network_file}")
-                if iface:
-                    iface.messageBar().pushSuccess("QGIS2MATSim",
-                        f"Cargada red de salida: {network_file}")
+        # Manejar .zst para red
+        elif network_file.endswith('.zst'):
+            if not is_zst_available():
+                warnings.append(f"Red comprimida en .zst ({network_file}): zstandard no está instalado. Descomprímala manualmente.")
+                network_file = None
             else:
-                warnings.append(f"No se pudo cargar la red: {network_file}")
+                temp_path = _decompress_to_temp(network_path)
+                if temp_path:
+                    network_path = temp_path
+                    temp_files.append(temp_path)
+                    network_file = os.path.basename(temp_path)
+                else:
+                    warnings.append(f"No se pudo descomprimir la red: {network_file}")
+                    network_file = None
+        if network_file:
+            # Cargar con matsimkit y crear capa de memoria (OGR no soporta bien el formato MATSim network.xml)
+            try:
+                from matsimkit.io import load_file
+                doc = load_file(network_path)
+                if getattr(doc, "format", "") == "network" and doc.links and doc.nodes:
+                    # Crear capa de memoria con los links
+                    layer = QgsVectorLayer(
+                        f'LineString?crs={crs_authid}'
+                        '&field=id:string(20)'
+                        '&field=capacity:double'
+                        '&field=freespeed:double'
+                        '&field=length:double'
+                        '&field=permlanes:integer'
+                        '&field=modes:string(50)'
+                        '&field=from_id:string(20)'
+                        '&field=to_id:string(20)',
+                        f"MATSim Output Network ({network_file})",
+                        "memory"
+                    )
+                    if layer.isValid():
+                        provider = layer.dataProvider()
+                        features = []
+                        node_coords = {}
+                        for node_id, entity in doc.nodes.items():
+                            n = entity.node
+                            x = float(n.get('x', 0))
+                            y = float(n.get('y', 0))
+                            node_coords[node_id] = (x, y)
+                        
+                        for link_id, entity in doc.links.items():
+                            l = entity.node
+                            from_id = l.get('from', '')
+                            to_id = l.get('to', '')
+                            if from_id in node_coords and to_id in node_coords:
+                                start = node_coords[from_id]
+                                end = node_coords[to_id]
+                                feat = QgsFeature(layer.fields())
+                                feat.setAttributes([
+                                    link_id,
+                                    float(l.get('capacity', 0)),
+                                    float(l.get('freespeed', 0)),
+                                    float(l.get('length', 0)),
+                                    int(float(l.get('permlanes', 1))),  # Handle float strings like "1.0"
+                                    l.get('modes', ''),
+                                    from_id,
+                                    to_id
+                                ])
+                                feat.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(*start), QgsPointXY(*end)]))
+                                features.append(feat)
+                        if features:
+                            provider.addFeatures(features)
+                            layer.updateExtents()
+                            QgsProject.instance().addMapLayer(layer)
+                            network_layer = layer
+                            loaded.append(f"Output Network: {network_file}")
+                            if iface:
+                                iface.messageBar().pushSuccess("QGIS2MATSim",
+                                    f"Cargada red de salida: {network_file}")
+                        else:
+                            warnings.append(f"La red no tiene links con geometría válida: {network_file}")
+                    else:
+                        warnings.append(f"No se pudo crear capa de memoria para la red: {network_file}")
+                else:
+                    warnings.append(f"El archivo no es una red MATSim válida: {network_file}")
+            except Exception as e:
+                warnings.append(f"No se pudo cargar la red: {network_file} ({e})")
 
     # 2. Volúmenes de links
     links_file = find_output_links(output_dir)
     if links_file:
         links_path = os.path.join(output_dir, links_file)
-        if links_file.endswith('.gz'):
-            # Buscar versión sin comprimir
-            uncompressed = links_file[:-3]
-            uncompressed_path = os.path.join(output_dir, uncompressed)
-            if os.path.exists(uncompressed_path):
-                links_path = uncompressed_path
-                links_file = uncompressed
-            else:
-                warnings.append(f"Links comprimidos ({links_file}): QGIS no los carga directamente. Descomprímalos a {uncompressed} o use 'output_links.csv' sin comprimir.")
+        original_links_file = links_file
+        
+        # Manejar compresión .gz y .zst
+        if links_file.endswith('.gz') or links_file.endswith('.zst'):
+            if links_file.endswith('.zst') and not is_zst_available():
+                warnings.append(f"Links comprimidos en .zst ({links_file}): zstandard no está instalado. Descomprímalos manualmente.")
                 links_file = None
-        if links_file:
-            # output_links.csv es CSV, cargar como vectorial delimitada
-            uri = f"file:///{links_path}?type=csv&detectTypes=yes&geomType=none&subsetIndex=no&watchFile=no"
-            layer = QgsVectorLayer(uri, f"MATSim Output Links ({links_file})", "delimitedtext")
-            if layer.isValid():
-                QgsProject.instance().addMapLayer(layer)
-                loaded.append(f"Output Links: {links_file}")
-                if iface:
-                    iface.messageBar().pushSuccess("QGIS2MATSim",
-                        f"Cargados volúmenes de links: {links_file}")
             else:
-                warnings.append(f"No se pudo cargar volúmenes de links: {links_file}")
+                temp_path = _decompress_to_temp(links_path)
+                if temp_path:
+                    links_path = temp_path
+                    temp_files.append(temp_path)
+                    links_file = os.path.basename(temp_path)
+                else:
+                    warnings.append(f"No se pudo descomprimir volúmenes de links: {links_file}")
+                    links_file = None
+        
+        if links_file:
+            # output_links.csv es CSV, leer con detección de separador y conversión de decimales
+            try:
+                rows, fieldnames = _read_csv_with_detection(links_path)
+                layer = _create_memory_layer_from_csv(
+                    rows, fieldnames, f"MATSim Output Links ({original_links_file})"
+                )
+                if layer is not None and layer.isValid():
+                    # Añadir al proyecto para que el join funcione correctamente
+                    QgsProject.instance().addMapLayer(layer)
+                    links_layer = layer
+                    loaded.append(f"Output Links (table): {original_links_file}")
+                    if iface:
+                        iface.messageBar().pushSuccess("QGIS2MATSim",
+                            f"Cargados volúmenes de links: {original_links_file}")
+                    # Aplicar simbología de volumen (vol_car) a la capa de links (tabla)
+                    _apply_volume_symbology(layer, network_layer)
+                    
+                    # Unir a la red si existe
+                    if network_layer:
+                        _join_links_to_network(layer, network_layer)
+                        # Aplicar simbología V/C ratio a la capa de red (tiene geometría + join)
+                        _apply_vc_ratio_symbology(network_layer)
+                else:
+                    warnings.append(f"No se pudo crear capa de memoria para volúmenes: {original_links_file}")
+            except Exception as e:
+                warnings.append(f"No se pudo cargar volúmenes de links: {original_links_file} ({e})")
 
     # 3. Trips
     trips_file = find_output_trips(output_dir)
     if trips_file:
         trips_path = os.path.join(output_dir, trips_file)
+        original_trips_file = trips_file
+        
         if trips_file.endswith('.gz'):
             uncompressed = trips_file[:-3]
             uncompressed_path = os.path.join(output_dir, uncompressed)
@@ -649,16 +1078,34 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
             else:
                 warnings.append(f"Trips comprimidos ({trips_file}): QGIS no los carga directamente. Descomprímalos a {uncompressed} o use 'output_trips.xml' sin comprimir.")
                 trips_file = None
+        elif trips_file.endswith('.zst'):
+            if not is_zst_available():
+                warnings.append(f"Trips comprimidos en .zst ({trips_file}): zstandard no está instalado. Descomprímalos manualmente.")
+                trips_file = None
+            else:
+                temp_path = _decompress_to_temp(trips_path)
+                if temp_path:
+                    trips_path = temp_path
+                    temp_files.append(temp_path)
+                    trips_file = os.path.basename(temp_path)
+                else:
+                    warnings.append(f"No se pudo descomprimir trips: {trips_file}")
+                    trips_file = None
         if trips_file:
-            layer = QgsVectorLayer(trips_path, f"MATSim Output Trips ({trips_file})", "ogr")
+            layer = QgsVectorLayer(trips_path, f"MATSim Output Trips ({original_trips_file})", "ogr")
             if layer.isValid():
                 QgsProject.instance().addMapLayer(layer)
-                loaded.append(f"Output Trips: {trips_file}")
+                loaded.append(f"Output Trips: {original_trips_file}")
                 if iface:
                     iface.messageBar().pushSuccess("QGIS2MATSim",
-                        f"Cargados trips: {trips_file}")
+                        f"Cargados trips: {original_trips_file}")
             else:
-                warnings.append(f"No se pudo cargar trips: {trips_file}")
+                warnings.append(f"No se pudo cargar trips: {original_trips_file}")
+
+    # Limpiar archivos temporales (opcional: se borran al cerrar QGIS)
+    # Nota: Los archivos temporales se dejan para que la capa pueda leerlos
+    # Se podrían registrar para limpieza posterior si se desea
+    
     if not loaded:
         warnings.append("No se encontraron archivos de salida de MATSim en el directorio")
 
