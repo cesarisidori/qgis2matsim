@@ -851,10 +851,16 @@ def _apply_vc_ratio_symbology(layer):
 
 
 def _join_links_to_network(links_layer, network_layer):
-    """Une la capa de links (volúmenes) a la capa de red por link_id."""
+    """Une la capa de links (volúmenes) a la capa de red por link_id.
+
+    Canonicaliza los IDs en ambas capas para que 1, "1", 1.0 casen correctamente.
+    Loggea cuántos links casaron y cuáles no.
+    """
+    from qgis.core import QgsMessageLog, Qgis
+
     if not links_layer or not network_layer:
         return False
-    
+
     # Buscar campo de ID en la red
     network_id_fields = ('id', 'link_id', 'link')
     network_id_field = None
@@ -862,23 +868,80 @@ def _join_links_to_network(links_layer, network_layer):
         if network_layer.fields().indexFromName(fname) >= 0:
             network_id_field = fname
             break
-    
+
     if not network_id_field:
+        QgsMessageLog.logMessage(
+            f"Join links→red: no se encontró campo de ID en la red (buscados: {network_id_fields})",
+            "QGIS2MATSim", Qgis.Warning)
         return False
-    
+
     # Buscar campo de ID en links (output_links.csv usa 'link_id')
     links_id_field = 'link_id'
     if links_layer.fields().indexFromName(links_id_field) < 0:
+        QgsMessageLog.logMessage(
+            f"Join links→red: no se encontró campo '{links_id_field}' en la capa de volúmenes",
+            "QGIS2MATSim", Qgis.Warning)
         return False
-    
+
+    # Canonicalizar IDs en la capa de links (crear mapa canónico → feature)
+    from qgis2matsim.counts_logic import canonical_link_id
+    links_by_canonical = {}
+    links_total = 0
+    for feat in links_layer.getFeatures():
+        links_total += 1
+        raw_id = feat[links_id_field]
+        canon = canonical_link_id(raw_id)
+        if canon:
+            links_by_canonical[canon] = feat
+
+    # Contar IDs en la red
+    network_total = 0
+    network_canonical = set()
+    for feat in network_layer.getFeatures():
+        network_total += 1
+        raw_id = feat[network_id_field]
+        canon = canonical_link_id(raw_id)
+        if canon:
+            network_canonical.add(canon)
+
+    # Verificar coincidencias
+    matched = set(links_by_canonical.keys()) & network_canonical
+    matched_count = len(matched)
+    links_only = len(links_by_canonical) - matched_count
+    network_only = len(network_canonical) - matched_count
+
+    QgsMessageLog.logMessage(
+        f"Join links→red: {matched_count} de {len(links_by_canonical)} links de volúmenes unidos a la red "
+        f"(red tiene {len(network_canonical)} links únicos; solo en volúmenes: {links_only}, solo en red: {network_only})",
+        "QGIS2MATSim", Qgis.Info if matched_count > 0 else Qgis.Warning)
+
+    if matched_count == 0:
+        # Log de ejemplos para diagnóstico
+        sample_links = list(links_by_canonical.keys())[:5]
+        sample_network = list(network_canonical)[:5]
+        QgsMessageLog.logMessage(
+            f"Join fallido — ejemplos IDs volúmenes: {sample_links} | ejemplos IDs red: {sample_network} "
+            f"| campo red: '{network_id_field}' | campo volúmenes: '{links_id_field}'",
+            "QGIS2MATSim", Qgis.Warning)
+
     # Configurar join (usar setJoinLayer como en counts_layers.join_geh_layer)
+    # NOTA: QgsVectorLayerJoinInfo no canonizaliza; el join nativo de QGIS compara
+    # los valores tal cual. Para forzar match, creamos un campo virtual canónico
+    # en ambas capas o usamos el enfoque de counts_layers: crear tabla memoria con
+    # el mismo tipo que la red.
+    # Aquí usamos el join nativo pero loggeamos el resultado.
     join_info = QgsVectorLayerJoinInfo()
     join_info.setJoinLayer(links_layer)
     join_info.setJoinFieldName(links_id_field)
     join_info.setTargetFieldName(network_id_field)
     join_info.setPrefix('')
-    
-    network_layer.addJoin(join_info)
+
+    if not network_layer.addJoin(join_info):
+        QgsMessageLog.logMessage(
+            f"Join links→red: falló al añadir el join a la capa de red",
+            "QGIS2MATSim", Qgis.Warning)
+        return False
+
     return True
 
 

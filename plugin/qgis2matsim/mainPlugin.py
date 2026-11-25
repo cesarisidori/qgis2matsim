@@ -68,6 +68,7 @@ UNDO_ACTION = "qgis2matsimUndoNetwork"
 REDO_ACTION = "qgis2matsimRedoNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
 PANEL_ACTION = "qgis2matsimPanel"
+LOAD_RESULTS_ACTION = "qgis2matsimLoadResults"
 
 #: Agrupación del menú `&MATSim`: (título del submenú, objectNames de las
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
@@ -75,7 +76,7 @@ PANEL_ACTION = "qgis2matsimPanel"
 MENU_GROUPS = (
     ("Datos", (IMPORT_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION,
-                  CALIBRATE_ACTION, REPORT_ACTION)),
+                  CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION)),
     ("Simulación", (RUN_ACTION,)),
     ("Edición", (EDIT_ACTION, SPLIT_ACTION, UNDO_ACTION,
                  REDO_ACTION, RESTORE_STYLE_ACTION)),
@@ -168,6 +169,12 @@ class MatsimPlugin:
                 "Reporte de Calibración",
                 REPORT_ACTION,
                 self._export_calibration_report,
+                icon_path,
+            ),
+            self._create_action(
+                "Cargar resultados de simulación…",
+                LOAD_RESULTS_ACTION,
+                self._load_simulation_results,
                 icon_path,
             ),
             self._create_action(
@@ -799,6 +806,44 @@ class MatsimPlugin:
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "generar el reporte")
+    def _load_simulation_results(self, _checked=False):
+        """«Cargar resultados de simulación»: selecciona carpeta y carga output_*."""
+        try:
+            from qgis2matsim.layers import load_simulation_outputs
+            from qgis.PyQt.QtWidgets import QFileDialog
+            from qgis.PyQt.QtCore import QSettings
+
+            settings = QSettings()
+            last_dir = settings.value("qgis2matsim/lastLoadResultsDir", "", type=str)
+            output_dir = QFileDialog.getExistingDirectory(
+                self.iface.mainWindow(),
+                "Seleccionar carpeta de salida de simulación MATSim",
+                last_dir or "",
+                QFileDialog.Option.ShowDirsOnly | QFileDialog.Option.DontResolveSymlinks)
+            if not output_dir:
+                return
+
+            settings.setValue("qgis2matsim/lastLoadResultsDir", output_dir)
+
+            loaded, warnings = load_simulation_outputs(output_dir, self.iface)
+
+            if loaded:
+                msg = f"Resultados cargados: {len(loaded)} capa(s)"
+                self.iface.messageBar().pushSuccess("QGIS2MATSim", msg)
+                QgsMessageLog.logMessage(msg, "QGIS2MATSim", Qgis.Success)
+            else:
+                msg = "No se encontraron archivos de salida MATSim en la carpeta"
+                self.iface.messageBar().pushWarning("QGIS2MATSim", msg)
+                QgsMessageLog.logMessage(msg, "QGIS2MATSim", Qgis.Warning)
+
+            for w in warnings:
+                self.iface.messageBar().pushWarning("QGIS2MATSim", w)
+
+        except Exception as exc:  # noqa: BLE001
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"Error cargando resultados: {exc}")
+            QgsMessageLog.logMessage(
+                f"Error cargando resultados: {exc}", "QGIS2MATSim", Qgis.Critical)
 
 
     def _register_network_edits(self, _checked=False):

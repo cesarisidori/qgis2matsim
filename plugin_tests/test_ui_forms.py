@@ -224,9 +224,14 @@ class _FakeIface:
 
     def removeDockWidget(self, dock):
         pass
-
     def messageBar(self):
         return self.bar
+
+    def mapCanvas(self):
+        from qgis.core import QgsMapSettings
+        canvas = type('MockCanvas', (), {})()
+        canvas.mapSettings = lambda: QgsMapSettings()
+        return canvas
 
 
 class _FinishedTask:

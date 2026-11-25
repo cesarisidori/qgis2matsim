@@ -1224,56 +1224,62 @@ TRIPS_OUTPUT_SUFFIXES = ("output_trips.xml.gz", "output_trips.xml.zst",
 
 
 def find_output_links(output_dir) -> str:
-    """Nombre (sin ruta) del archivo de volúmenes de links, o ``""`` si no hay."""
+    """Nombre (sin ruta) del archivo de volúmenes de links, o ``""`` si no hay.
+
+    Busca recursivamente en subdirectorios, ya que Creario a veces genera
+    los archivos en subcarpetas (p.ej. output/ITERS/it.0/).
+    """
     if not output_dir:
         return ""
     try:
-        names = os.listdir(output_dir)
+        # Buscar recursivamente
+        for root, _dirs, files in os.walk(output_dir):
+            for suffix in LINKS_OUTPUT_SUFFIXES:
+                matches = [name for name in files if name.endswith(suffix)]
+                if not matches:
+                    continue
+                exact = [name for name in matches if name == suffix]
+                if exact:
+                    return os.path.relpath(os.path.join(root, exact[0]), output_dir)
+                try:
+                    matches.sort(
+                        key=lambda name: os.path.getmtime(os.path.join(root, name)),
+                        reverse=True)
+                except OSError:
+                    matches.sort()
+                return os.path.relpath(os.path.join(root, matches[0]), output_dir)
     except OSError:
         return ""
-    for suffix in LINKS_OUTPUT_SUFFIXES:
-        matches = [name for name in names
-                   if name.endswith(suffix)
-                   and os.path.isfile(os.path.join(output_dir, name))]
-        if not matches:
-            continue
-        exact = [name for name in matches if name == suffix]
-        if exact:
-            return exact[0]
-        try:
-            matches.sort(
-                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
-                reverse=True)
-        except OSError:
-            matches.sort()
-        return matches[0]
     return ""
 
 
 def find_output_trips(output_dir) -> str:
-    """Nombre (sin ruta) del archivo de trips, o ``""`` si no hay."""
+    """Nombre (sin ruta) del archivo de trips, o ``""`` si no hay.
+
+    Busca recursivamente en subdirectorios, ya que Creario a veces genera
+    los archivos en subcarpetas (p.ej. output/ITERS/it.0/).
+    """
     if not output_dir:
         return ""
     try:
-        names = os.listdir(output_dir)
+        # Buscar recursivamente
+        for root, _dirs, files in os.walk(output_dir):
+            for suffix in TRIPS_OUTPUT_SUFFIXES:
+                matches = [name for name in files if name.endswith(suffix)]
+                if not matches:
+                    continue
+                exact = [name for name in matches if name == suffix]
+                if exact:
+                    return os.path.relpath(os.path.join(root, exact[0]), output_dir)
+                try:
+                    matches.sort(
+                        key=lambda name: os.path.getmtime(os.path.join(root, name)),
+                        reverse=True)
+                except OSError:
+                    matches.sort()
+                return os.path.relpath(os.path.join(root, matches[0]), output_dir)
     except OSError:
         return ""
-    for suffix in TRIPS_OUTPUT_SUFFIXES:
-        matches = [name for name in names
-                   if name.endswith(suffix)
-                   and os.path.isfile(os.path.join(output_dir, name))]
-        if not matches:
-            continue
-        exact = [name for name in matches if name == suffix]
-        if exact:
-            return exact[0]
-        try:
-            matches.sort(
-                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
-                reverse=True)
-        except OSError:
-            matches.sort()
-        return matches[0]
     return ""
 NETWORK_OUTPUT_SUFFIXES = ("output_network.xml.gz", "output_network.xml.lz4",
                            "output_network.xml.zst", "output_network.xml")
@@ -1286,29 +1292,31 @@ def find_output_network(output_dir) -> str:
     con el `runId`, y dentro de cada sufijo el más reciente (`mtime`): dos
     corridas en el mismo directorio dejan varios `<runId>.output_network.*` y
     el viz debe apuntar a la última, no al orden alfabético.
+
+    Busca recursivamente en subdirectorios, ya que Creario a veces genera
+    los archivos en subcarpetas (p.ej. output/ITERS/it.0/).
     """
     if not output_dir:
         return ""
     try:
-        names = os.listdir(output_dir)
+        # Buscar recursivamente
+        for root, _dirs, files in os.walk(output_dir):
+            for suffix in NETWORK_OUTPUT_SUFFIXES:
+                matches = [name for name in files if name.endswith(suffix)]
+                if not matches:
+                    continue
+                exact = [name for name in matches if name == suffix]
+                if exact:
+                    return os.path.relpath(os.path.join(root, exact[0]), output_dir)
+                try:
+                    matches.sort(
+                        key=lambda name: os.path.getmtime(os.path.join(root, name)),
+                        reverse=True)
+                except OSError:
+                    matches.sort()
+                return os.path.relpath(os.path.join(root, matches[0]), output_dir)
     except OSError:
         return ""
-    for suffix in NETWORK_OUTPUT_SUFFIXES:
-        matches = [name for name in names
-                   if name.endswith(suffix)
-                   and os.path.isfile(os.path.join(output_dir, name))]
-        if not matches:
-            continue
-        exact = [name for name in matches if name == suffix]
-        if exact:
-            return exact[0]
-        try:
-            matches.sort(
-                key=lambda name: os.path.getmtime(os.path.join(output_dir, name)),
-                reverse=True)
-        except OSError:
-            matches.sort()
-        return matches[0]
     return ""
 
 
