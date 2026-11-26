@@ -775,64 +775,129 @@ def _apply_volume_symbology(layer, network_layer=None):
     layer.setRenderer(renderer)
     layer.triggerRepaint()
 
+# Las funciones de cálculo asíncrono (_VcRatioLosCalculationTask y _add_vc_ratio_and_los_fields_async)
+# ya no son necesarias porque usamos campos virtuales (addExpressionField) que se calculan
+# de forma nativa y eficiente en el hilo principal sin bloquear la UI.
+
+
+def _add_vc_ratio_and_los_fields(layer):
+    """Añade campos virtuales v_c_ratio (double) y LOS (string) a la capa de links.
+    
+    Usa addExpressionField para crear campos virtuales calculados automáticamente
+    por QGIS (mucho más rápido, sin bloquear la UI, y se actualizan solos si cambian los datos).
+    """
+    from qgis.core import QgsField
+    from qgis.PyQt.QtCore import QVariant
+    
+    field_names = [f.name() for f in layer.fields()]
+    
+    # Expresión para v_c_ratio (campo virtual double)
+    # Usa nullif para evitar división por cero y devuelve NULL si capacity es 0 o nulo
+    vc_expression = 'coalesce("vol_car", 0) / nullif("capacity", 0)'
+    
+    # Expresión para LOS (campo virtual string) - Clasificación HCM
+    los_expression = '''
+        CASE 
+            WHEN "capacity" <= 0 OR "capacity" IS NULL THEN ''
+            WHEN coalesce("vol_car", 0) / "capacity" < 0.4 THEN 'A'
+            WHEN coalesce("vol_car", 0) / "capacity" < 0.6 THEN 'B'
+            WHEN coalesce("vol_car", 0) / "capacity" < 0.7 THEN 'C'
+            WHEN coalesce("vol_car", 0) / "capacity" < 0.9 THEN 'D'
+            WHEN coalesce("vol_car", 0) / "capacity" < 1.0 THEN 'E'
+            ELSE 'F'
+        END
+    '''
+    
+    # Añadir campo virtual v_c_ratio
+    if 'v_c_ratio' not in field_names:
+        ok = layer.addExpressionField(vc_expression, QgsField('v_c_ratio', QVariant.Double, len=10, prec=4))
+        if not ok:
+            raise Exception("Error añadiendo campo virtual v_c_ratio")
+    
+    # Añadir campo virtual LOS
+    if 'LOS' not in field_names:
+        ok = layer.addExpressionField(los_expression, QgsField('LOS', QVariant.String, len=1))
+        if not ok:
+            raise Exception("Error añadiendo campo virtual LOS")
+
+def _cleanup_duplicate_links_layers():
+    """Elimina capas duplicadas vacías de 'MATSim Output Links' que no tengan v_c_ratio."""
+    from qgis.core import QgsProject
+    
+    project = QgsProject.instance()
+    # Buscar todas las capas con nombre que empiece por "MATSim Output Links"
+    layers_to_check = project.mapLayersByName("MATSim Output Links")
+    
+    # También buscar por patrón más específico
+    all_layers = list(project.mapLayers().values())
+    for layer in all_layers:
+        if layer.name().startswith("MATSim Output Links") and "v/c ratio" not in layer.name().lower():
+            # Verificar si tiene el campo v_c_ratio
+            field_names = [f.name() for f in layer.fields()]
+            if 'v_c_ratio' not in field_names or layer.featureCount() == 0:
+                # Es una capa duplicada vacía o sin v_c_ratio, eliminarla
+                project.removeMapLayer(layer.id())
+
 
 def _apply_vc_ratio_symbology(layer):
     """Aplica simbología de relación Volumen/Capacidad (V/C) a la capa de links.
     
-    Categorías (semáforo):
-    - Verde: V/C < 0.5 (flujo libre)
-    - Amarillo: 0.5 ≤ V/C < 0.9 (cerca de la capacidad)
-    - Rojo: V/C ≥ 0.9 (congestión)
-    
-    TODO (F5.6): Cambiar a clasificación LOS estándar (Highway Capacity Manual):
-    - A: < 0.4 (Verde oscuro)
-    - B: 0.4 - 0.6 (Verde claro)
-    - C: 0.6 - 0.7 (Amarillo)
-    - D: 0.7 - 0.9 (Naranja)
-    - E: 0.9 - 1.0 (Rojo)
-    - F: > 1.0 (Rojo oscuro)
-    Y añadir campo 'LOS' a la tabla de atributos con la letra A-F.
+    Clasificación LOS estándar (Highway Capacity Manual):
+    - A: < 0.4 (Verde oscuro #1b5e20)
+    - B: 0.4 - 0.6 (Verde #4caf50)
+    - C: 0.6 - 0.7 (Amarillo #ffeb3b)
+    - D: 0.7 - 0.9 (Naranja #ff9800)
+    - E: 0.9 - 1.0 (Rojo #e53935)
+    - F: >= 1.0 (Rojo oscuro #b71c1c)
+    - Sin dato: #a0a0a0 (gris, dashed)
     """
     field_names = [f.name() for f in layer.fields()]
     
-    # Expresión para V/C ratio
-    vc_expr = 'coalesce("vol_car", 0) / nullif("capacity", 0)'
+    # Verificar si existe el campo LOS (preferible) o v_c_ratio
+    use_los_field = 'LOS' in field_names
+    use_vc_field = 'v_c_ratio' in field_names
     
-    # Crear reglas para rule-based renderer
+    if not use_los_field and not use_vc_field:
+        # Fallback a expresión si no hay campos calculados
+        vc_expr = 'coalesce("vol_car", 0) / nullif("capacity", 0)'
+    else:
+        vc_expr = None
+    
+    # Crear reglas para rule-based renderer con clasificación HCM LOS
     root_rule = QgsRuleBasedRenderer.Rule(None)
     
-    # Regla 1: Verde - V/C < 0.5 (flujo libre)
-    symbol_green = QgsLineSymbol.createSimple({
-        'color': '#2e7d32',
-        'width': '1.0',
-        'line_style': 'solid',
-    })
-    rule_green = QgsRuleBasedRenderer.Rule(symbol_green)
-    rule_green.setFilterExpression(f'({vc_expr}) < 0.5')
-    rule_green.setLabel('V/C < 0.5 (Flujo libre)')
-    root_rule.appendChild(rule_green)
+    # Definición de clases LOS: (label, filter_expression, color, width)
+    los_classes = [
+        ('LOS A: V/C < 0.4 (Flujo libre)', 
+         '"LOS" = \'A\'' if use_los_field else f'({vc_expr}) < 0.4',
+         '#1b5e20', '0.5'),
+        ('LOS B: 0.4 ≤ V/C < 0.6 (Flujo razonable)', 
+         '"LOS" = \'B\'' if use_los_field else f'({vc_expr}) >= 0.4 AND ({vc_expr}) < 0.6',
+         '#4caf50', '0.55'),
+        ('LOS C: 0.6 ≤ V/C < 0.7 (Flujo estable)', 
+         '"LOS" = \'C\'' if use_los_field else f'({vc_expr}) >= 0.6 AND ({vc_expr}) < 0.7',
+         '#ffeb3b', '0.6'),
+        ('LOS D: 0.7 ≤ V/C < 0.9 (Aproximación a capacidad)', 
+         '"LOS" = \'D\'' if use_los_field else f'({vc_expr}) >= 0.7 AND ({vc_expr}) < 0.9',
+         '#ff9800', '0.65'),
+        ('LOS E: 0.9 ≤ V/C < 1.0 (Capacidad)', 
+         '"LOS" = \'E\'' if use_los_field else f'({vc_expr}) >= 0.9 AND ({vc_expr}) < 1.0',
+         '#e53935', '0.7'),
+        ('LOS F: V/C ≥ 1.0 (Congestión severa)', 
+         '"LOS" = \'F\'' if use_los_field else f'({vc_expr}) >= 1.0',
+         '#b71c1c', '0.75'),
+    ]
     
-    # Regla 2: Amarillo - 0.5 ≤ V/C < 0.9 (cerca de la capacidad)
-    symbol_yellow = QgsLineSymbol.createSimple({
-        'color': '#ffeb3b',
-        'width': '1.5',
-        'line_style': 'solid',
-    })
-    rule_yellow = QgsRuleBasedRenderer.Rule(symbol_yellow)
-    rule_yellow.setFilterExpression(f'({vc_expr}) >= 0.5 AND ({vc_expr}) < 0.9')
-    rule_yellow.setLabel('0.5 ≤ V/C < 0.9 (Cerca de capacidad)')
-    root_rule.appendChild(rule_yellow)
-    
-    # Regla 3: Rojo - V/C ≥ 0.9 (congestión)
-    symbol_red = QgsLineSymbol.createSimple({
-        'color': '#c62828',
-        'width': '2.0',
-        'line_style': 'solid',
-    })
-    rule_red = QgsRuleBasedRenderer.Rule(symbol_red)
-    rule_red.setFilterExpression(f'({vc_expr}) >= 0.9')
-    rule_red.setLabel('V/C ≥ 0.9 (Congestión)')
-    root_rule.appendChild(rule_red)
+    for label, filter_expr, color, width in los_classes:
+        symbol = QgsLineSymbol.createSimple({
+            'color': color,
+            'width': width,
+            'line_style': 'solid',
+        })
+        rule = QgsRuleBasedRenderer.Rule(symbol)
+        rule.setFilterExpression(filter_expr)
+        rule.setLabel(label)
+        root_rule.appendChild(rule)
     
     # Regla ELSE: Sin dato (capacidad 0 o nula)
     symbol_else = QgsLineSymbol.createSimple({
@@ -875,14 +940,17 @@ def _join_links_to_network(links_layer, network_layer):
             "QGIS2MATSim", Qgis.Warning)
         return False
 
-    # Buscar campo de ID en links (output_links.csv usa 'link_id')
-    links_id_field = 'link_id'
-    if links_layer.fields().indexFromName(links_id_field) < 0:
+    # Buscar campo de ID en links (output_links.csv usa 'link' o 'link_id')
+    links_id_field = None
+    for fname in ('link', 'link_id'):
+        if links_layer.fields().indexFromName(fname) >= 0:
+            links_id_field = fname
+            break
+    if not links_id_field:
         QgsMessageLog.logMessage(
-            f"Join links→red: no se encontró campo '{links_id_field}' en la capa de volúmenes",
+            f"Join links→red: no se encontró campo 'link' ni 'link_id' en la capa de volúmenes",
             "QGIS2MATSim", Qgis.Warning)
         return False
-
     # Canonicalizar IDs en la capa de links (crear mapa canónico → feature)
     from qgis2matsim.counts_logic import canonical_link_id
     links_by_canonical = {}
@@ -923,26 +991,145 @@ def _join_links_to_network(links_layer, network_layer):
             f"Join fallido — ejemplos IDs volúmenes: {sample_links} | ejemplos IDs red: {sample_network} "
             f"| campo red: '{network_id_field}' | campo volúmenes: '{links_id_field}'",
             "QGIS2MATSim", Qgis.Warning)
-
-    # Configurar join (usar setJoinLayer como en counts_layers.join_geh_layer)
-    # NOTA: QgsVectorLayerJoinInfo no canonizaliza; el join nativo de QGIS compara
-    # los valores tal cual. Para forzar match, creamos un campo virtual canónico
-    # en ambas capas o usamos el enfoque de counts_layers: crear tabla memoria con
-    # el mismo tipo que la red.
-    # Aquí usamos el join nativo pero loggeamos el resultado.
+    # Configurar join - Para que el join nativo de QGIS funcione con IDs
+    # como "1" vs "1.0" vs 1, creamos un campo canónico temporal en ambas capas
+    # usando valores calculados en Python (no expresiones QGIS que no funcionan bien)
+    from qgis.core import QgsField
+    from qgis.PyQt.QtCore import QVariant
+    from qgis2matsim.counts_logic import canonical_link_id
+    
+    canon_field_name = '_canonical_id'
+    
+    # Añadir campo canónico a la capa de links (valor calculado en Python)
+    if canon_field_name not in [f.name() for f in links_layer.fields()]:
+        links_layer.startEditing()
+        links_layer.addAttribute(QgsField(canon_field_name, QVariant.String))
+        links_layer.commitChanges()
+        
+        canon_idx = links_layer.fields().indexFromName(canon_field_name)
+        links_layer.startEditing()
+        for feat in links_layer.getFeatures():
+            raw_id = feat[links_id_field]
+            canon = canonical_link_id(raw_id)
+            links_layer.changeAttributeValue(feat.id(), canon_idx, canon)
+        links_layer.commitChanges()
+    
+    # Añadir campo canónico a la capa de red
+    if canon_field_name not in [f.name() for f in network_layer.fields()]:
+        network_layer.startEditing()
+        network_layer.addAttribute(QgsField(canon_field_name, QVariant.String))
+        network_layer.commitChanges()
+        
+        canon_idx = network_layer.fields().indexFromName(canon_field_name)
+        network_layer.startEditing()
+        for feat in network_layer.getFeatures():
+            raw_id = feat[network_id_field]
+            canon = canonical_link_id(raw_id)
+            network_layer.changeAttributeValue(feat.id(), canon_idx, canon)
+        network_layer.commitChanges()
+    
+    # Configurar join usando los campos canónicos
     join_info = QgsVectorLayerJoinInfo()
     join_info.setJoinLayer(links_layer)
-    join_info.setJoinFieldName(links_id_field)
-    join_info.setTargetFieldName(network_id_field)
+    join_info.setJoinFieldName(canon_field_name)
+    join_info.setTargetFieldName(canon_field_name)
     join_info.setPrefix('')
-
+    
     if not network_layer.addJoin(join_info):
         QgsMessageLog.logMessage(
             f"Join links→red: falló al añadir el join a la capa de red",
             "QGIS2MATSim", Qgis.Warning)
         return False
-
-    return True
+    
+def _transfer_volumes_to_network(links_by_canon: dict, network_layer) -> int:
+    """Transfiere vol_car, v_c_ratio y LOS directamente a la capa de red usando IDs canónicos.
+    
+    Esto evita el join nativo de QGIS que es lento con miles de features.
+    Los datos se escriben directamente en los campos de la capa de red.
+    
+    Args:
+        links_by_canon: dict {canonical_id: row_dict} con vol_car, capacity, etc.
+        network_layer: capa de red con geometría
+        
+    Returns:
+        Número de links actualizados
+    """
+    from qgis.core import QgsField
+    from qgis.PyQt.QtCore import QVariant
+    from matsimkit.calibration import canonical_link_id
+    
+    # Verificar/añadir campos necesarios en la capa de red
+    field_names = [f.name() for f in network_layer.fields()]
+    network_layer.startEditing()
+    try:
+        if 'vol_car' not in field_names:
+            network_layer.addAttribute(QgsField('vol_car', QVariant.Double))
+        if 'v_c_ratio' not in field_names:
+            network_layer.addAttribute(QgsField('v_c_ratio', QVariant.Double, len=10, prec=4))
+        if 'LOS' not in field_names:
+            network_layer.addAttribute(QgsField('LOS', QVariant.String, len=1))
+        network_layer.commitChanges()
+    except Exception as e:
+        network_layer.rollback()
+        return 0
+    
+    # Obtener índices de campos
+    vol_car_idx = network_layer.fields().indexFromName('vol_car')
+    vc_ratio_idx = network_layer.fields().indexFromName('v_c_ratio')
+    los_idx = network_layer.fields().indexFromName('LOS')
+    id_field = None
+    for fname in ('id', 'link_id', 'link'):
+        if network_layer.fields().indexFromName(fname) >= 0:
+            id_field = fname
+            break
+    
+    if not id_field:
+        return 0
+    
+    # Transferir datos
+    network_layer.startEditing()
+    updated = 0
+    for feat in network_layer.getFeatures():
+        raw_id = feat[id_field]
+        canon = canonical_link_id(raw_id)
+        if canon in links_by_canon:
+            row = links_by_canon[canon]
+            vol_car = row.get('vol_car')
+            capacity = row.get('capacity')
+            
+            # Escribir vol_car
+            if vol_car is not None:
+                network_layer.changeAttributeValue(feat.id(), vol_car_idx, vol_car)
+            
+            # Calcular y escribir v_c_ratio y LOS
+            if capacity and capacity > 0 and vol_car is not None:
+                vc_ratio = vol_car / capacity
+                network_layer.changeAttributeValue(feat.id(), vc_ratio_idx, vc_ratio)
+                
+                # Clasificación HCM LOS
+                if vc_ratio < 0.4:
+                    los = 'A'
+                elif vc_ratio < 0.6:
+                    los = 'B'
+                elif vc_ratio < 0.7:
+                    los = 'C'
+                elif vc_ratio < 0.9:
+                    los = 'D'
+                elif vc_ratio < 1.0:
+                    los = 'E'
+                else:
+                    los = 'F'
+                network_layer.changeAttributeValue(feat.id(), los_idx, los)
+            else:
+                network_layer.changeAttributeValue(feat.id(), vc_ratio_idx, 0.0)
+                network_layer.changeAttributeValue(feat.id(), los_idx, '')
+            
+            updated += 1
+    
+    if network_layer.commitChanges():
+        return updated
+    else:
+        return 0
 
 
 def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str]]:
@@ -1010,12 +1197,12 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
                     warnings.append(f"No se pudo descomprimir la red: {network_file}")
                     network_file = None
         if network_file:
-            # Cargar con matsimkit y crear capa de memoria (OGR no soporta bien el formato MATSim network.xml)
+            # Cargar con matsimkit y crear capa de memoria con nombre "Resultados"
             try:
                 from matsimkit.io import load_file
                 doc = load_file(network_path)
                 if getattr(doc, "format", "") == "network" and doc.links and doc.nodes:
-                    # Crear capa de memoria con los links
+                    # Crear capa de memoria con los links y nombre "Resultados"
                     layer = QgsVectorLayer(
                         f'LineString?crs={crs_authid}'
                         '&field=id:string(20)'
@@ -1025,8 +1212,11 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
                         '&field=permlanes:integer'
                         '&field=modes:string(50)'
                         '&field=from_id:string(20)'
-                        '&field=to_id:string(20)',
-                        f"MATSim Output Network ({network_file})",
+                        '&field=to_id:string(20)'
+                        '&field=vol_car:double'
+                        '&field=v_c_ratio:double'
+                        '&field=LOS:string(1)',
+                        "Resultados",
                         "memory"
                     )
                     if layer.isValid():
@@ -1055,7 +1245,10 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
                                     int(float(l.get('permlanes', 1))),  # Handle float strings like "1.0"
                                     l.get('modes', ''),
                                     from_id,
-                                    to_id
+                                    to_id,
+                                    0.0,  # vol_car placeholder
+                                    0.0,  # v_c_ratio placeholder
+                                    '',   # LOS placeholder
                                 ])
                                 feat.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(*start), QgsPointXY(*end)]))
                                 features.append(feat)
@@ -1064,10 +1257,10 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
                             layer.updateExtents()
                             QgsProject.instance().addMapLayer(layer)
                             network_layer = layer
-                            loaded.append(f"Output Network: {network_file}")
+                            loaded.append(f"Resultados ({network_file})")
                             if iface:
                                 iface.messageBar().pushSuccess("QGIS2MATSim",
-                                    f"Cargada red de salida: {network_file}")
+                                    f"Cargada red de resultados: {network_file}")
                         else:
                             warnings.append(f"La red no tiene links con geometría válida: {network_file}")
                     else:
@@ -1102,11 +1295,29 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
             # output_links.csv es CSV, leer con detección de separador y conversión de decimales
             try:
                 rows, fieldnames = _read_csv_with_detection(links_path)
+                
+                # Crear diccionario de volúmenes indexado por ID canónico para acceso O(1)
+                from matsimkit.calibration import canonical_link_id
+                links_by_canon = {}
+                links_id_field = None
+                for fname in ('link', 'link_id'):
+                    if fname in fieldnames:
+                        links_id_field = fname
+                        break
+                if not links_id_field:
+                    warnings.append("No se encontró campo 'link' ni 'link_id' en el CSV de links")
+                else:
+                    for row in rows:
+                        raw_id = row[links_id_field]
+                        canon = canonical_link_id(raw_id)
+                        if canon:
+                            links_by_canon[canon] = row
+                
                 layer = _create_memory_layer_from_csv(
                     rows, fieldnames, f"MATSim Output Links ({original_links_file})"
                 )
                 if layer is not None and layer.isValid():
-                    # Añadir al proyecto para que el join funcione correctamente
+                    # Añadir al proyecto para que el join funcione correctamente (opcional)
                     QgsProject.instance().addMapLayer(layer)
                     links_layer = layer
                     loaded.append(f"Output Links (table): {original_links_file}")
@@ -1116,16 +1327,24 @@ def load_simulation_outputs(output_dir, iface=None) -> tuple[list[str], list[str
                     # Aplicar simbología de volumen (vol_car) a la capa de links (tabla)
                     _apply_volume_symbology(layer, network_layer)
                     
-                    # Unir a la red si existe
+                    # Calcular y añadir campo v_c_ratio y LOS (campos virtuales nativos)
+                    _add_vc_ratio_and_los_fields(layer)
+                    
+                    # Transferir datos directamente a la capa de red (sin join QGIS lento)
                     if network_layer:
-                        _join_links_to_network(layer, network_layer)
-                        # Aplicar simbología V/C ratio a la capa de red (tiene geometría + join)
+                        _transfer_volumes_to_network(links_by_canon, network_layer)
+                        # Aplicar simbología V/C ratio a la capa de red
                         _apply_vc_ratio_symbology(network_layer)
+                    
+                    # NO eliminamos la capa de links: puede ser útil como tabla de atributos
+                    # Si se desea ocultar la tabla, se puede hacer con setLayerVisibility
+                    # if iface:
+                    #     iface.layerTreeView().setLayerVisible(layer, False)
+                
                 else:
                     warnings.append(f"No se pudo crear capa de memoria para volúmenes: {original_links_file}")
             except Exception as e:
                 warnings.append(f"No se pudo cargar volúmenes de links: {original_links_file} ({e})")
-
     # 3. Trips
     trips_file = find_output_trips(output_dir)
     if trips_file:

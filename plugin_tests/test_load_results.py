@@ -107,12 +107,12 @@ def test_load_simulation_outputs_loads_links_zst(project, qgis_app, tmp_path, mo
     iface = _Iface()
     loaded, warnings = load_simulation_outputs(str(output_dir), iface)
     
-    # Verificar que la tabla de links se cargó (se añade al proyecto para join)
+    # Verificar que la red se cargó
     layer_names = [layer.name() for layer in project.mapLayers().values()]
-    # La capa de red debe estar en el proyecto
-    assert any("Output Network" in name for name in layer_names), f"Capa de red no cargada. Capas: {layer_names}"
-    # La tabla de links debe estar en el proyecto (necesaria para join)
-    assert any("Output Links" in name for name in layer_names), f"Tabla de links no cargada. Capas: {layer_names}"
+    # La capa de red debe estar en el proyecto (ahora se llama "Resultados")
+    assert any("Resultados" in name for name in layer_names), f"Capa de red no cargada. Capas: {layer_names}"
+    # La tabla de links se mantiene en el proyecto (necesaria para el join dinámico)
+    assert any("Output Links" in name for name in layer_names), f"Tabla de links debería estar en el proyecto para el join. Capas: {layer_names}"
     
     # Verificar que no hay warnings críticos
     critical_warnings = [w for w in warnings if "no se pudo" in w.lower() or "error" in w.lower()]
@@ -142,7 +142,7 @@ def test_load_simulation_outputs_volume_symbology(project, qgis_app, tmp_path, m
     # Como la tabla no está en el proyecto, verificamos que la red tiene la simbología V/C
     network_layer = None
     for layer in project.mapLayers().values():
-        if "Output Network" in layer.name():
+        if "Resultados" in layer.name():
             network_layer = layer
     assert network_layer is not None, "Capa de red no encontrada"
     
@@ -152,7 +152,11 @@ def test_load_simulation_outputs_volume_symbology(project, qgis_app, tmp_path, m
     from qgis.core import QgsRuleBasedRenderer
     assert isinstance(renderer, QgsRuleBasedRenderer), f"Renderer de red no es rule-based: {type(renderer)}"
 def test_load_simulation_outputs_vc_ratio_symbology(project, qgis_app, tmp_path, monkeypatch):
-    """Verifica que se aplica simbología V/C ratio (rule-based renderer) a la capa de links."""
+    """Verifica que se aplica simbología V/C ratio (rule-based renderer) a la capa de links.
+    
+    Este test verifica la simbología antigua (3 clases). Para la nueva clasificación HCM LOS
+    ver test_load_simulation_outputs_hcm_los_symbology.
+    """
     from qgis2matsim.layers import load_simulation_outputs
     from qgis.core import QgsRuleBasedRenderer
     
@@ -160,9 +164,9 @@ def test_load_simulation_outputs_vc_ratio_symbology(project, qgis_app, tmp_path,
     output_dir.mkdir()
     
     _write_output_links_zst(output_dir / "output_links.csv.zst", [
-        ("l1", 100, 1800),    # V/C = 0.055 -> verde
-        ("l2", 1000, 1800),   # V/C = 0.555 -> amarillo
-        ("l3", 1700, 1800),   # V/C = 0.944 -> rojo
+        ("l1", 100, 1800),    # V/C = 0.055 -> LOS A (verde oscuro)
+        ("l2", 1000, 1800),   # V/C = 0.555 -> LOS B (verde)
+        ("l3", 1700, 1800),   # V/C = 0.944 -> LOS E (rojo)
     ])
     _write_output_network_xml(output_dir / "output_network.xml")
     
@@ -172,7 +176,7 @@ def test_load_simulation_outputs_vc_ratio_symbology(project, qgis_app, tmp_path,
     # Encontrar la capa de red (donde se aplica la simbología V/C)
     network_layer = None
     for layer in project.mapLayers().values():
-        if "Output Network" in layer.name():
+        if "Resultados" in layer.name():
             network_layer = layer
             break
     
@@ -183,29 +187,35 @@ def test_load_simulation_outputs_vc_ratio_symbology(project, qgis_app, tmp_path,
     assert renderer is not None, "La capa no tiene renderer"
     assert isinstance(renderer, QgsRuleBasedRenderer), f"Renderer no es rule-based: {type(renderer)}"
     
-    # Verificar reglas: debe haber 4 reglas (3 categorías + ELSE)
+    # Verificar reglas: debe haber 7 reglas (6 HCM LOS + ELSE)
     root_rule = renderer.rootRule()
     assert root_rule is not None
     children = root_rule.children()
-    assert len(children) == 4, f"Se esperaban 4 reglas (3 categorías + ELSE), hay {len(children)}"
+    assert len(children) == 7, f"Se esperaban 7 reglas (6 HCM LOS + ELSE), hay {len(children)}"
     
-    # Verificar etiquetas de las reglas
+    # Verificar etiquetas de las reglas (deben contener LOS A-F)
     labels = [child.label() for child in children]
-    assert any("Flujo libre" in label for label in labels), f"Falta regla 'Flujo libre': {labels}"
-    assert any("Cerca de capacidad" in label for label in labels), f"Falta regla 'Cerca de capacidad': {labels}"
-    assert any("Congestión" in label for label in labels), f"Falta regla 'Congestión': {labels}"
+    for los_letter in ['A', 'B', 'C', 'D', 'E', 'F']:
+        assert any(f"LOS {los_letter}" in label for label in labels), f"Falta regla LOS {los_letter}: {labels}"
     assert any("Sin dato" in label for label in labels), f"Falta regla 'Sin dato': {labels}"
     
-    # Verificar colores de las reglas
+    # Verificar colores HCM
     colors = [child.symbol().color().name().lower() for child in children]
-    assert "#2e7d32" in colors, f"Falta color verde (#2e7d32): {colors}"
-    assert "#ffeb3b" in colors, f"Falta color amarillo (#ffeb3b): {colors}"
-    assert "#c62828" in colors, f"Falta color rojo (#c62828): {colors}"
-    assert "#a0a0a0" in colors, f"Falta color gris (#a0a0a0) para ELSE: {colors}"
+    assert "#1b5e20" in colors, f"Falta color verde oscuro LOS A (#1b5e20): {colors}"
+    assert "#4caf50" in colors, f"Falta color verde LOS B (#4caf50): {colors}"
+    assert "#ffeb3b" in colors, f"Falta color amarillo LOS C (#ffeb3b): {colors}"
+    assert "#ff9800" in colors, f"Falta color naranja LOS D (#ff9800): {colors}"
+    assert "#e53935" in colors, f"Falta color rojo LOS E (#e53935): {colors}"
+    assert "#b71c1c" in colors, f"Falta color rojo oscuro LOS F (#b71c1c): {colors}"
+    assert "#a0a0a0" in colors, f"Falta color gris ELSE (#a0a0a0): {colors}"
 
 
 def test_load_simulation_outputs_join_links_to_network(project, qgis_app, tmp_path, monkeypatch):
-    """Verifica que la capa de links se une a la capa de red."""
+    """Verifica que los datos de la capa de links se unen a la capa de red.
+    
+    Nota: La tabla de links se elimina después del join, por lo que el join
+    nativo de QGIS no persiste, pero los campos se transfieren a la capa de red.
+    """
     from qgis2matsim.layers import load_simulation_outputs
     
     output_dir = tmp_path / "output"
@@ -223,22 +233,37 @@ def test_load_simulation_outputs_join_links_to_network(project, qgis_app, tmp_pa
     # Encontrar la capa de red (la tabla de links no está en el proyecto)
     network_layer = None
     for layer in project.mapLayers().values():
-        if "Output Network" in layer.name():
+        if "Resultados" in layer.name():
             network_layer = layer
             break
     
     assert network_layer is not None, "Capa de red no encontrada"
     
-    # Verificar que la red tiene un join hacia la tabla de links (aunque no esté en el proyecto)
-    joins = network_layer.vectorJoins()
-    assert len(joins) >= 1, f"La red no tiene joins: {joins}"
+    # Verificar que la red tiene los campos transferidos del join
+    field_names = [f.name() for f in network_layer.fields()]
+    assert 'vol_car' in field_names, f"Falta campo vol_car en red: {field_names}"
+    assert 'v_c_ratio' in field_names, f"Falta campo v_c_ratio en red: {field_names}"
+    assert 'LOS' in field_names, f"Falta campo LOS en red: {field_names}"
     
-    join = joins[0]
-    # El join apunta a la tabla de links (que no está en el proyecto, pero tiene ID)
-    assert join.joinLayerId() is not None, "Join no apunta a ninguna capa"
-    assert join.joinFieldName() == "link_id", f"Campo de join incorrecto: {join.joinFieldName()}"
-    assert join.targetFieldName() == "id", f"Campo objetivo incorrecto: {join.targetFieldName()}"
-    assert join.prefix() == "", f"Prefijo incorrecto: '{join.prefix()}' (se espera vacío)"
+    # Verificar valores transferidos
+    features = list(network_layer.getFeatures())
+    assert len(features) == 2, f"Se esperaban 2 features, hay {len(features)}"
+    
+    values = {}
+    for feat in features:
+        link_id = feat['id']
+        values[link_id] = {
+            'vol_car': feat['vol_car'],
+            'v_c_ratio': feat['v_c_ratio'],
+            'LOS': feat['LOS'],
+        }
+    
+    assert abs(values['l1']['vol_car'] - 100) < 0.001
+    assert abs(values['l2']['vol_car'] - 500) < 0.001
+    assert abs(values['l1']['v_c_ratio'] - 100/1800) < 0.001
+    assert abs(values['l2']['v_c_ratio'] - 500/1800) < 0.001
+    assert values['l1']['LOS'] == 'A'
+    assert values['l2']['LOS'] == 'A'
 
 
 def test_load_simulation_outputs_handles_missing_zstd(project, qgis_app, tmp_path, monkeypatch):
@@ -316,15 +341,17 @@ def test_load_simulation_outputs_semicolon_comma_decimal(project, qgis_app, tmp_
     iface = _Iface()
     loaded, warnings = load_simulation_outputs(str(output_dir), iface)
     
-    # Verificar que se cargó la capa
+    # Verificar que se cargó la capa de red
     layer_names = [layer.name() for layer in project.mapLayers().values()]
-    assert any("Output Links" in name for name in layer_names), f"Capa de links no cargada: {layer_names}"
+    assert any("Resultados" in name for name in layer_names), f"Capa de red no cargada: {layer_names}"
+    # La tabla de links se mantiene en el proyecto (necesaria para el join dinámico)
+    assert any("Output Links" in name for name in layer_names), f"Tabla de links debería estar en el proyecto para el join: {layer_names}"
     
     # Verificar que los valores numéricos se leyeron correctamente
     # La tabla de links no está en el proyecto, verificar via join en la red
     network_layer = None
     for layer in project.mapLayers().values():
-        if "Output Network" in layer.name():
+        if "Resultados" in layer.name():
             network_layer = layer
             break
     
@@ -360,8 +387,23 @@ def test_load_simulation_outputs_id_type_mismatch(project, qgis_app, tmp_path, m
     output_dir = tmp_path / "output"
     output_dir.mkdir()
     
-    # Red con IDs enteros como string
-    _write_output_network_xml(output_dir / "output_network.xml")
+    # Red con IDs enteros como string (1, 2)
+    # Crear XML personalizado con IDs 1 y 2
+    import xml.etree.ElementTree as ET
+    network_content = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v1.dtd">
+<network>
+    <nodes>
+        <node id="1" x="0.0" y="0.0" z="0.0"/>
+        <node id="2" x="1000.0" y="0.0" z="0.0"/>
+        <node id="3" x="2000.0" y="0.0" z="0.0"/>
+    </nodes>
+    <links>
+        <link id="1" from="1" to="2" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="2" from="2" to="3" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+    </links>
+</network>'''
+    (output_dir / "output_network.xml").write_text(network_content, encoding='utf-8')
     
     # CSV con IDs como "1.0" (float string) - debería casar con "1" de la red
     import zstandard as zstd
@@ -379,24 +421,27 @@ def test_load_simulation_outputs_id_type_mismatch(project, qgis_app, tmp_path, m
     # Encontrar la capa de red
     network_layer = None
     for layer in project.mapLayers().values():
-        if "Output Network" in layer.name():
+        if "Resultados" in layer.name():
             network_layer = layer
             break
     
     assert network_layer is not None, "Capa de red no encontrada"
     
-    # Verificar que el join existe
-    joins = network_layer.vectorJoins()
-    assert len(joins) >= 1, f"La red no tiene joins: {joins}"
+    # Verificar que la red tiene los campos transferidos (join funcionó)
+    field_names = [f.name() for f in network_layer.fields()]
+    assert 'vol_car' in field_names, f"Falta campo vol_car en red: {field_names}"
     
-    # Verificar que los campos joined están accesibles (el join funcionó)
-    # Buscar el campo vol_car de la tabla unida
-    joined_fields = [f for f in network_layer.fields() if f.name().startswith('vol_car') or f.name() == 'vol_car']
-    # Los campos del join pueden no estar en fields() directamente, verificamos mediante feature
-    # Lo importante es que el join se creó sin error
-    join = joins[0]
-    assert join.joinFieldName() == "link_id", f"Campo de join incorrecto: {join.joinFieldName()}"
-    assert join.targetFieldName() == "id", f"Campo objetivo incorrecto: {join.targetFieldName()}"
+    # Verificar valores transferidos
+    features = list(network_layer.getFeatures())
+    assert len(features) == 2, f"Se esperaban 2 features, hay {len(features)}"
+    
+    values = {}
+    for feat in features:
+        link_id = feat['id']
+        values[link_id] = feat['vol_car']
+    
+    assert values.get('1') == 100, f"ID '1' no tiene vol_car=100: {values}"
+    assert values.get('2') == 500, f"ID '2' no tiene vol_car=500: {values}"
 
 
 def test_load_simulation_outputs_subdirectory_search(project, qgis_app, tmp_path, monkeypatch):
@@ -435,9 +480,230 @@ def test_load_simulation_outputs_subdirectory_search(project, qgis_app, tmp_path
     iface = _Iface()
     loaded, warnings = load_simulation_outputs(str(tmp_path / "output"), iface)
     
-    assert any("Output Network" in l for l in loaded), f"Red no cargada: {loaded}"
+    assert any("Resultados" in l for l in loaded), f"Red no cargada: {loaded}"
     assert any("Output Links" in l for l in loaded), f"Links no cargados: {loaded}"
 
+
+def test_load_simulation_outputs_vc_ratio_field(project, qgis_app, tmp_path, monkeypatch):
+    """Verifica que la capa de red (tras el join) tiene el campo v_c_ratio calculado."""
+    from qgis2matsim.layers import load_simulation_outputs
+    
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 100, 1800),    # V/C = 0.055
+        ("l2", 1000, 1800),   # V/C = 0.555
+    ])
+    _write_output_network_xml(output_dir / "output_network.xml")
+    
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+    
+    # Encontrar la capa de red (con el join)
+    network_layer = None
+    for layer in project.mapLayers().values():
+        if "Resultados" in layer.name():
+            network_layer = layer
+            break
+    
+    assert network_layer is not None, "Capa de red no encontrada"
+    
+    # Verificar que tiene el campo v_c_ratio (viene del join)
+    field_names = [f.name() for f in network_layer.fields()]
+    assert 'v_c_ratio' in field_names, f"Falta campo v_c_ratio en capa de red: {field_names}"
+    
+    # Verificar valores de v_c_ratio
+    features = list(network_layer.getFeatures())
+    assert len(features) == 2, f"Se esperaban 2 features, hay {len(features)}"
+    
+    vc_ratios = {}
+    for feat in features:
+        link_id = feat['id']
+        vc = feat['v_c_ratio']
+        vc_ratios[link_id] = vc
+    
+    assert abs(vc_ratios['l1'] - 0.055) < 0.001, f"l1 V/C incorrecto: {vc_ratios['l1']}"
+    assert abs(vc_ratios['l2'] - 0.555) < 0.001, f"l2 V/C incorrecto: {vc_ratios['l2']}"
+
+
+def test_load_simulation_outputs_los_field(project, qgis_app, tmp_path, monkeypatch):
+    """Verifica que la capa de red (tras el join) tiene el campo LOS con clasificación HCM."""
+    from qgis2matsim.layers import load_simulation_outputs
+    import xml.etree.ElementTree as ET
+    
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 100, 1800),    # V/C = 0.055 -> LOS A
+        ("l2", 800, 1800),    # V/C = 0.444 -> LOS B
+        ("l3", 1200, 1800),   # V/C = 0.666 -> LOS C
+        ("l4", 1500, 1800),   # V/C = 0.833 -> LOS D
+        ("l5", 1700, 1800),   # V/C = 0.944 -> LOS E
+        ("l6", 2000, 1800),   # V/C = 1.111 -> LOS F
+    ])
+    
+    # Crear XML personalizado con 6 links (l1 a l6)
+    network_content = '''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v1.dtd">
+<network>
+    <nodes>
+        <node id="1" x="0.0" y="0.0" z="0.0"/>
+        <node id="2" x="1000.0" y="0.0" z="0.0"/>
+        <node id="3" x="2000.0" y="0.0" z="0.0"/>
+        <node id="4" x="3000.0" y="0.0" z="0.0"/>
+        <node id="5" x="4000.0" y="0.0" z="0.0"/>
+        <node id="6" x="5000.0" y="0.0" z="0.0"/>
+        <node id="7" x="6000.0" y="0.0" z="0.0"/>
+    </nodes>
+    <links>
+        <link id="l1" from="1" to="2" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="l2" from="2" to="3" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="l3" from="3" to="4" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="l4" from="4" to="5" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="l5" from="5" to="6" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+        <link id="l6" from="6" to="7" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
+    </links>
+</network>'''
+    (output_dir / "output_network.xml").write_text(network_content, encoding='utf-8')
+    
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+    
+    # Encontrar la capa de red (con el join)
+    network_layer = None
+    for layer in project.mapLayers().values():
+        if "Resultados" in layer.name():
+            network_layer = layer
+            break
+    
+    assert network_layer is not None, "Capa de red no encontrada"
+    
+    # Verificar que tiene el campo LOS (viene del join)
+    field_names = [f.name() for f in network_layer.fields()]
+    assert 'LOS' in field_names, f"Falta campo LOS en capa de red: {field_names}"
+    
+    # Verificar valores de LOS
+    features = list(network_layer.getFeatures())
+    assert len(features) == 6, f"Se esperaban 6 features, hay {len(features)}"
+    
+    los_values = {}
+    for feat in features:
+        link_id = feat['id']
+        los = feat['LOS']
+        los_values[link_id] = los
+    
+    assert los_values['l1'] == 'A', f"l1 LOS incorrecto: {los_values['l1']}"
+    assert los_values['l2'] == 'B', f"l2 LOS incorrecto: {los_values['l2']}"
+    assert los_values['l3'] == 'C', f"l3 LOS incorrecto: {los_values['l3']}"
+    assert los_values['l4'] == 'D', f"l4 LOS incorrecto: {los_values['l4']}"
+    assert los_values['l5'] == 'E', f"l5 LOS incorrecto: {los_values['l5']}"
+    assert los_values['l6'] == 'F', f"l6 LOS incorrecto: {los_values['l6']}"
+
+
+def test_load_simulation_outputs_hcm_los_symbology(project, qgis_app, tmp_path, monkeypatch):
+    """Verifica que la simbología V/C usa clasificación HCM LOS (6 clases + ELSE)."""
+    from qgis2matsim.layers import load_simulation_outputs
+    from qgis.core import QgsRuleBasedRenderer
+    
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 100, 1800),    # LOS A
+        ("l2", 800, 1800),    # LOS B
+        ("l3", 1200, 1800),   # LOS C
+        ("l4", 1500, 1800),   # LOS D
+        ("l5", 1700, 1800),   # LOS E
+        ("l6", 2000, 1800),   # LOS F
+    ])
+    _write_output_network_xml(output_dir / "output_network.xml")
+    
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+    
+    # Encontrar la capa de red
+    network_layer = None
+    for layer in project.mapLayers().values():
+        if "Resultados" in layer.name():
+            network_layer = layer
+            break
+    
+    assert network_layer is not None, "Capa de red no encontrada"
+    
+    # Verificar que tiene rule-based renderer
+    renderer = network_layer.renderer()
+    assert renderer is not None, "La capa no tiene renderer"
+    assert isinstance(renderer, QgsRuleBasedRenderer), f"Renderer no es rule-based: {type(renderer)}"
+    
+    # Verificar que tiene 7 reglas (6 LOS + ELSE)
+    root_rule = renderer.rootRule()
+    assert root_rule is not None
+    children = root_rule.children()
+    assert len(children) == 7, f"Se esperaban 7 reglas (6 LOS + ELSE), hay {len(children)}"
+    
+    # Verificar etiquetas de las reglas (deben contener LOS A-F)
+    labels = [child.label() for child in children]
+    for los_letter in ['A', 'B', 'C', 'D', 'E', 'F']:
+        assert any(f"LOS {los_letter}" in label for label in labels), f"Falta regla LOS {los_letter}: {labels}"
+    assert any("Sin dato" in label for label in labels), f"Falta regla 'Sin dato': {labels}"
+    
+    # Verificar colores HCM
+    colors = [child.symbol().color().name().lower() for child in children]
+    assert "#1b5e20" in colors, f"Falta color verde oscuro LOS A (#1b5e20): {colors}"
+    assert "#4caf50" in colors, f"Falta color verde LOS B (#4caf50): {colors}"
+    assert "#ffeb3b" in colors, f"Falta color amarillo LOS C (#ffeb3b): {colors}"
+    assert "#ff9800" in colors, f"Falta color naranja LOS D (#ff9800): {colors}"
+    assert "#e53935" in colors, f"Falta color rojo LOS E (#e53935): {colors}"
+    assert "#b71c1c" in colors, f"Falta color rojo oscuro LOS F (#b71c1c): {colors}"
+    assert "#a0a0a0" in colors, f"Falta color gris ELSE (#a0a0a0): {colors}"
+
+
+def test_load_simulation_outputs_no_duplicate_layers(project, qgis_app, tmp_path, monkeypatch):
+    """Verifica que no quedan capas duplicadas vacías después de cargar."""
+    from qgis2matsim.layers import load_simulation_outputs
+    
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 100, 1800),
+        ("l2", 1000, 1800),
+    ])
+    _write_output_network_xml(output_dir / "output_network.xml")
+    
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+    
+    # Contar capas "MATSim Output Links"
+    links_layers = []
+    for layer in project.mapLayers().values():
+        if layer.name().startswith("MATSim Output Links"):
+            links_layers.append(layer)
+    
+    # Debe haber exactamente 1 capa de links (la tabla con v_c_ratio y LOS, mantenida para el join)
+    assert len(links_layers) == 1, f"Se esperaba 1 capa 'MATSim Output Links' (tabla mantenida para join), hay {len(links_layers)}: {[l.name() for l in links_layers]}"
+    
+    # Verificar que la capa tiene v_c_ratio y LOS
+    layer = links_layers[0]
+    field_names = [f.name() for f in layer.fields()]
+    assert 'v_c_ratio' in field_names, f"Falta campo v_c_ratio: {field_names}"
+    assert 'LOS' in field_names, f"Falta campo LOS: {field_names}"
+    assert layer.featureCount() > 0, "La capa de links no debe estar vacía"
+    
+    # Verificar que la capa de red tiene v_c_ratio y LOS (vienen del join)
+    network_layer = None
+    for layer in project.mapLayers().values():
+        if "Resultados" in layer.name():
+            network_layer = layer
+            break
+    
+    assert network_layer is not None, "Capa de red no encontrada"
+    field_names = [f.name() for f in network_layer.fields()]
+    assert 'v_c_ratio' in field_names, f"Falta campo v_c_ratio en capa de red: {field_names}"
+    assert 'LOS' in field_names, f"Falta campo LOS en capa de red: {field_names}"
+    assert network_layer.featureCount() > 0, "La capa de red no debe estar vacía"
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
