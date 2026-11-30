@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[1]
 PLUGIN_ROOT = REPO / "plugin"
 PLUGIN_DIR = PLUGIN_ROOT / "qgis2matsim"
 FORMS = ("dialog_import.ui", "dialog_export.ui", "dialog_config.ui",
-         "panel_validation.ui", "run_dock.ui")
+         "panel_validation.ui", "run_dock.ui", "panel_quick_adjust.ui")
 
 for _path in (REPO / "src", PLUGIN_ROOT):
     if str(_path) not in sys.path:

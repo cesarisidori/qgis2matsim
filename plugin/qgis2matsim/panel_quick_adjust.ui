@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>QuickAdjustmentPanel</class>
+ <widget class="QDockWidget" name="QuickAdjustmentPanel">
+  <property name="windowTitle">
+   <string>Ajuste Rápido de Link</string>
+  </property>
+  <property name="allowedAreas">
+   <set>Qt::LeftDockWidgetArea|Qt::RightDockWidgetArea|Qt::TopDockWidgetArea|Qt::BottomDockWidgetArea</set>
+  </property>
+  <property name="floating">
+   <bool>false</bool>
+  </property>
+  <widget class="QWidget" name="dockWidgetContents">
+   <layout class="QVBoxLayout" name="verticalLayout">
+    <item>
+     <widget class="QLabel" name="lblLinkId">
+      <property name="text">
+       <string>Link: -</string>
+      </property>
+      <property name="styleSheet">
+       <string notr="true">font-weight: bold; font-size: 12px;</string>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QFrame" name="frameSeparator1">
+      <property name="frameShape">
+       <enum>QFrame::HLine</enum>
+      </property>
+      <property name="frameShadow">
+       <enum>QFrame::Sunken</enum>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QGroupBox" name="grpVolumes">
+      <property name="title">
+       <string>Volúmenes</string>
+      </property>
+      <layout class="QFormLayout" name="formLayoutVolumes">
+       <item row="0" column="0">
+        <widget class="QLabel" name="lblObservadoLabel">
+         <property name="text">
+          <string>Volumen Observado:</string>
+         </property>
+        </widget>
+       </item>
+       <item row="0" column="1">
+        <widget class="QLabel" name="lblVolumenObservado">
+         <property name="text">
+          <string>—</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">font-family: monospace; font-weight: bold; color: #2E86AB;</string>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="0">
+        <widget class="QLabel" name="lblSimuladoLabel">
+         <property name="text">
+          <string>Volumen Simulado (vol_car):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="1">
+        <widget class="QLabel" name="lblVolumenSimulado">
+         <property name="text">
+          <string>—</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">font-family: monospace; font-weight: bold; color: #A23B72;</string>
+         </property>
+        </widget>
+       </item>
+       <item row="2" column="0">
+        <widget class="QLabel" name="lblGEHLabel">
+         <property name="text">
+          <string>GEH:</string>
+         </property>
+        </widget>
+       </item>
+       <item row="2" column="1">
+        <widget class="QLabel" name="lblGEH">
+         <property name="text">
+          <string>—</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">font-family: monospace; font-size: 14px; font-weight: bold; color: #000000;</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QGroupBox" name="grpAttributes">
+      <property name="title">
+       <string>Atributos del Link</string>
+      </property>
+      <layout class="QFormLayout" name="formLayoutAttributes">
+       <item row="0" column="0">
+        <widget class="QLabel" name="lblCapacityLabel">
+         <property name="text">
+          <string>Capacidad (capacity):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="0" column="1">
+        <widget class="QDoubleSpinBox" name="spinCapacity">
+         <property name="decimals">
+          <number>0</number>
+         </property>
+         <property name="maximum">
+          <double>1000000.0</double>
+         </property>
+         <property name="singleStep">
+          <double>100.0</double>
+         </property>
+         <property name="suffix">
+          <string> veh/h</string>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="0">
+        <widget class="QLabel" name="lblFreespeedLabel">
+         <property name="text">
+          <string>Velocidad libre (freespeed):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="1" column="1">
+        <widget class="QDoubleSpinBox" name="spinFreespeed">
+         <property name="decimals">
+          <number>2</number>
+         </property>
+         <property name="maximum">
+          <double>130.0</double>
+         </property>
+         <property name="singleStep">
+          <double>1.0</double>
+         </property>
+         <property name="suffix">
+          <string> m/s</string>
+         </property>
+        </widget>
+       </item>
+       <item row="2" column="0">
+        <widget class="QLabel" name="lblLengthLabel">
+         <property name="text">
+          <string>Longitud (length):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="2" column="1">
+        <widget class="QLabel" name="lblLength">
+         <property name="text">
+          <string>—</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">font-family: monospace; color: #666666;</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QFrame" name="frameSeparator2">
+      <property name="frameShape">
+       <enum>QFrame::HLine</enum>
+      </property>
+      <property name="frameShadow">
+       <enum>QFrame::Sunken</enum>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QGroupBox" name="grpActions">
+      <property name="title">
+       <string>Acciones</string>
+      </property>
+      <layout class="QVBoxLayout" name="verticalLayoutActions">
+       <item>
+        <widget class="QPushButton" name="btnDoubleCapacity">
+         <property name="text">
+          <string>Aumentar capacidad al doble (×2)</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">background-color: #E8F5E9; padding: 6px;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="btnHalveCapacity">
+         <property name="text">
+          <string>Reducir capacidad a la mitad (÷2)</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">background-color: #FFEBEE; padding: 6px;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="btnAdjustFreespeed">
+         <property name="text">
+          <string>Ajustar velocidad (input personalizado)</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">background-color: #E3F2FD; padding: 6px;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="btnZoomToLink">
+         <property name="text">
+          <string>Ver en el mapa (zoom al link)</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">background-color: #FFF3E0; padding: 6px;</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QFrame" name="frameSeparator3">
+      <property name="frameShape">
+       <enum>QFrame::HLine</enum>
+      </property>
+      <property name="frameShadow">
+       <enum>QFrame::Sunken</enum>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <widget class="QLabel" name="lblStatus">
+      <property name="text">
+       <string>Selecciona un link en la capa "Resultados" o "Calibración GEH"</string>
+      </property>
+      <property name="wordWrap">
+       <bool>true</bool>
+      </property>
+      <property name="styleSheet">
+       <string notr="true">color: #666666; font-size: 11px; padding: 4px;</string>
+      </property>
+     </widget>
+    </item>
+    <item>
+     <spacer name="verticalSpacer">
+      <property name="orientation">
+       <enum>Qt::Vertical</enum>
+      </property>
+      <property name="sizeHint">
+       <size>
+        <width>20</width>
+        <height>40</height>
+       </size>
+      </property>
+     </spacer>
+    </item>
+   </layout>
+  </widget>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

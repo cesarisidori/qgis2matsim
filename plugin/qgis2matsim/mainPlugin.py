@@ -44,7 +44,7 @@ from .edit_logic import (attr_text, format_rejections, format_undo_result,
                          session_table)
 from .import_logic import MISSING_DEPENDENCY_MSG, warmup_pyproj
 from .panel import ValidationPanel
-from .report_logic import REPORT_FILENAME, build_calibration_report
+from .panel_quick_adjust import QuickAdjustmentPanel
 from .run_logic import KEY_EXPORT_OUT_DIR, KEY_RUN_CONFIG, KEY_RUN_OUTPUT
 from .run_panel import RunPanel, cancel_active_run
 from .split_logic import (apply_split, count_referencing_facilities,
@@ -57,8 +57,9 @@ DOCK_OBJECT_NAME = "qgis2matsimValidationDock"
 IMPORT_ACTION = "qgis2matsimImport"
 EXPORT_ACTION = "qgis2matsimExport"
 VALIDATE_ACTION = "qgis2matsimValidate"
-RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
 RUN_ACTION = "qgis2matsimRun"
+RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
+QUICK_ADJUST_DOCK_OBJECT_NAME = "qgis2matsimQuickAdjustDock"
 COUNTS_ACTION = "qgis2matsimCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
 REPORT_ACTION = "qgis2matsimReport"
@@ -68,6 +69,7 @@ UNDO_ACTION = "qgis2matsimUndoNetwork"
 REDO_ACTION = "qgis2matsimRedoNetwork"
 RESTORE_STYLE_ACTION = "qgis2matsimRestoreStyle"
 PANEL_ACTION = "qgis2matsimPanel"
+QUICK_ADJUST_ACTION = "qgis2matsimQuickAdjust"
 LOAD_RESULTS_ACTION = "qgis2matsimLoadResults"
 
 #: Agrupación del menú `&MATSim`: (título del submenú, objectNames de las
@@ -78,7 +80,7 @@ MENU_GROUPS = (
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION)),
     ("Simulación", (RUN_ACTION,)),
-    ("Edición", (EDIT_ACTION, SPLIT_ACTION, UNDO_ACTION,
+    ("Edición", (EDIT_ACTION, SPLIT_ACTION, QUICK_ADJUST_ACTION, UNDO_ACTION,
                  REDO_ACTION, RESTORE_STYLE_ACTION)),
 )
 
@@ -111,7 +113,22 @@ class MatsimPlugin:
         self.project_read_connected = False
         #: Map tool del corte (F5.4) y el que estaba activo antes de lanzarlo.
         self.split_tool = None
-        self.split_previous_tool = None
+        self.quick_adjust_dock = None
+        self.quick_adjust_tool = None
+
+    def _clear_matsim_menu(self):
+        """Limpia entradas duplicadas del menú MATSim en Co&mplementos."""
+        menu_bar = self.iface.mainWindow().menuBar()
+        for action in menu_bar.actions():
+            if 'complementos' in action.text().lower() or 'plugins' in action.text().lower():
+                plugins_menu = action.menu()
+                if plugins_menu:
+                    for sub_action in list(plugins_menu.actions()):
+                        if 'MATSim' in sub_action.text() or '&MATSim' in sub_action.text():
+                            plugins_menu.removeAction(sub_action)
+                            sub_action.deleteLater()
+                            print(f"Eliminado menú MATSim duplicado: {sub_action.text()}")
+
 
     def initGui(self):
         """Crea las acciones, el menú y los iconos de toolbar."""
@@ -123,6 +140,8 @@ class MatsimPlugin:
         warning = warmup_pyproj()
         if warning:
             QgsMessageLog.logMessage(warning, "QGIS2MATSim", Qgis.Warning)
+        # Limpiar menú MATSim existente para evitar duplicados al recargar
+        self._clear_matsim_menu()
         self._connect_about_to_quit()
         self._connect_project_read()
         icon_path = os.path.join(self.plugin_dir, "icon.png")
@@ -212,6 +231,12 @@ class MatsimPlugin:
                 PANEL_ACTION,
                 self._toggle_run_panel,
                 icon_path,
+            ),
+            self._create_action(
+                "Ajuste Rápido de Link",
+                QUICK_ADJUST_ACTION,
+                self._toggle_quick_adjust,
+                icon_path,
                 checkable=True,
             ),
         ]
@@ -288,7 +313,11 @@ class MatsimPlugin:
             # completo solo en Windows) y se registra en el guard `_ACTIVE_RUN`
             # hasta su fin para no lanzar un segundo JVM al reactivar.
             dock.shutdown()
-            dock.deleteLater()
+        if self.quick_adjust_dock is not None:
+            dock = self.quick_adjust_dock
+            self.quick_adjust_dock = None
+            self.iface.removeDockWidget(dock)
+        self._deactivate_quick_adjust_tool()
 
     def _create_action(self, text, object_name, slot, icon_path=None,
                        checkable=False):
@@ -456,7 +485,77 @@ class MatsimPlugin:
             if action.objectName() in (RUN_ACTION, PANEL_ACTION):
                 action.blockSignals(True)
                 action.setChecked(bool(visible))
-                action.blockSignals(False)
+    # ---------------------------------------------------- panel de ajuste rápido
+
+    def _ensure_quick_adjust_dock(self):
+        """Crea el dock de ajuste rápido la primera vez."""
+        if self.quick_adjust_dock is not None:
+            return self.quick_adjust_dock
+        dock = QuickAdjustmentPanel(self.iface, self.iface.mainWindow())
+        dock.setObjectName(QUICK_ADJUST_DOCK_OBJECT_NAME)
+        self.iface.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+        self.quick_adjust_dock = dock
+        return dock
+    def _toggle_quick_adjust(self, checked=False):
+        """La acción alterna la visibilidad del dock de ajuste rápido y activa la herramienta de mapa."""
+        try:
+            dock = self._ensure_quick_adjust_dock()
+            if dock is None:
+                QgsMessageLog.logMessage(
+                    "_ensure_quick_adjust_dock devolvió None: falló la creación del panel",
+                    "QGIS2MATSim", Qgis.Critical)
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "No se pudo crear el panel de ajuste rápido. Verifique los logs.")
+                return
+            dock.setVisible(bool(checked))
+            if checked:
+                self._activate_quick_adjust_tool()
+            else:
+                self._deactivate_quick_adjust_tool()
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"No se pudo abrir el ajuste rápido: {exc}")
+
+    def _activate_quick_adjust_tool(self):
+        """Activa la herramienta de mapa para selección de links."""
+        from .quick_adjust_tool import QuickAdjustTool
+
+        canvas = self.iface.mapCanvas()
+        self.quick_adjust_previous_tool = canvas.mapTool()
+        self.quick_adjust_tool = QuickAdjustTool(
+            canvas,
+            lambda layer, feature: self._on_quick_adjust_click(layer, feature),
+            self._deactivate_quick_adjust_tool)
+        canvas.setMapTool(self.quick_adjust_tool)
+        self.iface.messageBar().pushInfo(
+            "QGIS2MATSim",
+            "Haz clic sobre un link en la capa \"Resultados\" o \"Calibración GEH\" (Esc para cancelar).")
+
+    def _deactivate_quick_adjust_tool(self):
+        """Desactiva la herramienta de mapa y restaura la anterior."""
+        if self.quick_adjust_tool is None:
+            return
+        try:
+            canvas = self.iface.mapCanvas()
+            tool = self.quick_adjust_tool
+            previous = self.quick_adjust_previous_tool
+            self.quick_adjust_tool = None
+            self.quick_adjust_previous_tool = None
+            if canvas.mapTool() is tool:
+                canvas.unsetMapTool(tool)
+                if previous is not None:
+                    canvas.setMapTool(previous)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self.quick_adjust_tool = None
+            self.quick_adjust_previous_tool = None
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Warning)
+
+    def _on_quick_adjust_click(self, layer, feature):
+        """Callback cuando se hace clic en un link: muestra el panel con sus datos."""
+        dock = self._ensure_quick_adjust_dock()
+        dock.show_for_feature(layer, feature)
 
     def _open_import_dialog(self, _checked=False):
         """Abre el formulario de importación y espera a que se cierre."""
