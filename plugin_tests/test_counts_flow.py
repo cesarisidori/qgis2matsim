@@ -196,12 +196,14 @@ def test_flujo_diario_completo(project, qgis_app, tmp_path, monkeypatch):
 
     plugin._load_counts()
     layer = project.mapLayersByName("Conteos")[0]
-    assert layer.featureCount() == 1
+    # La fuente es horaria: 24 filas (una por hora), no una sola aplanada.
+    assert layer.featureCount() == 24
     assert "qgis2matsim_conteos.gpkg" in layer.source()  # persistida
-    feature = next(layer.getFeatures())
-    assert feature["link_id"] == "l1"
-    assert feature["volumen_observado"] == pytest.approx(240.0)
-    assert feature["hora"] == 0
+    features = list(layer.getFeatures())
+    assert {feature["hora"] for feature in features} == set(range(1, 25))
+    assert all(feature["link_id"] == "l1" for feature in features)
+    assert all(feature["volumen_observado"] == pytest.approx(10.0)
+               for feature in features)
     assert layer.crs().authid() == "EPSG:25830"
     level, message = iface.bar.calls[-1]
     assert level == "warning"

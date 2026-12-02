@@ -26,16 +26,20 @@ Decisiones F4 (revisadas tras la auditoría):
 
 import os
 
-from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature,
+from qgis.core import (NULL, QgsCoordinateReferenceSystem,
+                       QgsCoordinateTransform, QgsFeature,
                        QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsProject,
-                       QgsRuleBasedRenderer, QgsSymbol, QgsVectorFileWriter,
-                       QgsVectorLayer, QgsVectorLayerJoinInfo, QgsWkbTypes)
+                       QgsRectangle, QgsRuleBasedRenderer, QgsSpatialIndex,
+                       QgsSymbol, QgsVectorFileWriter, QgsVectorLayer,
+                       QgsVectorLayerJoinInfo, QgsWkbTypes)
 from qgis.PyQt.QtGui import QColor
 
 try:  # dentro del paquete del plugin
-    from .counts_logic import canonical_link_id
+    from .counts_logic import (CalibrationWorkError, canonical_link_id,
+                               counts_link_field, detect_counts_schema)
 except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
-    from counts_logic import canonical_link_id
+    from counts_logic import (CalibrationWorkError, canonical_link_id,
+                              counts_link_field, detect_counts_schema)
 
 #: Umbrales estándar del GEH, espejo de `matsimkit.calibration` (el plugin
 #: arranca aunque matsimkit no esté instalado; los tests comprueban la igualdad).
@@ -98,6 +102,10 @@ GEH_RULES = (
 #: Regla ELSE: link sin GEH calculado (sin conteo o sin volumen simulado).
 NO_DATA_LABEL = "Sin dato"
 NO_DATA_COLOR = "#a0a0a0"
+
+#: Tolerancia por defecto del snapping de estaciones a la red, en unidades del
+#: CRS de la red (metros en los CRS proyectados habituales, p. ej. EPSG:32720).
+SNAP_TOLERANCE_M = 25.0
 
 
 # ------------------------------------------------------------------ red
@@ -204,6 +212,201 @@ def _geometry_midpoint(geometry):
     if centroid is not None and not centroid.isNull():
         return centroid.asPoint()
     return None
+
+
+# ------------------------------------------------------- exportar conteos
+
+
+def _row_label(row, index: int) -> str:
+    """Etiqueta legible de una fila para los avisos (N_Inv, fid o índice)."""
+    for key in ("N_Inv", "n_inv", "N_Inv_Cruce", "cs_id", "fid"):
+        value = row.get(key)
+        if value is not None and str(value).strip():
+            return f"{key} {value}"
+    return f"fila {index}"
+
+
+def snap_counts_to_network(rows, network_layer,
+                           tolerance_m: float = SNAP_TOLERANCE_M,
+                           source_crs=None):
+    """Asigna ``link_id`` a las filas sin link por proximidad a la red.
+
+    Mide la distancia a la GEOMETRÍA de cada link (no al punto medio) con
+    `QgsSpatialIndex` para preseleccionar y `QgsGeometry.distance` para
+    elegir el más cercano. ``source_crs`` es el CRS de ``x``/``y`` de las
+    filas; si difiere del CRS de la red, cada punto se reproyecta antes de
+    medir. ``tolerance_m`` está en unidades del CRS de la red: son metros en
+    un CRS proyectado (p. ej. EPSG:32720) y GRADOS en uno geográfico (no se
+    convierte, para no adivinar la escala).
+
+    Las filas que ya traen un ``link_id`` no se tocan. Las que no encuentran
+    link a ≤ tolerancia quedan sin link (la exportación no aborta) y se
+    devuelven en el aviso. Las asignadas guardan ``snap_dist`` en la fila.
+    """
+    if network_layer is None:
+        return rows, ()
+    field = network_id_field(network_layer)
+    if field is None:
+        raise CalibrationWorkError(
+            f"La capa de red «{network_layer.name()}» no tiene un campo de id "
+            "de link (id, link_id o link): no se puede asignar el link más "
+            "cercano a las estaciones")
+    headers: list[str] = []
+    for row in rows:
+        for key in row:
+            if key not in headers:
+                headers.append(key)
+    link_field = counts_link_field(headers)
+
+    index = QgsSpatialIndex()
+    geometries: dict[int, QgsGeometry] = {}
+    links: dict[int, str] = {}
+    for feature in network_layer.getFeatures():
+        geometry = feature.geometry()
+        if geometry is None or geometry.isNull() or geometry.isEmpty():
+            continue
+        link_id = canonical_link_id(feature[field])
+        if not link_id:
+            continue
+        index.addFeature(feature)
+        geometries[feature.id()] = geometry
+        links[feature.id()] = link_id
+
+    target_crs = network_layer.crs()
+    transform = None
+    if (source_crs is not None and source_crs.isValid()
+            and target_crs.isValid() and source_crs != target_crs):
+        transform = QgsCoordinateTransform(source_crs, target_crs,
+                                           QgsProject.instance())
+    tolerance = float(tolerance_m)
+    unsnapped: list[str] = []
+    for row_index, row in enumerate(rows, 1):
+        current = row.get(link_field) if link_field else None
+        if current is not None and str(current).strip():
+            continue  # link ya asignado: no se re-snapea
+        x, y = row.get("x"), row.get("y")
+        try:
+            point = QgsPointXY(float(x), float(y))
+            if transform is not None:
+                point = transform.transform(point)
+        except Exception:  # noqa: BLE001 - sin punto no hay snapping posible
+            unsnapped.append(_row_label(row, row_index))
+            continue
+        if tolerance < 0:
+            unsnapped.append(_row_label(row, row_index))
+            continue
+        # Un link a ≤ tolerancia interseca el cuadrado de ese radio; el
+        # índice descarta la mayoría y la distancia real decide el más cercano.
+        area = QgsRectangle(point.x() - tolerance, point.y() - tolerance,
+                            point.x() + tolerance, point.y() + tolerance)
+        best = None
+        for fid in index.intersects(area):
+            geometry = geometries.get(fid)
+            if geometry is None:
+                continue
+            distance = geometry.distance(QgsGeometry.fromPointXY(point))
+            if best is None or distance < best[0]:
+                best = (distance, fid)
+        if best is not None and best[0] <= tolerance:
+            row["link_id"] = links[best[1]]
+            row["snap_dist"] = float(best[0])
+        else:
+            unsnapped.append(_row_label(row, row_index))
+
+    if not unsnapped:
+        return rows, ()
+    sample = ", ".join(unsnapped[:3])
+    rest = f" y {len(unsnapped) - 3} más" if len(unsnapped) > 3 else ""
+    warning = (f"{len(unsnapped)} estación(es) sin link a ≤{tolerance:g} m; "
+               f"primeras: {sample}{rest}.")
+    return rows, (warning,)
+
+
+def counts_hours_for_link(layer, link_id):
+    """Volúmenes por hora y total diario de un link en la capa «Conteos».
+
+    Devuelve ``(hourly, daily)``: ``hourly`` es ``{hora: volumen}`` con las
+    horas 1..24 y ``daily`` el volumen de una fila ``hora=0`` (total diario),
+    o ``None`` si la capa no trae esa fila. Las horas NO se suman: el total
+    diario solo se toma de la fila diaria. El ``link_id`` se compara canónico
+    para que ``"1.0"`` y ``"1"`` casen. Una capa sin los campos del conteo
+    devuelve ``({}, None)``.
+    """
+    canonical = canonical_link_id(link_id)
+    if (not canonical or layer is None
+            or not isinstance(layer, QgsVectorLayer) or not layer.isValid()):
+        return {}, None
+    fields = layer.fields()
+    link_field = counts_link_field(fields.names())
+    if link_field is None:
+        return {}, None
+    if (fields.indexFromName("hora") < 0
+            or fields.indexFromName("volumen_observado") < 0):
+        return {}, None
+    request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+    request.setSubsetOfAttributes(
+        [link_field, "hora", "volumen_observado"], fields)
+    hourly: dict[int, float] = {}
+    daily = None
+    for feature in layer.getFeatures(request):
+        if canonical_link_id(feature[link_field]) != canonical:
+            continue
+        hour, volume = feature["hora"], feature["volumen_observado"]
+        if volume is None or volume == NULL or str(volume).strip() == "":
+            continue
+        try:
+            hour = int(hour)
+            volume = float(volume)
+        except (TypeError, ValueError):
+            continue
+        if hour == 0:
+            daily = volume
+        elif 1 <= hour <= 24:
+            hourly[hour] = volume
+    return hourly, daily
+
+
+def counts_export_rows(layer):
+    """Filas planas de una capa de puntos de conteo, para ``counts.xml``.
+
+    Cada fila es un dict ``{campo: valor}`` con los valores NULL convertidos a
+    ``None``; si la feature tiene geometría se añaden ``x``/``y`` en el CRS de
+    la capa. El esquema (24 columnas horarias o par hora+volumen) lo decide
+    `counts_logic.detect_counts_schema`, que lanza `CountsError` con lo que
+    falta. Devuelve ``(rows, warnings)``.
+    """
+    from matsimkit.counts import CountsError
+
+    if layer is None:
+        raise CountsError(
+            "Activa la capa de puntos de conteo (con link_id y volúmenes por "
+            "hora) antes de exportar a counts.xml")
+    if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+        name = layer.name() if hasattr(layer, "name") else str(layer)
+        raise CountsError(
+            f"«{name}» no es una capa vectorial válida: activa la capa de "
+            "puntos de conteo (link_id + volúmenes por hora)")
+    if layer.geometryType() != QgsWkbTypes.PointGeometry:
+        raise CountsError(
+            f"«{layer.name()}» no es una capa de puntos: «Exportar Conteos» "
+            "necesita los puntos de medida (una estación por fila)")
+    names = layer.fields().names()
+    detect_counts_schema(names)
+    rows = []
+    for feature in layer.getFeatures():
+        row = {}
+        for name in names:
+            value = feature[name]
+            row[name] = None if value is None or value == NULL else value
+        geometry = feature.geometry()
+        if geometry is not None and not geometry.isNull():
+            centroid = geometry.centroid()
+            if centroid is not None and not centroid.isEmpty():
+                point = centroid.asPoint()
+                row["x"] = point.x()
+                row["y"] = point.y()
+        rows.append(row)
+    return rows, ()
 
 
 # --------------------------------------------------------- capas memoria

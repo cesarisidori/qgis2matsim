@@ -11,8 +11,9 @@ Formatos verificados contra matsim-libs master (2026.0):
         </count>
       </counts>
 
-  ``h`` es la hora del día 1..24 (MATSim rechaza 0 en
-  ``Count.createVolume``) y ``x``/``y`` son opcionales.
+  ``h`` es la hora del día (estándar de MATSim 1..24; también se aceptan
+  etiquetas 0..23 de inicio de hora, ver `normalize_hour_labels`) y
+  ``x``/``y`` son opcionales.
 
 - **counts_v2** (``counts_v2.xsd`` + ``CountsReaderMatsimV2.java``)::
 
@@ -38,7 +39,9 @@ Formatos verificados contra matsim-libs master (2026.0):
 
 - **CSV del plugin**: encabezado con ``link_id`` y ``volumen_observado``
   (variantes razonables, delimitador coma/punto y coma/tab detectado). Una
-  columna opcional ``hora`` permite filas horarias.
+  columna opcional ``hora`` permite filas horarias: el estándar de MATSim es
+  1..24 y también se aceptan etiquetas 0..23 de inicio de hora (ver
+  `normalize_hour_labels`).
 
 Los conteos se indexan por link igual que ``Counts`` de MATSim
 (``createAndAddMeasureLocation`` lanza si el link ya existe): un link
@@ -56,6 +59,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
 
 from . import compress
 from .io import xmlmini
@@ -67,6 +71,8 @@ __all__ = [
     "read_counts",
     "read_counts_xml",
     "read_counts_csv",
+    "write_counts_xml",
+    "normalize_hour_labels",
     "detect_delimiter",
     "decode_text",
     "reject_thousands",
@@ -92,7 +98,8 @@ VOLUME_ALIASES = (
     "conteo", "count", "valor", "val", "aadt", "imd",
 )
 
-#: Prioridad de encabezados CSV para la hora del día (1..24).
+#: Prioridad de encabezados CSV para la hora del día (1..24 o 0..23 de inicio
+#: de hora; ver `normalize_hour_labels`).
 HOUR_ALIASES = ("hora", "hour")
 
 #: Delimitadores candidatos, en orden de desempate (la coma gana empates).
@@ -186,6 +193,35 @@ class CountsData:
 
 
 # ------------------------------------------------------------------ lectura
+
+
+def normalize_hour_labels(hours: dict[int, float], what: str = "conteo"
+                          ) -> dict[int, float]:
+    """Etiquetas de hora 0..23 (inicio de hora) → 1..24; 1..24 pasa igual.
+
+    El estándar de MATSim etiqueta las horas 1..24 (la hora ``h`` cubre
+    ``[h-1, h)``: la hora 1 es 00:00–01:00 y la 24, 23:00–24:00). Muchas
+    herramientas exportan 0..23, donde la hora ``h`` cubre ``[h, h+1)`` y la
+    hora 0 también es 00:00–01:00. La hora 0 delata ese formato: si aparece,
+    TODAS las horas del link/estación se desplazan +1 (0→1 … 23→24) para que
+    cada volumen quede en su hora MATSim; sin hora 0, las etiquetas son 1..24
+    y no cambian. Un día completo son 24 valores únicos en cualquiera de los
+    dos formatos.
+
+    ``what`` aporta el contexto al error: mezclar una etiqueta 24 con 0..23
+    en el mismo link/estación desborda el día (24+1 = 25).
+    """
+    if 0 not in hours:
+        return hours
+    normalized: dict[int, float] = {}
+    for hour, value in hours.items():
+        if hour + 1 > 24:
+            raise CountsError(
+                f"{what}: la hora {hour} no cabe en el día con etiquetas "
+                "0..23 (la hora 24 ya es el final del día); usa un único "
+                "formato de horas por link/estación")
+        normalized[hour + 1] = value
+    return normalized
 
 
 def read_counts(path: str) -> CountsData:
@@ -314,10 +350,11 @@ def _stations_v1(elements, path: str):
                 hour = int(raw_hour)
             except ValueError as exc:
                 raise CountsError(f"{what}: hora inválida {raw_hour!r}") from exc
-            if hour < 1 or hour > 24:
+            if hour < 0 or hour > 24:
                 raise CountsError(
-                    f"{what}: la hora debe estar entre 1 y 24 (recibido {hour}); "
-                    "MATSim rechaza la hora 0")
+                    f"{what}: la hora debe estar entre 0 y 24 (recibido "
+                    f"{hour}); el estándar de MATSim es 1..24 y 0..23 son "
+                    "etiquetas de inicio de hora")
             if hour in volumes:
                 raise CountsError(f"{what}: hora {hour} duplicada")
             volumes[hour] = _float(volume.get("val"), f"{what}: hora {hour}")
@@ -325,6 +362,8 @@ def _stations_v1(elements, path: str):
             warnings.append(
                 f"{path}: estación {link_id!r} omitida: <count> sin <volume>")
             continue
+        volumes = normalize_hour_labels(
+            volumes, f"{path}: volúmenes de {link_id!r}")
         stations.append(CountStation(
             link_id=link_id,
             total=sum(volumes.values()),
@@ -505,6 +544,159 @@ def _check_duplicate_links(stations: list[CountStation], path: str) -> None:
         seen.add(station.link_id)
 
 
+# ------------------------------------------------------------------ escritura
+
+#: Esquema de counts_v1 que declara la plantilla de MATSim.
+COUNTS_V1_SCHEMA = "http://matsim.org/files/dtd/counts_v1.xsd"
+COUNTS_XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
+
+
+def _format_number(value: float) -> str:
+    """Número XML: entero sin decimales; si no, el mínimo exacto necesario."""
+    number = float(value)
+    if number.is_integer():
+        return str(int(number))
+    return format(number, ".15g")
+
+
+def _checked_station(station: CountStation) -> CountStation:
+    """Estación validada para counts.xml v1 (horas 1..24 y valores >= 0)."""
+    link_id = str(station.link_id or "").strip()
+    if not link_id:
+        raise CountsError(
+            "counts.xml necesita un loc_id por estación; hay una estación "
+            "sin link_id")
+    if not station.volumes:
+        raise CountsError(
+            f"counts.xml: la estación {link_id!r} no tiene volúmenes por hora")
+    volumes: dict[int, float] = {}
+    for raw_hour, value in station.volumes.items():
+        try:
+            number = float(raw_hour)
+        except (TypeError, ValueError) as exc:
+            raise CountsError(
+                f"counts.xml: la estación {link_id!r} tiene una hora inválida "
+                f"{raw_hour!r}") from exc
+        if not number.is_integer():
+            raise CountsError(
+                f"counts.xml: la estación {link_id!r} tiene una hora no entera "
+                f"{raw_hour!r}")
+        hour = int(number)
+        if hour < 1 or hour > 24:
+            raise CountsError(
+                f"counts.xml: la estación {link_id!r} tiene la hora {hour}; "
+                "el estándar de MATSim es 1..24 (0..23 es una etiqueta de "
+                "inicio de hora y debe normalizarse antes de escribir)")
+        if hour in volumes:
+            raise CountsError(
+                f"counts.xml: la estación {link_id!r} repite la hora {hour}")
+        volumes[hour] = _float(value, f"counts.xml: estación {link_id!r}, "
+                                      f"hora {hour}")
+    x = _coord(station.x, f"counts.xml: x de {link_id!r}")
+    y = _coord(station.y, f"counts.xml: y de {link_id!r}")
+    return CountStation(
+        link_id=link_id,
+        total=sum(volumes.values()),
+        volumes=volumes,
+        hour=station.hour,
+        station_id=str(station.station_id or "").strip(),
+        mode=station.mode,
+        interval_s=station.interval_s,
+        x=x,
+        y=y,
+    )
+
+
+def _check_duplicate_loc_ids(stations: list[CountStation]) -> None:
+    """Todos los ``loc_id`` repetidos son error (MATSim los rechaza)."""
+    grouped: dict[str, int] = {}
+    for station in stations:
+        grouped[station.link_id] = grouped.get(station.link_id, 0) + 1
+    duplicates = [link for link, count in grouped.items() if count > 1]
+    if duplicates:
+        detail = ", ".join(f"{link!r} ({grouped[link]})"
+                           for link in duplicates)
+        raise CountsError(
+            "counts.xml no admite loc_id duplicados: estos links aparecen en "
+            f"más de una estación: {detail}. Corrige el link_id o une esas "
+            "filas en una sola estación")
+
+
+def _counts_tree(stations, name: str, desc: str, year: int):
+    """Árbol XML de counts_v1 con la indentación de la plantilla."""
+    root = xmlmini.MNode("counts", {
+        "xmlns:xsi": COUNTS_XSI_NS,
+        "xsi:noNamespaceSchemaLocation": COUNTS_V1_SCHEMA,
+        "name": name,
+        "desc": desc,
+        "year": str(year),
+        "layer": "0",
+    })
+    root.text = "\n  "
+    last_station = len(stations) - 1
+    for index, station in enumerate(stations):
+        count = xmlmini.MNode("count", {
+            "loc_id": station.link_id,
+            "cs_id": station.station_id,
+        })
+        if station.x is not None:
+            count.set_attr("x", _format_number(station.x))
+        if station.y is not None:
+            count.set_attr("y", _format_number(station.y))
+        count.text = "\n    "
+        count.tail = "\n" if index == last_station else "\n  "
+        hours = sorted(station.volumes)
+        for hour_index, hour in enumerate(hours):
+            volume = xmlmini.MNode("volume", {
+                "h": str(hour),
+                "val": _format_number(station.volumes[hour]),
+            })
+            volume.tail = ("\n  " if hour_index == len(hours) - 1
+                           else "\n    ")
+            count.children.append(volume)
+        root.children.append(count)
+    tree = xmlmini.MiniTree()
+    tree.root.children.append(root)
+    return tree
+
+
+def write_counts_xml(path: str, stations, name: str = "", desc: str = "",
+                     year=None) -> CountsData:
+    """Escribe ``counts.xml`` v1 (horas 1..24) y devuelve lo escrito.
+
+    ``stations`` es un iterable de `CountStation` o un `CountsData` (de él se
+    heredan ``name``/``year`` si no se indican). Cada estación necesita
+    ``link_id`` y al menos un volumen; las horas deben ser 1..24 y los valores
+    no negativos. Un ``loc_id`` repetido es error (``Counts`` de MATSim indexa
+    por link). ``year`` por defecto es el año actual. Escribe UTF-8 con
+    indentación y el ``xsi:noNamespaceSchemaLocation`` de la plantilla.
+    """
+    if isinstance(stations, CountsData):
+        data = stations
+        name = name or data.name
+        year = data.year if year is None else year
+        stations = data.stations
+    validated = [_checked_station(station) for station in stations]
+    if not validated:
+        raise CountsError(
+            "counts.xml necesita al menos una estación con volúmenes por hora")
+    _check_duplicate_loc_ids(validated)
+    if year is None:
+        year = date.today().year
+    else:
+        try:
+            year = int(year)
+        except (TypeError, ValueError) as exc:
+            raise CountsError(f"counts.xml: year inválido {year!r}") from exc
+    tree = _counts_tree(validated, str(name or ""), str(desc or ""), year)
+    try:
+        compress.write_bytes(str(path), xmlmini.serialize_doc(tree))
+    except OSError as exc:
+        raise CountsError(f"No se pudo escribir {path}: {exc}") from exc
+    return CountsData(stations=tuple(validated), source=str(path),
+                      fmt="counts_v1", name=str(name or ""), year=year)
+
+
 # ---------------------------------------------------------------------- CSV
 
 
@@ -589,8 +781,9 @@ def read_counts_csv(path: str) -> CountsData:
     """Lee un CSV de conteos con ``link_id`` + ``volumen_observado``.
 
     Acepta encabezados con variantes (``link``, ``vol``, ``observado``…) y una
-    columna opcional ``hora`` (1..24). El delimitador se detecta entre coma,
-    punto y coma, tabulador y barra vertical.
+    columna opcional ``hora`` (1..24, estándar de MATSim, u 0..23 de inicio de
+    hora, normalizada por `normalize_hour_labels`). El delimitador se detecta
+    entre coma, punto y coma, tabulador y barra vertical.
     """
     try:
         text = _read_text(path)
@@ -634,7 +827,7 @@ def read_counts_csv(path: str) -> CountsData:
             f"{path}: faltan las columnas {', '.join(missing)} en el encabezado "
             f"{header!r} (delimitador detectado {delimiter!r})")
 
-    stations: list[CountStation] = []
+    parsed: list[tuple[str, int | None, float, int]] = []
     seen: set[tuple[str, int | None]] = set()
     row_kind: dict[str, str] = {}
     for row in reader:
@@ -659,10 +852,11 @@ def read_counts_csv(path: str) -> CountsData:
                 except ValueError as exc:
                     raise CountsError(
                         f"{path}: línea {line}: hora inválida {raw_hour!r}") from exc
-                if hour < 1 or hour > 24:
+                if hour < 0 or hour > 24:
                     raise CountsError(
-                        f"{path}: línea {line}: la hora debe estar entre 1 y 24 "
-                        f"(recibido {hour})")
+                        f"{path}: línea {line}: la hora debe estar entre 0 y 24 "
+                        f"(recibido {hour}); 1..24 es el estándar de MATSim y "
+                        "0..23 son etiquetas de inicio de hora")
         kind = "hourly" if hour is not None else "daily"
         previous = row_kind.get(link_id)
         if previous is not None and previous != kind:
@@ -677,10 +871,34 @@ def read_counts_csv(path: str) -> CountsData:
                 f"{path}: el link {link_id!r} está repetido{suffix} "
                 f"(línea {line})")
         seen.add(key)
+        parsed.append((link_id, hour, volume, line))
+
+    # Etiquetas de hora por link: la hora 0 delata el formato 0..23 (inicio de
+    # hora) y desplaza las horas de ESE link +1; 1..24 pasa sin cambios. La
+    # detección es por link para que un archivo con ambos formatos por links
+    # distintos siga siendo legible. `normalize_hour_labels` valida la mezcla
+    # (una etiqueta 24 junto a 0..23 desborda el día) antes de emitir.
+    raw_by_link: dict[str, dict[int, float]] = {}
+    for link_id, hour, volume, _line in parsed:
+        if hour is not None:
+            raw_by_link.setdefault(link_id, {})[hour] = volume
+    zero_based = set()
+    for link, hours in raw_by_link.items():
+        if 0 in hours:
+            zero_based.add(link)
+            normalize_hour_labels(hours, f"{path}: link {link!r}")
+    stations: list[CountStation] = []
+    for link_id, hour, volume, _line in parsed:
+        if hour is None:
+            stations.append(CountStation(
+                link_id=link_id, total=volume,
+                interval_s=SECONDS_PER_HOUR))
+            continue
+        hour = hour + 1 if link_id in zero_based else hour
         stations.append(CountStation(
             link_id=link_id,
             total=volume,
-            volumes={hour: volume} if hour is not None else {},
+            volumes={hour: volume},
             hour=hour,
             interval_s=SECONDS_PER_HOUR,
         ))

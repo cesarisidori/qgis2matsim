@@ -163,6 +163,18 @@ def test_csv_generico_horario(tmp_path):
     assert volumes.hourly_for("l1") == {1: 100.0, 2: 150.0}
 
 
+def test_volumenes_csv_horarios_0_23_se_normalizan(tmp_path):
+    """Etiquetas 0..23 (inicio de hora): hora 0 = 00:00–01:00 = hora 1."""
+    rows = "\n".join(f"l1,{hour},{10 + hour}" for hour in range(24))
+    path = tmp_path / "volumenes.csv"
+    path.write_text(f"link_id,hora,volumen_observado\n{rows}\n",
+                    encoding="utf-8")
+    volumes = read_link_volumes(str(path))
+    assert volumes.hourly_for("l1") == {
+        hour: 10.0 + hour - 1 for hour in range(1, 25)}
+    assert volumes.daily == {"l1": float(10 * 24 + sum(range(24)))}
+
+
 def test_linkstats_tsv_horario(tmp_path):
     path = tmp_path / "1.linkstats.txt"
     path.write_text(LINKSTATS, encoding="utf-8")
@@ -408,6 +420,57 @@ def test_calibrate_dia_completo_con_fuente_horaria_da_ambos():
     assert result.hourly == ((1, 0.0), (2, pytest.approx(1.3484, rel=1e-4)))
     report = summary([result])
     assert report["scale"] == "diario" and report["hourly_links"] == 1
+
+
+def test_conteo_csv_0_23_es_dia_completo_con_linkstats(tmp_path):
+    """Conteo con horas 0..23 + linkstats: día completo, sin aviso parcial.
+
+    La hora 0 del conteo (00:00–01:00) se compara contra HRS0-1avg del
+    linkstats (hora 1 de MATSim): el desplazamiento mantiene alineadas las
+    horas del GEH horario.
+    """
+    rows = "\n".join(f"l1,{hour},10" for hour in range(24))
+    counts_path = tmp_path / "conteos.csv"
+    counts_path.write_text(f"link_id,hora,volumen_observado\n{rows}\n",
+                           encoding="utf-8")
+    linkstats_path = tmp_path / "1.linkstats.txt"
+    linkstats_path.write_text(LINKSTATS, encoding="utf-8")
+    result = calibrate(read_counts(str(counts_path)),
+                       read_link_volumes(str(linkstats_path)))[0]
+    assert result.coverage == 24 and result.is_partial is False
+    assert result.geh is not None  # hay GEH diario (día completo)
+    assert [hour for hour, _geh in result.hourly] == [1, 2]
+    report = summary([result])
+    assert report["scale"] == "diario" and report["partial"] == 0
+
+
+def test_conteo_csv_0_22_sigue_avisando_parcial(tmp_path):
+    """23 valores únicos en el rango 0..22 = conteo parcial (sí avisa)."""
+    rows = "\n".join(f"l1,{hour},10" for hour in range(23))
+    counts_path = tmp_path / "conteos.csv"
+    counts_path.write_text(f"link_id,hora,volumen_observado\n{rows}\n",
+                           encoding="utf-8")
+    counts = read_counts(str(counts_path))
+    result = calibrate(counts, LinkVolumes(
+        daily={"l1": 240.0}, hourly={"l1": {1: 10.0}}))[0]
+    assert result.coverage == 23 and result.is_partial is True
+    assert result.geh is None  # nunca se compara el día parcial con el diario
+    assert result.hourly == ((1, geh(10.0, 10.0)),)
+
+
+def test_conteo_1_23_tambien_es_parcial(tmp_path):
+    """23 valores únicos en el rango 1..23 = conteo parcial (sí avisa)."""
+    volumes_xml = "".join(
+        f'<volume h="{hour}" val="10"/>' for hour in range(1, 24))
+    counts_path = tmp_path / "counts.xml"
+    counts_path.write_text(
+        f'<counts year="2026"><count loc_id="l1">{volumes_xml}</count>'
+        "</counts>", encoding="utf-8")
+    counts = read_counts(str(counts_path))
+    result = calibrate(counts, LinkVolumes(
+        daily={"l1": 240.0}, hourly={"l1": {1: 10.0}}))[0]
+    assert result.coverage == 23 and result.is_partial is True
+    assert result.geh is None
 
 
 def test_fixture_de_1_hora_es_parcial_y_no_compara_diario(fx):

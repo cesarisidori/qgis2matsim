@@ -43,9 +43,20 @@ Decisiones de lectura (`read_counts`):
   (normalización sin acentos/mayúsculas/separadores y coincidencia por
   PREFIJO para alias de 4+ letras: `Volumen observado (veh/día)` casa con
   `volumenobservado`), delimitador detectado (`,` `;` tab `|`), columna
-  opcional `hora` (1..24), UTF-8 con BOM y respaldo Latin-1. **UTF-16/UTF-32
+  opcional `hora`, UTF-8 con BOM y respaldo Latin-1. **UTF-16/UTF-32
   se rechazan** con mensaje claro. Mezclar filas con y sin `hora` para el
   mismo link es error.
+- **Horas 0..23 y 1..24**: el estándar de MATSim etiqueta las horas 1..24
+  (la hora `h` cubre `[h-1, h)`), pero muchas herramientas exportan 0..23,
+  donde la hora `h` cubre `[h, h+1)` y la hora 0 también es 00:00–01:00. La
+  hora 0 delata el formato: si un link/estación la trae, TODAS sus horas se
+  desplazan +1 (`normalize_hour_labels`, 0→1 … 23→24) y un día completo son
+  24 valores únicos en cualquiera de los dos rangos; sin hora 0, las
+  etiquetas son 1..24 y no cambian. Mezclar una etiqueta 24 con 0..23 en el
+  mismo link/estación es error (desborda el día). Cobertura < 24 valores
+  únicos sigue avisando como conteo parcial. Se aplica a `h` de counts_v1, a
+  la columna `hora` del CSV de conteos y a la columna `hora` del CSV
+  horario de volúmenes.
 - **Separadores de miles**: se RECHAZAN, no se adivinan. Con delimitador `;`
   se detecta `^\d{1,3}(\.\d{3})+$`; con cualquier otro, el patrón con coma. El
   error pide el número sin separadores (un `1.234` mal interpretado produce un

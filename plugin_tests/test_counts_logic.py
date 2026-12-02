@@ -164,8 +164,30 @@ def test_counts_rows_informa_links_ausentes():
     rows, missing = counts_logic.counts_rows(counts, {"l1": (1.0, 2.0)})
     assert missing == ["l2"]  # se lista una vez, no se descarta en silencio
     assert rows == [{
-        "link_id": "l1", "volumen_observado": 100.0, "hora": 0,
+        "link_id": "l1", "volumen_observado": 100.0, "hora": 1,
         "x": 1.0, "y": 2.0,
+    }]
+
+
+def test_counts_rows_expande_una_fila_por_hora():
+    """Un counts.xml horario recargado no se aplana: una fila por hora."""
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=240.0,
+                     volumes={hour: 10.0 for hour in range(1, 25)}),
+        CountStation(link_id="l2", total=50.0),
+    ))
+    midpoints = {"l1": (1.0, 2.0), "l2": (3.0, 4.0)}
+
+    rows, missing = counts_logic.counts_rows(counts, midpoints)
+
+    assert missing == []
+    horarias = [row for row in rows if row["link_id"] == "l1"]
+    assert [row["hora"] for row in horarias] == list(range(1, 25))
+    assert all(row["volumen_observado"] == 10.0 for row in horarias)
+    assert all((row["x"], row["y"]) == (1.0, 2.0) for row in horarias)
+    assert [row for row in rows if row["link_id"] == "l2"] == [{
+        "link_id": "l2", "volumen_observado": 50.0, "hora": 0,
+        "x": 3.0, "y": 4.0,
     }]
 
 
@@ -209,17 +231,20 @@ def test_mensaje_conteos_menciona_los_links_ausentes():
     counts = CountsData(stations=(
         CountStation(link_id="l1", total=1.0),
     ), fmt="counts_v1")
+    rows = [{"link_id": f"l{index}"} for index in range(10)]
     text = counts_logic.format_counts_message(
-        counts, 10, ["l9", "l10", "l11", "l12"], "network.xml")
-    assert "1 estación" in text and "10 punto" in text
+        counts, rows, ["l9", "l10", "l11", "l12"], "network.xml")
+    assert "1 estación" in text and "10 link(s) con conteo" in text
+    assert "10 fila(s)" in text
     assert "4 link(s)" in text and "'l9'" in text and "1 más" in text
 
 
 def test_mensaje_conteos_sin_ausentes_es_breve():
     counts = CountsData(stations=(CountStation(link_id="l1", total=1.0),))
-    text = counts_logic.format_counts_message(counts, 1, [])
+    text = counts_logic.format_counts_message(
+        counts, [{"link_id": "l1"}], [])
     assert "no están en la red" not in text
-    assert "1 punto" in text
+    assert "1 link(s) con conteo" in text
 
 
 def test_mensaje_calibracion_con_geh():
@@ -283,7 +308,8 @@ def test_mensaje_conteos_menciona_avisos():
     counts = CountsData(stations=(
         CountStation(link_id="l1", total=1.0),
     ), fmt="counts_v2", warnings=("l9 omitida: sin volúmenes",))
-    text = counts_logic.format_counts_message(counts, 1, [], "network.xml")
+    text = counts_logic.format_counts_message(
+        counts, [{"link_id": "l1"}], [], "network.xml")
     assert "Aviso: l9 omitida" in text
 
 

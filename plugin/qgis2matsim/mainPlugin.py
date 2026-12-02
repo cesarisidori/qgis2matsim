@@ -18,25 +18,28 @@ persistida).
 
 import os
 
-from qgis.core import (Qgis, QgsApplication, QgsFeatureRequest, QgsMessageLog,
-                       QgsProject, QgsSettings)
+from qgis.core import (Qgis, QgsApplication, QgsCoordinateTransform,
+                       QgsFeatureRequest, QgsMessageLog, QgsProject,
+                       QgsSettings)
 from qgis.PyQt.QtCore import Qt, QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices, QIcon
 from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMenu, QMessageBox
 
-from .counts_layers import (apply_geh_style, build_geh_table,
+from .counts_layers import (SNAP_TOLERANCE_M, apply_geh_style,
+                            build_geh_table, counts_export_rows,
                             create_counts_layer, find_network_layer,
                             join_geh_layer, layer_midpoints,
                             layers_with_stale_geh_style, persist_layer,
-                            restore_previous_style)
+                            restore_previous_style, snap_counts_to_network)
 from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, CalibrationWorkError,
-                           KEY_COUNTS, KEY_COUNTS_DIR, counts_rows,
-                           existing_dir, find_network_source,
+                           KEY_COUNTS, KEY_COUNTS_DIR, counts_export_from_rows,
+                           counts_export_summary, counts_link_field,
+                           counts_rows, existing_dir, find_network_source,
                            find_volume_source, format_calibration_message,
+                           format_counts_export_message,
                            format_counts_message, format_no_volumes_message,
-                           geh_rows, load_counts_scale,
-                           load_volumes, network_midpoints,
-                           volumes_are_hourly)
+                           geh_rows, load_counts_scale, load_volumes,
+                           network_midpoints, volumes_are_hourly)
 from .dialogs import ExportDialog, ImportDialog
 from .edit_logic import (attr_text, format_rejections, format_undo_result,
                          layer_gpkg_path, link_create_rows, link_edit_rows,
@@ -61,6 +64,7 @@ RUN_ACTION = "qgis2matsimRun"
 RUN_DOCK_OBJECT_NAME = "qgis2matsimRunDock"
 QUICK_ADJUST_DOCK_OBJECT_NAME = "qgis2matsimQuickAdjustDock"
 COUNTS_ACTION = "qgis2matsimCounts"
+EXPORT_COUNTS_ACTION = "qgis2matsimExportCounts"
 CALIBRATE_ACTION = "qgis2matsimCalibrate"
 REPORT_ACTION = "qgis2matsimReport"
 EDIT_ACTION = "qgis2matsimEditNetwork"
@@ -77,7 +81,7 @@ LOAD_RESULTS_ACTION = "qgis2matsimLoadResults"
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
     ("Datos", (IMPORT_ACTION, EXPORT_ACTION)),
-    ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION,
+    ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION)),
     ("Simulación", (RUN_ACTION,)),
     ("Edición", (EDIT_ACTION, SPLIT_ACTION, QUICK_ADJUST_ACTION, UNDO_ACTION,
@@ -176,6 +180,12 @@ class MatsimPlugin:
                 "Cargar Conteos",
                 COUNTS_ACTION,
                 self._load_counts,
+                icon_path,
+            ),
+            self._create_action(
+                "Exportar Conteos",
+                EXPORT_COUNTS_ACTION,
+                self._export_counts,
                 icon_path,
             ),
             self._create_action(
@@ -706,13 +716,120 @@ class MatsimPlugin:
             settings.setValue(KEY_COUNTS, path)
             settings.setValue(KEY_COUNTS_DIR, os.path.dirname(path))
             message = format_counts_message(
-                counts, len(rows), missing, network_source) + note
+                counts, rows, missing, network_source) + note
             if missing:
                 self.iface.messageBar().pushWarning("QGIS2MATSim", message)
             else:
                 self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_calibration_error(exc, "cargar los conteos")
+
+    def _export_counts(self, _checked=False):
+        """«Exportar Conteos»: capa de puntos de QGIS → counts.xml v1."""
+        try:
+            from dataclasses import replace
+
+            from matsimkit.counts import write_counts_xml
+
+            layer = self.iface.activeLayer()
+            rows, _extract_warnings = counts_export_rows(layer)
+            project = QgsProject.instance()
+
+            # Sin link_id en la capa: asignar el link más cercano por
+            # distancia a la geometría de la red (una red XML no sirve, hace
+            # falta la capa con geometrías).
+            headers: list[str] = []
+            for row in rows:
+                for key in row:
+                    if key not in headers:
+                        headers.append(key)
+            link_field = counts_link_field(headers)
+            needs_snap = bool(rows) and (
+                link_field is None
+                or any(row.get(link_field) is None
+                       or not str(row.get(link_field)).strip()
+                       for row in rows))
+            network_layer = None
+            snap_warnings = ()
+            if needs_snap:
+                network_layer, _field = find_network_layer(
+                    self.iface, project, confirm=self._confirm_network_layer)
+                if network_layer is None:
+                    self.iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        "La capa activa no tiene link_id asignado y no hay "
+                        "una capa de red para asignarlo: activa la capa de "
+                        "links de MATSim (con id y capacity/freespeed) o "
+                        "asigna link_id a los puntos antes de exportar.")
+                    return
+                rows, snap_warnings = snap_counts_to_network(
+                    rows, network_layer, SNAP_TOLERANCE_M,
+                    source_crs=layer.crs())
+            stations, warnings = counts_export_from_rows(rows)
+
+            # x/y: CRS de la red si hay una; si no, el del proyecto. Sin CRS
+            # utilizable o si la transformación falla, la estación va sin
+            # coordenadas (MATSim las acepta opcionales).
+            if network_layer is None:
+                network_layer, _field = find_network_layer(self.iface, project)
+            if (network_layer is not None
+                    and network_layer.crs().isValid()):
+                target_crs = network_layer.crs()
+            elif project.crs().isValid():
+                target_crs = project.crs()
+            else:
+                target_crs = None
+            source_crs = layer.crs() if layer is not None else None
+            if (target_crs is None or source_crs is None
+                    or not source_crs.isValid()):
+                stations = [replace(station, x=None, y=None)
+                            for station in stations]
+            elif source_crs != target_crs:
+                transform = QgsCoordinateTransform(
+                    source_crs, target_crs, project)
+                moved = []
+                for station in stations:
+                    if station.x is None or station.y is None:
+                        moved.append(station)
+                        continue
+                    try:
+                        point = transform.transform(station.x, station.y)
+                    except Exception:  # noqa: BLE001 - sin x/y es válido
+                        moved.append(replace(station, x=None, y=None))
+                    else:
+                        moved.append(replace(station, x=point.x(),
+                                             y=point.y()))
+                stations = moved
+
+            settings = QgsSettings()
+            last_dir = settings.value(KEY_COUNTS_DIR, "", type=str)
+            suggested = (os.path.join(last_dir, "counts.xml") if last_dir
+                         else "counts.xml")
+            path, _selected = QFileDialog.getSaveFileName(
+                self.iface.mainWindow(),
+                "Exportar conteos a counts.xml", suggested,
+                "counts.xml (*.xml);;Todos los archivos (*)")
+            if not path:
+                return
+            name = os.path.splitext(os.path.basename(path))[0]
+            write_counts_xml(
+                path, stations, name=name,
+                desc=f"Conteos exportados desde «{layer.name()}»")
+            settings.setValue(KEY_COUNTS, path)
+            settings.setValue(KEY_COUNTS_DIR, os.path.dirname(path))
+
+            summary = counts_export_summary(rows)
+            message = format_counts_export_message(
+                path, summary["stations"], summary["skipped_null"],
+                summary["without_link"], summary["partial"])
+            if snap_warnings:
+                message += " " + " ".join(snap_warnings)
+            if warnings or snap_warnings:
+                self.iface.messageBar().pushWarning("QGIS2MATSim", message)
+            else:
+                self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._report_calibration_error(exc, "exportar los conteos")
 
     def _show_calibration(self, _checked=False):
         """«Ver Calibración»: calcula el GEH de la última corrida y lo pinta.

@@ -39,6 +39,23 @@ DEFAULT_COUNTS_SCALE = 1.0
 #: está soportado (no hay backend en las dependencias del plugin).
 COMPRESSION_SUFFIXES = ("", ".gz", ".bz2", ".zst", ".zstd")
 
+#: Aliases (normalizados: minúsculas, sin ``_``) del id de link y de estación
+#: para «Exportar Conteos».
+EXPORT_LINK_ALIASES = ("linkid", "link", "idlink", "edgeid", "edge")
+EXPORT_STATION_ALIASES = ("csid", "ninv", "estacion", "station", "stationid")
+#: Columnas del formato LARGO (una fila por hora).
+EXPORT_HOUR_ALIASES = ("hora", "hour")
+EXPORT_VOLUME_ALIASES = ("volumenobservado", "volumen", "volume", "vol",
+                         "observado")
+#: Mínimo de columnas ``<prefijo>_<hora>`` para reconocer el formato ANCHO.
+EXPORT_MIN_HOURS = 12
+#: Horas de un día MATSim (counts.xml v1).
+EXPORT_HOURS = 24
+
+#: Columna horaria del formato ANCHO: ``<prefijo>_<0..24>`` tras el último
+#: separador. Los 4 dígitos de un año (``medidas_2026``) no son una hora.
+_WIDE_COLUMN = re.compile(r"^(.*)[_ ](\d{1,2})$")
+
 #: Archivos de volumen que puede escribir el Controler (ver docs/notas-f4.md).
 #: `links.csv` + prefijo `output_` = `output_links.csv`; el `linkstats.txt` por
 #: iteración se busca aparte en ITERS (`LINKSTATS_PATTERN`).
@@ -286,10 +303,12 @@ def canonical_link_id(value) -> str:
 def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]]):
     """Filas de la capa «Conteos» y links del conteo ausentes de la red.
 
-    Una fila por estación: ``link_id``, ``volumen_observado`` (total de la
-    estación) y ``hora`` (0 si el conteo no trae desglose horario). El punto es
-    el punto medio del link; las coordenadas ``x``/``y`` de counts_v2 no se
-    usan porque toda la capa se cruza luego por ``link_id``.
+    Una estación con volúmenes por hora se EXPANDE a una fila por hora:
+    ``hora`` es esa hora (1..24) y ``volumen_observado`` su valor, nunca el
+    total (un counts.xml horario recargado no debe aplanarse a una sola fila).
+    Una estación sin desglose (diaria) deja una fila con ``hora=0`` y el total.
+    El punto es el punto medio del link; las coordenadas ``x``/``y`` de
+    counts_v2 no se usan porque toda la capa se cruza luego por ``link_id``.
     """
     rows = []
     missing: list[str] = []
@@ -299,6 +318,16 @@ def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]])
         if point is None:
             if link_id not in missing:
                 missing.append(link_id)
+            continue
+        if station.volumes:
+            for hour in sorted(station.volumes):
+                rows.append({
+                    "link_id": link_id,
+                    "volumen_observado": float(station.volumes[hour]),
+                    "hora": int(hour),
+                    "x": point[0],
+                    "y": point[1],
+                })
             continue
         rows.append({
             "link_id": link_id,
@@ -348,14 +377,384 @@ def existing_dir(*candidates) -> str | None:
     return None
 
 
+# --------------------------------------------------------- exportar conteos
+
+
+def _is_empty(value) -> bool:
+    """True para NULL/None, NaN y texto vacío (un 0 NO está vacío)."""
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return str(value).strip() == ""
+
+
+def _wide_hour_groups(headers) -> dict[str, dict[int, str]]:
+    """``prefijo -> {etiqueta: columna}`` de las columnas ``<prefijo>_<hora>``."""
+    groups: dict[str, dict[int, str]] = {}
+    for header in headers:
+        text = str(header or "").strip()
+        match = _WIDE_COLUMN.match(text)
+        if match is None:
+            continue
+        prefix = match.group(1).strip()
+        label = int(match.group(2))
+        if not prefix or label > EXPORT_HOURS:
+            continue
+        groups.setdefault(prefix, {})[label] = text
+    return groups
+
+
+def _hour_shift(labels, what: str) -> dict[int, int]:
+    """``etiqueta -> hora MATSim``; valida que 24 no se mezcle con 0..23."""
+    from matsimkit.counts import normalize_hour_labels
+
+    order = list(labels)
+    normalized = normalize_hour_labels({label: 0.0 for label in order}, what)
+    return dict(zip(order, normalized))
+
+
+def detect_counts_schema(headers) -> dict:
+    """Esquema de una capa de conteos a partir de sus nombres de campo.
+
+    Devuelve ``{"kind": "wide", "prefix", "hours": {etiqueta: columna}}`` o
+    ``{"kind": "long", "hour": columna, "volume": columna}``. El formato ANCHO
+    exige un grupo con al menos `EXPORT_MIN_HOURS` columnas; si no, se intenta
+    el LARGO (hora + volumen). Lanza `CountsError` con lo que falta.
+    """
+    from matsimkit.counts import CountsError
+
+    names = [str(header or "") for header in headers]
+    best_prefix = None
+    best_labels: dict[int, str] = {}
+    for prefix, labels in _wide_hour_groups(names).items():
+        if len(labels) < EXPORT_MIN_HOURS:
+            continue
+        if len(labels) > len(best_labels):
+            best_prefix, best_labels = prefix, labels
+    if best_prefix is not None:
+        _hour_shift(best_labels, f"las columnas horarias de «{best_prefix}»")
+        return {"kind": "wide", "prefix": best_prefix,
+                "hours": dict(best_labels)}
+
+    from matsimkit.counts import _find_column, _normalize_header
+
+    normalized = [_normalize_header(name) for name in names]
+    hour_index = _find_column(normalized, EXPORT_HOUR_ALIASES)
+    volume_index = _find_column(normalized, EXPORT_VOLUME_ALIASES)
+    if (hour_index is not None and volume_index is not None
+            and hour_index != volume_index):
+        return {"kind": "long", "hour": names[hour_index],
+                "volume": names[volume_index]}
+    raise CountsError(
+        "La capa no tiene conteos horarios reconocibles: se esperaba un grupo "
+        f"de al menos {EXPORT_MIN_HOURS} columnas <prefijo>_0.._23 "
+        "(o _1.._24), o una columna de hora junto a una de volumen "
+        "(volumen_observado).")
+
+
+def counts_link_field(headers) -> str | None:
+    """Nombre del campo de id de link de una capa de conteos, o ``None``."""
+    from matsimkit.counts import _find_column, _normalize_header
+
+    names = [str(header or "") for header in headers]
+    normalized = [_normalize_header(name) for name in names]
+    index = _find_column(normalized, EXPORT_LINK_ALIASES)
+    return names[index] if index is not None else None
+
+
+def _row_number(value, what: str) -> float:
+    """Volumen de una celda: float finito y no negativo; error con contexto."""
+    from matsimkit.counts import CountsError
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CountsError(f"{what}: valor no numérico {value!r}") from exc
+    if not math.isfinite(number):
+        raise CountsError(f"{what}: valor no finito {value!r}")
+    if number < 0:
+        raise CountsError(f"{what}: el volumen no puede ser negativo "
+                          f"({value!r})")
+    return number
+
+
+def _row_hour(value, index: int, link: str) -> int:
+    """Hora entera de una celda del formato LARGO."""
+    from matsimkit.counts import CountsError
+
+    text = str(value).strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        number = float(text)
+    except (TypeError, ValueError) as exc:
+        raise CountsError(
+            f"fila {index} ({link or 'sin link'}): hora inválida "
+            f"{value!r}") from exc
+    if not number.is_integer():
+        raise CountsError(
+            f"fila {index} ({link or 'sin link'}): hora inválida {value!r}")
+    return int(number)
+
+
+def _row_coord(value):
+    """Coordenada opcional de una fila; ``None`` si falta o no es numérica."""
+    if _is_empty(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _wide_plan(rows, schema, link_field, station_field):
+    """Estaciones del formato ANCHO (una fila por estación)."""
+    from matsimkit.counts import CountsError, CountStation
+
+    hours = schema["hours"]
+    shift = _hour_shift(hours, "las columnas horarias")
+    stations: list[CountStation] = []
+    origins: list[int] = []
+    skipped = without = 0
+    examples: list[str] = []
+    for index, row in enumerate(rows, 1):
+        link_raw = row.get(link_field)
+        station_id = row.get(station_field) if station_field else None
+        filled = [(label, header, row.get(header))
+                  for label, header in hours.items()
+                  if not _is_empty(row.get(header))]
+        if not filled:
+            if _is_empty(link_raw):
+                continue  # fila vacía: se omite en silencio
+            skipped += 1
+            continue
+        link = canonical_link_id(link_raw)
+        if not link:
+            without += 1
+            examples.append(str(station_id).strip()
+                            if not _is_empty(station_id) else f"fila {index}")
+            continue
+        volumes: dict[int, float] = {}
+        for label, header, value in filled:
+            hour = shift[label]
+            volumes[hour] = _row_number(
+                value, f"fila {index} ({link!r}): «{header}»")
+        stations.append(CountStation(
+            link_id=link,
+            total=sum(volumes.values()),
+            volumes=volumes,
+            station_id=("" if _is_empty(station_id)
+                        else str(station_id).strip()),
+            x=_row_coord(row.get("x")),
+            y=_row_coord(row.get("y")),
+        ))
+        origins.append(index)
+    return stations, origins, skipped, without, examples
+
+
+def _long_plan(rows, schema, link_field, station_field):
+    """Estaciones del formato LARGO (varias filas por link, una por hora)."""
+    from matsimkit.counts import CountsError, CountStation
+
+    hour_field = schema["hour"]
+    volume_field = schema["volume"]
+    grouped: dict[str, dict] = {}
+    skipped = without = 0
+    examples: list[str] = []
+    for index, row in enumerate(rows, 1):
+        link = canonical_link_id(row.get(link_field))
+        station_id = row.get(station_field) if station_field else None
+        raw_hour = row.get(hour_field)
+        raw_volume = row.get(volume_field)
+        if _is_empty(raw_hour):
+            raise CountsError(
+                "counts.xml necesita el desglose por hora; la columna hora "
+                f"está vacía en la fila {index} (una fila sin hora es un "
+                "total diario)")
+        hour = _row_hour(raw_hour, index, link)
+        if hour == 0:
+            raise CountsError(
+                "counts.xml necesita el desglose por hora; la columna hora 0 "
+                "es un total diario. Exporta una fila por hora (1..24) o usa "
+                "la capa con 24 columnas horarias")
+        if hour < 1 or hour > EXPORT_HOURS:
+            raise CountsError(
+                f"fila {index} ({link or 'sin link'}): hora {hour} fuera de "
+                "1..24; counts.xml cubre un único día")
+        if not link:
+            if _is_empty(raw_volume):
+                continue
+            without += 1
+            examples.append(str(station_id).strip()
+                            if not _is_empty(station_id) else f"fila {index}")
+            continue
+        if _is_empty(raw_volume):
+            skipped += 1
+            continue
+        bucket = grouped.setdefault(link, {
+            "volumes": {},
+            "station_id": "",
+            "row": index,
+            "x": _row_coord(row.get("x")),
+            "y": _row_coord(row.get("y")),
+        })
+        if hour in bucket["volumes"]:
+            raise CountsError(
+                f"fila {index}: el link {link!r} repite la hora {hour}; "
+                "counts.xml admite un único volumen por hora y link")
+        bucket["volumes"][hour] = _row_number(
+            raw_volume, f"fila {index} ({link!r}): «{volume_field}»")
+        if not bucket["station_id"] and not _is_empty(station_id):
+            bucket["station_id"] = str(station_id).strip()
+        if bucket["x"] is None and not _is_empty(row.get("x")):
+            bucket["x"] = _row_coord(row.get("x"))
+        if bucket["y"] is None and not _is_empty(row.get("y")):
+            bucket["y"] = _row_coord(row.get("y"))
+
+    stations = [
+        CountStation(
+            link_id=link,
+            total=sum(bucket["volumes"].values()),
+            volumes=bucket["volumes"],
+            station_id=bucket["station_id"],
+            x=bucket["x"],
+            y=bucket["y"],
+        )
+        for link, bucket in grouped.items()
+    ]
+    origins = [bucket["row"] for bucket in grouped.values()]
+    return stations, origins, skipped, without, examples
+
+
+def _check_duplicate_stations(stations, origins) -> None:
+    """Un ``loc_id`` repetido es error accionable (MATSim lo rechaza).
+
+    Lista cada link repetido con sus pares ``N_Inv``/fila para que el usuario
+    pueda corregir la asignación (típico tras un snapping ambiguo).
+    """
+    from matsimkit.counts import CountsError
+
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for station, origin in zip(stations, origins):
+        grouped.setdefault(station.link_id, []).append(
+            (origin, station.station_id))
+    duplicates = [link for link, pairs in grouped.items() if len(pairs) > 1]
+    if duplicates:
+        parts = []
+        for link in duplicates:
+            pairs = "; ".join(
+                f"{station_id or 'sin N_Inv'} (fila {origin})"
+                for origin, station_id in grouped[link])
+            parts.append(f"{link!r}: {pairs}")
+        raise CountsError(
+            "counts.xml no admite loc_id duplicados: dos estaciones caen en "
+            f"el mismo link: {' | '.join(parts)}. Revisa la asignación de "
+            "links (¿el snapping puso dos puntos en el mismo link?)")
+
+
+def _export_plan(rows):
+    """Clasifica las filas de la capa en estaciones, avisos y conteos."""
+    from matsimkit.counts import CountsError, _find_column, _normalize_header
+
+    rows = list(rows or [])
+    if not rows:
+        raise CountsError(
+            "La capa de conteos no tiene filas: agrega los puntos de conteo "
+            "(con link_id y volúmenes por hora) antes de exportar")
+    headers: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        for key in row:
+            if key not in seen:
+                seen.add(key)
+                headers.append(key)
+    schema = detect_counts_schema(headers)
+    link_field = counts_link_field(headers)
+    if link_field is None:
+        raise CountsError(
+            "La capa no tiene un campo de link de MATSim: agrega link_id "
+            "(o link/edge_id) con el id de link asignado antes de exportar")
+    normalized = [_normalize_header(header) for header in headers]
+    station_index = _find_column(normalized, EXPORT_STATION_ALIASES)
+    station_field = (headers[station_index]
+                     if station_index is not None else None)
+
+    if schema["kind"] == "wide":
+        stations, origins, skipped, without, examples = _wide_plan(
+            rows, schema, link_field, station_field)
+    else:
+        stations, origins, skipped, without, examples = _long_plan(
+            rows, schema, link_field, station_field)
+    _check_duplicate_stations(stations, origins)
+    if not stations:
+        raise CountsError(
+            "La capa no tiene ninguna estación exportable: todas las filas "
+            "están sin link_id o sin volúmenes por hora")
+
+    partial = sum(1 for station in stations
+                  if len(station.volumes) < EXPORT_HOURS)
+    warnings: list[str] = []
+    if skipped:
+        warnings.append(
+            f"{skipped} fila(s) sin ningún volumen horario se omiten del "
+            "counts.xml.")
+    if without:
+        sample = ", ".join(examples[:3])
+        rest = f" y {len(examples) - 3} más" if len(examples) > 3 else ""
+        warnings.append(
+            f"{without} fila(s) con volúmenes pero sin link_id se omiten: "
+            f"{sample}{rest}.")
+    if partial:
+        warnings.append(
+            f"{partial} estación(es) con desglose parcial de horas "
+            f"(menos de {EXPORT_HOURS}).")
+    stats = {
+        "stations": len(stations),
+        "skipped_null": skipped,
+        "without_link": without,
+        "partial": partial,
+    }
+    return stations, stats, tuple(warnings)
+
+
+def counts_export_from_rows(rows):
+    """Estaciones de counts.xml y avisos a partir de filas planas de la capa.
+
+    Detecta el formato por los nombres de columna: ANCHO (un grupo de al menos
+    12 columnas ``<prefijo>_<hora>``, con etiquetas 0..23 o 1..24) o LARGO
+    (columnas ``hora`` + ``volumen_observado``). Una fila vacía se omite en
+    silencio; una con volúmenes pero sin ``link_id`` se omite con aviso. Las
+    estaciones parciales se permiten y se informan.
+    """
+    stations, _stats, warnings = _export_plan(rows)
+    return stations, list(warnings)
+
+
+def counts_export_summary(rows) -> dict:
+    """Conteos del mensaje de éxito (la misma clasificación que el export)."""
+    _stations, stats, _warnings = _export_plan(rows)
+    return stats
+
+
 # --------------------------------------------------------------- mensajes
 
 
-def format_counts_message(counts: "CountsData", placed: int, missing: list[str],
+def format_counts_message(counts: "CountsData", rows, missing: list[str],
                           network_source: str = "") -> str:
-    """Mensaje de «Cargar Conteos» (nunca omite los conteos sin link)."""
+    """Mensaje de «Cargar Conteos» (nunca omite los conteos sin link).
+
+    ``rows`` son las filas creadas en la capa: una fuente horaria produce una
+    fila por hora, así que el mensaje informa los LINKS con conteo y las filas
+    (contar solo filas haría parecer que hay N links distintos).
+    """
+    links = len({row.get("link_id") for row in rows})
     text = (f"Conteos cargados: {len(counts)} estación(es) "
-            f"(formato {counts.fmt or '?'}). Capa «Conteos» con {placed} punto(s)")
+            f"(formato {counts.fmt or '?'}). Capa «Conteos» con {links} "
+            f"link(s) con conteo ({len(rows)} fila(s))")
     if network_source:
         text += f", red {os.path.basename(network_source)}"
     text += "."
@@ -370,6 +769,24 @@ def format_counts_message(counts: "CountsData", placed: int, missing: list[str],
     if warnings:
         extra = f" y {len(warnings) - 1} aviso(s) más" if len(warnings) > 1 else ""
         text += f" Aviso: {warnings[0]}{extra}."
+    return text
+
+
+def format_counts_export_message(path: str, n_stations: int,
+                                 n_skipped_null: int, n_sin_link: int,
+                                 partial_count: int) -> str:
+    """Mensaje de «Exportar Conteos» (nombra todo lo que quedó fuera)."""
+    name = os.path.basename(str(path)) if path else "counts.xml"
+    text = (f"counts.xml exportado: {n_stations} estación(es) horaria(s) en "
+            f"{name} (horas 1..24).")
+    if n_skipped_null:
+        text += f" {n_skipped_null} fila(s) sin volúmenes se omitieron."
+    if n_sin_link:
+        text += (f" {n_sin_link} fila(s) con volúmenes pero sin link_id se "
+                 "omitieron.")
+    if partial_count:
+        text += (f" {partial_count} estación(es) con desglose parcial de "
+                 "horas.")
     return text
 
 

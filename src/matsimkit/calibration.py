@@ -62,6 +62,7 @@ from .counts import (
     _normalize_header,
     decode_text,
     detect_delimiter,
+    normalize_hour_labels,
     reject_thousands,
 )
 
@@ -390,10 +391,11 @@ def _read_csv_volumes(text: str, path: str, mode: str | None) -> LinkVolumes:
             except ValueError as exc:
                 raise CalibrationError(
                     f"{path}: línea {line}: hora inválida {raw_hour!r}") from exc
-            if hour < 1 or hour > 24:
+            if hour < 0 or hour > 24:
                 raise CalibrationError(
-                    f"{path}: línea {line}: la hora debe estar entre 1 y 24 "
-                    f"(recibido {hour})")
+                    f"{path}: línea {line}: la hora debe estar entre 0 y 24 "
+                    f"(recibido {hour}); 1..24 es el estándar de MATSim y "
+                    "0..23 son etiquetas de inicio de hora")
             bucket = hourly.setdefault(link_id, {})
             if hour in bucket:
                 raise CalibrationError(
@@ -407,6 +409,13 @@ def _read_csv_volumes(text: str, path: str, mode: str | None) -> LinkVolumes:
                 f"{path}: el link {link_id!r} aparece más de una vez "
                 f"(línea {line})")
         daily[link_id] = value
+
+    for link_id, hours in hourly.items():
+        try:
+            hourly[link_id] = normalize_hour_labels(
+                hours, f"{path}: link {link_id!r}")
+        except CountsError as exc:
+            raise _as_calibration_error(exc) from exc
 
     if not daily:
         raise CalibrationError(f"{path}: no hay filas de volumen")

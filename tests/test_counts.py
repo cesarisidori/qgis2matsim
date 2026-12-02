@@ -130,8 +130,10 @@ def test_counts_xml_zst(tmp_path):
 
 
 @pytest.mark.parametrize("content, message", [
+    ('<counts year="2026"><count loc_id="l1"><volume h="25" val="1"/>'
+     "</count></counts>", "entre 0 y 24"),
     ('<counts year="2026"><count loc_id="l1"><volume h="0" val="1"/>'
-     "</count></counts>", "entre 1 y 24"),
+     '<volume h="24" val="1"/></count></counts>', "no cabe en el día"),
     ('<counts year="2026"><count loc_id="l1"><volume h="1" val="-1"/>'
      "</count></counts>", "negativo"),
     ('<counts year="2026"><count loc_id="l1"><volume h="1" val="x"/>'
@@ -203,6 +205,44 @@ def test_csv_horario_agrega_por_link(tmp_path):
     assert data.stations_by_link()["l1"][1].hour == 2
 
 
+def test_csv_horario_0_23_se_normaliza_a_dia_completo(tmp_path):
+    """Etiquetas 0..23 (inicio de hora): 24 valores únicos = día completo."""
+    rows = "\n".join(f"l1,{hour},{100 + hour}" for hour in range(24))
+    path = tmp_path / "horas0.csv"
+    path.write_text(f"link_id,hora,volumen_observado\n{rows}\n",
+                    encoding="utf-8")
+    data = read_counts_csv(str(path))
+    # hora 0 = 00:00–01:00 = hora 1 de MATSim; 23 = 23:00–24:00 = hora 24.
+    assert data.hourly_by_link() == {
+        "l1": {hour: 100.0 + hour - 1 for hour in range(1, 25)}}
+    assert data.stations[0].hour == 1
+    assert data.stations[-1].hour == 24
+
+
+def test_csv_horario_1_24_es_dia_completo(tmp_path):
+    """El estándar de MATSim (1..24) pasa sin cambios."""
+    rows = "\n".join(f"l1,{hour},100" for hour in range(1, 25))
+    path = tmp_path / "horas1.csv"
+    path.write_text(f"link_id,hora,volumen_observado\n{rows}\n",
+                    encoding="utf-8")
+    data = read_counts_csv(str(path))
+    assert data.hourly_by_link() == {
+        "l1": {hour: 100.0 for hour in range(1, 25)}}
+    assert data.stations[0].hour == 1
+    assert data.stations[-1].hour == 24
+
+
+def test_counts_v1_horas_0_23_se_normalizan(tmp_path):
+    """Un counts_v1 con ``h`` 0..23 se lee como día completo 1..24."""
+    volumes = "".join(f'<volume h="{hour}" val="10"/>' for hour in range(24))
+    path = tmp_path / "counts.xml"
+    path.write_text(
+        f'<counts year="2026"><count loc_id="l1">{volumes}</count></counts>',
+        encoding="utf-8")
+    data = read_counts_xml(str(path))
+    assert data.stations[0].volumes == {hour: 10.0 for hour in range(1, 25)}
+
+
 def test_csv_latin1_con_enes(tmp_path):
     path = tmp_path / "latin.csv"
     path.write_bytes("link_id,volumen_observado\nl1,10\nPeñalén,20\n"
@@ -233,7 +273,9 @@ def test_csv_zst(tmp_path):
     ("link_id,volumen_observado\nl1,-2\n", "negativo"),
     ("link_id,volumen_observado\nl1,abc\n", "numérico"),
     ("link_id,volumen_observado\nl1,1\nl1,2\n", "repetido"),
-    ("link_id,hora,volumen_observado\nl1,0,4\n", "entre 1 y 24"),
+    ("link_id,hora,volumen_observado\nl1,25,4\n", "entre 0 y 24"),
+    ("link_id,hora,volumen_observado\nl1,-1,4\n", "entre 0 y 24"),
+    ("link_id,hora,volumen_observado\nl1,0,4\nl1,24,5\n", "no cabe en el día"),
     ("link_id,hora,volumen_observado\nl1,1,4\nl1,1,5\n", "repetido"),
 ])
 def test_csv_errores_accionables(tmp_path, content, message):
