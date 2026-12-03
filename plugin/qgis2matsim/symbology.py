@@ -3,13 +3,13 @@
 from qgis.core import (QgsField, QgsGraduatedSymbolRenderer, QgsLineSymbol,
                        QgsMessageLog, QgsProperty, QgsRendererRange,
                        QgsRuleBasedRenderer, Qgis)
-from qgis.PyQt.QtCore import QVariant
+from .field_types import FIELD_DOUBLE, FIELD_STRING
 from qgis.PyQt.QtGui import QColor
 
 from . import vc_logic
 
 
-def _apply_volume_symbology(layer, network_layer=None):
+def _apply_volume_symbology(layer):
     """Aplica simbología de volumen (vol_car) a la capa de links.
     
     - Grosor de línea proporcional al volumen (0.5 para 0, 3.0 para 1000+)
@@ -170,7 +170,7 @@ def _add_vc_ratio_and_los_fields(
     nula/0 y el alias declara la base (hora pico estimada o simulada).
     """
     from qgis.core import QgsField
-    from qgis.PyQt.QtCore import QVariant
+    from .field_types import FIELD_DOUBLE, FIELD_STRING
 
     field_names = [f.name() for f in layer.fields()]
     if volume_field not in field_names or capacity_field not in field_names:
@@ -187,7 +187,7 @@ def _add_vc_ratio_and_los_fields(
     los_sql = vc_logic.los_expression(vc_sql, capacity_field=capacity_field)
 
     if "v_c_ratio" not in field_names:
-        field = QgsField("v_c_ratio", QVariant.Double, len=10, prec=4)
+        field = QgsField("v_c_ratio", FIELD_DOUBLE, len=10, prec=4)
         field.setAlias(vc_logic.vc_field_alias(basis, k_factor))
         field.setComment(vc_logic.vc_field_comment(
             basis, k_factor=k_factor,
@@ -198,7 +198,7 @@ def _add_vc_ratio_and_los_fields(
             raise Exception("Error añadiendo campo virtual v_c_ratio")
 
     if "LOS" not in field_names:
-        field = QgsField("LOS", QVariant.String, len=1)
+        field = QgsField("LOS", FIELD_STRING, len=1)
         field.setAlias(vc_logic.los_field_alias(basis))
         field.setComment("Nivel de servicio HCM A-F calculado con el V/C.")
         if not layer.addExpressionField(los_sql, field):

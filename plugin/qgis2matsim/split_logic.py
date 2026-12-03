@@ -22,6 +22,7 @@ from __future__ import annotations
 from qgis.core import QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsRectangle
 
 from .edit_logic import next_numeric_id
+from .session_layers import _meter_tolerance, _nearest_node_id
 
 #: Píxeles de radio con los que el handler busca el link bajo el clic.
 CLICK_TOLERANCE_PIXELS = 12.0
@@ -87,33 +88,6 @@ def _ids(layer, field: str = "id") -> list[str]:
         if text:
             values.append(text)
     return values
-
-
-def _nearest_node_id(nodes_layer, point: QgsPointXY, tolerance: float) -> str | None:
-    """Id del nodo a ≤ ``tolerance`` de ``point``, o ``None``.
-
-    Misma tolerancia de 1 m que usa el autollenado de extremos
-    (`layers._meter_tolerance`): si el corte cae sobre un nodo ya modelado se
-    reusa en vez de crear un gemelo. El ``setFilterRect`` usa el índice
-    espacial del proveedor (no se recorre la capa entera) y la distancia
-    exacta + fid ascendente conservan el resultado del barrido lineal.
-    """
-    if tolerance < 0:
-        return None
-    point_geom = QgsGeometry.fromPointXY(point)
-    request = QgsFeatureRequest().setFilterRect(_search_rect(point, tolerance))
-    best = None
-    best_key = None
-    for feature in nodes_layer.getFeatures(request):
-        geom = feature.geometry()
-        if geom is None or geom.isEmpty():
-            continue
-        distance = point_geom.distance(geom)
-        if distance <= tolerance:
-            key = (distance, feature.id())
-            if best_key is None or key < best_key:
-                best, best_key = feature, key
-    return None if best is None else str(best["id"])
 
 
 def split_plan(links_layer, nodes_layer, link_feature,
@@ -183,8 +157,6 @@ def split_plan(links_layer, nodes_layer, link_feature,
             "El corte produce una mitad con longitud 0 (el link declara "
             f"{declared:g}): elige un punto más alejado del extremo.")
         return plan
-
-    from .layers import _meter_tolerance
 
     reused = _nearest_node_id(nodes_layer, cut, _meter_tolerance(nodes_layer))
     if reused is not None:

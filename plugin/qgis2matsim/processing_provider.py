@@ -25,7 +25,8 @@ from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature,
                        QgsProcessingParameterFileDestination,
                        QgsProcessingParameterNumber,
                        QgsProcessingProvider, QgsWkbTypes)
-from qgis.PyQt.QtCore import QVariant
+from .field_types import (FIELD_DOUBLE, FIELD_INT,
+                          FIELD_STRING)
 from qgis.PyQt.QtGui import QIcon
 
 
@@ -279,19 +280,19 @@ def _network_geometries(path: str) -> dict:
 def _diff_fields() -> QgsFields:
     fields = QgsFields()
     for name, kind, length in (
-            ("link_id", QVariant.String, 40),
-            ("vol_a", QVariant.Double, 0),
-            ("vol_b", QVariant.Double, 0),
-            ("delta_vol", QVariant.Double, 0),
-            ("capacity_a", QVariant.Double, 0),
-            ("capacity_b", QVariant.Double, 0),
-            ("vc_a", QVariant.Double, 0),
-            ("vc_b", QVariant.Double, 0),
-            ("los_a", QVariant.String, 1),
-            ("los_b", QVariant.String, 1),
-            ("delta_los", QVariant.Int, 0),
-            ("los_change", QVariant.String, 40),
-            ("los_trend", QVariant.String, 20)):
+            ("link_id", FIELD_STRING, 40),
+            ("vol_a", FIELD_DOUBLE, 0),
+            ("vol_b", FIELD_DOUBLE, 0),
+            ("delta_vol", FIELD_DOUBLE, 0),
+            ("capacity_a", FIELD_DOUBLE, 0),
+            ("capacity_b", FIELD_DOUBLE, 0),
+            ("vc_a", FIELD_DOUBLE, 0),
+            ("vc_b", FIELD_DOUBLE, 0),
+            ("los_a", FIELD_STRING, 1),
+            ("los_b", FIELD_STRING, 1),
+            ("delta_los", FIELD_INT, 0),
+            ("los_change", FIELD_STRING, 40),
+            ("los_trend", FIELD_STRING, 20)):
         if length:
             fields.append(QgsField(name, kind, len=length))
         else:
@@ -302,13 +303,13 @@ def _diff_fields() -> QgsFields:
 def _stats_fields() -> QgsFields:
     fields = QgsFields()
     for name, kind, length in (
-            ("table", QVariant.String, 20),
-            ("metric", QVariant.String, 120),
-            ("column", QVariant.String, 60),
-            ("a", QVariant.Double, 0),
-            ("b", QVariant.Double, 0),
-            ("delta", QVariant.Double, 0),
-            ("pct_delta", QVariant.Double, 0)):
+            ("table", FIELD_STRING, 20),
+            ("metric", FIELD_STRING, 120),
+            ("column", FIELD_STRING, 60),
+            ("a", FIELD_DOUBLE, 0),
+            ("b", FIELD_DOUBLE, 0),
+            ("delta", FIELD_DOUBLE, 0),
+            ("pct_delta", FIELD_DOUBLE, 0)):
         if length:
             fields.append(QgsField(name, kind, len=length))
         else:

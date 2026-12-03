@@ -196,10 +196,13 @@ def vc_expression(*, volume_field="vol_car", capacity_field="capacity",
                   capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> str:
     """Expresión QGIS del campo virtual ``v_c_ratio``.
 
-    Es la misma fórmula que `vc_ratio`: ``nullif(capacity, 0)`` convierte la
-    capacidad nula/0 en NULL y la división propaga el NULL ("sin dato").
+    Es la misma fórmula que `vc_ratio`: el volumen SIN coalesce (un volumen
+    NULL es "sin dato", igual que `vc_ratio(None, ...)` → ``None``) y
+    ``nullif(capacity, 0)`` convierte la capacidad nula/0 en NULL; la
+    división propaga el NULL y `los_expression` lo clasifica como vacío,
+    NUNCA como LOS A.
     """
-    volume = f'coalesce("{volume_field}", 0)'
+    volume = f'"{volume_field}"'
     capacity = f'nullif("{capacity_field}", 0)'
     factor = hour_factor(capacity_period_s)
     if basis == BASIS_HOURLY:
@@ -221,10 +224,16 @@ def vc_expression(*, volume_field="vol_car", capacity_field="capacity",
 
 def los_expression(vc_expression_text: str, *,
                    capacity_field="capacity") -> str:
-    """Expresión QGIS del campo virtual ``LOS`` a partir del V/C."""
+    """Expresión QGIS del campo virtual ``LOS`` a partir del V/C.
+
+    Un V/C NULL (volumen o capacidad sin dato) es ``''`` (LOS_NONE), no "F":
+    sin el ``IS NULL`` explícito, todas las comparaciones ``WHEN`` dan NULL
+    (no verdaderas) y el CASE caería al ELSE 'F'.
+    """
     lines = ["CASE",
              f'    WHEN "{capacity_field}" IS NULL OR '
-             f'"{capacity_field}" <= 0 THEN \'\'']
+             f'"{capacity_field}" <= 0 THEN \'\'',
+             f'    WHEN ({vc_expression_text}) IS NULL THEN \'\'']
     for upper, letter in LOS_THRESHOLDS:
         lines.append(f'    WHEN ({vc_expression_text}) < {num(upper)} '
                      f"THEN '{letter}'")
@@ -249,33 +258,23 @@ def los_rule_label(letter: str) -> str:
 
 
 def find_output_config(output_dir) -> str:
-    """``output_config.xml``/``config.xml`` de la corrida, o ``""``.
+    """``output_config.xml``/``config.xml`` de la corrida (ruta ABSOLUTA), o ``""``.
 
     MATSim escribe ``output_config.xml`` en la raíz de salida; también se
     acepta ``config.xml`` y el prefijo ``<runId>.``. La búsqueda es recursiva
-    (algunas corridas dejan la salida en subcarpetas).
+    (algunas corridas dejan la salida en subcarpetas). Fuente única del
+    barrido: `outputs._find_output_name` (la misma que los ``output_*``),
+    con la ruta absoluta que piden `read_flow_capacity_factor` y
+    `_crs_from_config`.
     """
     if not output_dir or not os.path.isdir(output_dir):
         return ""
-    exact_names = ("output_config.xml", "config.xml")
-    for name in exact_names:
-        candidate = os.path.join(output_dir, name)
-        if os.path.isfile(candidate):
-            return candidate
-    found: list[str] = []
-    for root, _dirs, files in os.walk(output_dir):
-        for name in files:
-            lowered = name.lower()
-            if lowered.endswith(".xml") and (
-                    lowered == "config.xml" or lowered.endswith("output_config.xml")):
-                found.append(os.path.join(root, name))
-    if not found:
+    from .outputs import _find_output_name
+
+    rel = _find_output_name(output_dir, ("output_config.xml", "config.xml"))
+    if not rel:
         return ""
-    try:
-        found.sort(key=os.path.getmtime, reverse=True)
-    except OSError:
-        found.sort()
-    return found[0]
+    return os.path.abspath(os.path.join(output_dir, rel))
 
 
 def _config_param(config_path: str, names) -> float | None:

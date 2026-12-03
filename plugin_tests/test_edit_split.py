@@ -159,6 +159,20 @@ def test_split_plan_devuelve_none_sin_geometria(qgis_app):
     assert split_plan(empty_links, nodes, feature, QgsPointXY(1, 1)) is None
 
 
+def test_nearest_node_id_elige_por_distancia_y_fid(qgis_app):
+    """La ÚNICA implementación (session_layers): gana el nodo más cercano y
+    empate → fid menor; fuera de tolerancia o tolerancia negativa → None."""
+    from qgis.core import QgsPointXY
+
+    from qgis2matsim.session_layers import _nearest_node_id
+
+    _links, nodes = _split_layers()
+    assert _nearest_node_id(nodes, QgsPointXY(0.4, 0), 1.0) == "1"
+    assert _nearest_node_id(nodes, QgsPointXY(99.6, 0), 1.0) == "2"
+    assert _nearest_node_id(nodes, QgsPointXY(200, 200), 1.0) is None
+    assert _nearest_node_id(nodes, QgsPointXY(0, 0), -1.0) is None
+
+
 def test_nearest_link_respeta_la_tolerancia(qgis_app):
     from qgis.core import QgsPointXY
 

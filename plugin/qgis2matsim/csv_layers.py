@@ -66,6 +66,8 @@ def _read_csv_with_detection(csv_path: str) -> tuple[list[dict], list[str]]:
 _INT_TEXT = re.compile(r"^[+-]?(?:0|[1-9]\d*)$")
 _FLOAT_TEXT = re.compile(
     r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+#: Booleanos textuales (case-insensitive) que el campo se exporta como bool.
+_BOOL_TEXT = frozenset(("true", "false"))
 #: Filas no vacías que se escanean por campo al inferir el tipo.
 _TYPE_SAMPLE_ROWS = 100
 
@@ -102,7 +104,9 @@ def _infer_field_type(values) -> str:
             kinds.add("double")
         else:
             text = str(value).strip()
-            if _INT_TEXT.fullmatch(text):
+            if text.lower() in _BOOL_TEXT:
+                kinds.add("bool")
+            elif _INT_TEXT.fullmatch(text):
                 kinds.add("int")
             elif _FLOAT_TEXT.fullmatch(text):
                 kinds.add("double")

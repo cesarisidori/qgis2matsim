@@ -53,18 +53,18 @@ def _transfer_volumes_to_network(
         Número de links actualizados (0 si el provider rechaza el commit).
     """
     from qgis.core import QgsField
-    from qgis.PyQt.QtCore import QVariant
+    from .field_types import FIELD_DOUBLE, FIELD_STRING
     from matsimkit.calibration import canonical_link_id
 
     field_names = [f.name() for f in network_layer.fields()]
     network_layer.startEditing()
     try:
         if "vol_car" not in field_names:
-            field = QgsField("vol_car", QVariant.Double)
+            field = QgsField("vol_car", FIELD_DOUBLE)
             field.setAlias("Volumen diario simulado (24 h)")
             network_layer.addAttribute(field)
         if "v_c_ratio" not in field_names:
-            field = QgsField("v_c_ratio", QVariant.Double, len=10, prec=4)
+            field = QgsField("v_c_ratio", FIELD_DOUBLE, len=10, prec=4)
             field.setAlias(vc_logic.vc_field_alias(basis, k_factor))
             field.setComment(vc_logic.vc_field_comment(
                 basis, k_factor=k_factor,
@@ -73,7 +73,7 @@ def _transfer_volumes_to_network(
                 capacity_period_s=capacity_period_s))
             network_layer.addAttribute(field)
         if "LOS" not in field_names:
-            field = QgsField("LOS", QVariant.String, len=1)
+            field = QgsField("LOS", FIELD_STRING, len=1)
             field.setAlias(vc_logic.los_field_alias(basis))
             field.setComment("Nivel de servicio HCM A-F calculado con el V/C.")
             network_layer.addAttribute(field)
@@ -723,7 +723,7 @@ def apply_simulation_outputs(prepared, iface=None) -> tuple[list[str], list[str]
                 iface.messageBar().pushSuccess(
                     "QGIS2MATSim",
                     f"Cargados volúmenes de links: {original_links_file}")
-            _apply_volume_symbology(layer, network_layer)
+            _apply_volume_symbology(layer)
 
             # Tabla: siempre volumen diario -> V/C de hora pico estimada.
             _add_vc_ratio_and_los_fields(
