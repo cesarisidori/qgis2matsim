@@ -239,6 +239,81 @@
          </property>
         </widget>
        </item>
+       <item row="5" column="0">
+        <widget class="QLabel" name="lblPermLanesEditLabel">
+         <property name="text">
+          <string>Carriles (permlanes):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="5" column="1">
+        <widget class="QDoubleSpinBox" name="spinPermLanes">
+         <property name="decimals">
+          <number>2</number>
+         </property>
+         <property name="minimum">
+          <double>0.0</double>
+         </property>
+         <property name="maximum">
+          <double>20.0</double>
+         </property>
+         <property name="singleStep">
+          <double>1.0</double>
+         </property>
+        </widget>
+       </item>
+       <item row="6" column="0">
+        <widget class="QLabel" name="lblModesEditLabel">
+         <property name="text">
+          <string>Modos (modes):</string>
+         </property>
+        </widget>
+       </item>
+       <item row="6" column="1">
+        <widget class="QLineEdit" name="editModes">
+         <property name="placeholderText">
+          <string>car (separados por comas)</string>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </widget>
+    </item>
+    <item>
+     <widget class="QGroupBox" name="grpHourly">
+      <property name="title">
+       <string>Perfil horario 24 h (observado vs simulado)</string>
+      </property>
+      <layout class="QVBoxLayout" name="verticalLayoutHourly">
+       <item>
+        <widget class="QLabel" name="lblHourlySource">
+         <property name="text">
+          <string>—</string>
+         </property>
+         <property name="wordWrap">
+          <bool>true</bool>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">color: #666666; font-size: 11px;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QTableWidget" name="tblHourly">
+         <property name="editTriggers">
+          <set>QAbstractItemView::NoEditTriggers</set>
+         </property>
+         <property name="selectionBehavior">
+          <enum>QAbstractItemView::SelectRows</enum>
+         </property>
+         <property name="alternatingRowColors">
+          <bool>true</bool>
+         </property>
+         <property name="showGrid">
+          <bool>false</bool>
+         </property>
+        </widget>
+       </item>
       </layout>
      </widget>
     </item>
@@ -249,30 +324,13 @@
       </property>
       <layout class="QFormLayout" name="formLayoutContext">
        <item row="0" column="0">
-        <widget class="QLabel" name="lblPermlanesLabel">
-         <property name="text">
-          <string>Carriles (permlanes):</string>
-         </property>
-        </widget>
-       </item>
-       <item row="0" column="1">
-        <widget class="QLabel" name="lblPermlanes">
-         <property name="text">
-          <string>—</string>
-         </property>
-         <property name="styleSheet">
-          <string notr="true">font-family: monospace; color: #666666;</string>
-         </property>
-        </widget>
-       </item>
-       <item row="1" column="0">
         <widget class="QLabel" name="lblLinkTypeLabel">
          <property name="text">
           <string>Tipo (type):</string>
          </property>
         </widget>
        </item>
-       <item row="1" column="1">
+       <item row="0" column="1">
         <widget class="QLabel" name="lblLinkType">
          <property name="text">
           <string>—</string>
@@ -304,10 +362,36 @@
        <item>
         <widget class="QPushButton" name="btnApply">
          <property name="text">
-          <string>Aplicar cambios (capacidad y velocidad)</string>
+          <string>Aplicar cambios (capacidad, permlanes, modos y velocidad)</string>
          </property>
          <property name="styleSheet">
           <string notr="true">background-color: #E8F5E9; padding: 6px;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QPushButton" name="btnApplyAndRegister">
+         <property name="text">
+          <string>Aplicar y Registrar en el journal (1 paso)</string>
+         </property>
+         <property name="toolTip">
+          <string>Aplica los cambios y los registra en el journal del GeoPackage de sesión con un solo clic. Si la capa trae otros cambios pendientes, usa «Registrar ediciones de red».</string>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">background-color: #E3F2FD; padding: 6px; font-weight: bold;</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="lblValidation">
+         <property name="text">
+          <string/>
+         </property>
+         <property name="wordWrap">
+          <bool>true</bool>
+         </property>
+         <property name="styleSheet">
+          <string notr="true">color: #B26A00; font-size: 11px;</string>
          </property>
         </widget>
        </item>

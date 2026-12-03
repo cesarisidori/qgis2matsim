@@ -7,6 +7,8 @@ diferidas (no se pierden: el export las reaplica), y un GPKG ajeno, sin red
 registrada o con la red movida da un error accionable.
 """
 
+import json
+import math
 import shutil
 
 import pytest
@@ -14,7 +16,7 @@ import pytest
 from matsimkit import Scenario
 from matsimkit.cli import main
 from matsimkit.storage import (get_meta, init_gpkg, journal_append,
-                               open_gpkg, set_meta)
+                               journal_read, open_gpkg, set_meta)
 
 
 def _gpkg(tmp_path, fx) -> str:
@@ -584,3 +586,824 @@ def test_edit_session_reporta_entradas_ignoradas(tmp_path, fx):
         assert report["ignored"][0]["entity_type"] == "link"
     finally:
         sc.close()
+
+
+# ------------------------------------------------- bajas de nodos (F5.4)
+
+def test_delete_node_huerfano_lo_quita_del_export(tmp_path, fx):
+    """Un nodo sin links incidentes se borra y desaparece del network."""
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.delete_node("nX") is False  # inexistente: no escribe
+        assert sc.delete_link("l3") and sc.delete_link("l3r")
+        assert sc.delete_node("n4") is True
+        assert "n4" not in sc.docs["network"].nodes
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    assert '<node id="n4"' not in network
+    assert '<link id="l3"' not in network
+
+
+def test_delete_node_con_links_incidentes_se_rechaza(tmp_path, fx):
+    """Sin cascade se rechaza con ValueError accionable y NADA se borra."""
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        with pytest.raises(ValueError, match="cascade_links") as info:
+            sc.delete_node("n4")
+        message = str(info.value)
+        assert "2 link(s)" in message and "l3" in message and "l3r" in message
+        # el árbol y el journal quedan intactos
+        assert "n4" in sc.docs["network"].nodes
+        assert "l3" in sc.docs["network"].links
+        assert "l3r" in sc.docs["network"].links
+        assert sc.conn.execute(
+            "SELECT COUNT(*) FROM mk_journal").fetchone()[0] == 0
+    finally:
+        sc.close()
+
+
+def test_delete_node_cascada_undo_byte_identico_y_redo(tmp_path, fx):
+    """cascade_links borra links+nodo; undo restaura R0 y redo los vuelve a quitar."""
+    import json
+
+    original = (fx / "scenario_min" / "network.xml").read_bytes()
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.delete_node("n4", cascade_links=True) is True
+        network = sc.docs["network"]
+        assert "n4" not in network.nodes
+        assert "l3" not in network.links and "l3r" not in network.links
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out_del = tmp_path / "out_del"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out_del)]) == 0
+    deleted = (out_del / "network.xml").read_text(encoding="utf-8")
+    assert '<node id="n4"' not in deleted
+    assert '<link id="l3"' not in deleted and '<link id="l3r"' not in deleted
+    exported = Scenario.load(str(out_del), crs="EPSG:2154")
+    try:
+        from matsimkit.validation import ValidationCtx, run_rules
+        findings = run_rules(ValidationCtx(exported))
+        errors = [f for f in findings
+                  if f.rule_id.startswith("NET") and f.severity == "error"
+                  and not f.waived]
+        assert errors == [], f"el borrado en cascada dejó la red inválida: {errors}"
+    finally:
+        exported.close()
+    payload = json.loads((out_del / "export.json").read_text())
+    statuses = {entry["file"]: entry["status"] for entry in payload["files"]}
+    assert statuses["network.xml"] == "reserialized"
+
+    # undo: los links se re-crean DESPUÉS del nodo (replay inverso) y el XML
+    # vuelve a ser byte-idéntico al original.
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report["applied"] == 3
+        result = sc.undo_group("edit")
+        assert result["reverted"] == 3 and result["skipped"] == []
+        assert "n4" in sc.docs["network"].nodes
+        assert "l3" in sc.docs["network"].links
+        assert "l3r" in sc.docs["network"].links
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out_undo = tmp_path / "out_undo"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out_undo)]) == 0
+    assert (out_undo / "network.xml").read_bytes() == original
+    payload = json.loads((out_undo / "export.json").read_text())
+    statuses = {entry["file"]: entry["status"] for entry in payload["files"]}
+    assert statuses["network.xml"] == "verbatim"
+
+    # redo: las bajas (after=None) se reaplican, no se saltan.
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.redo_group("edit")
+        assert result["reapplied"] == 3 and result["skipped"] == []
+        assert "n4" not in sc.docs["network"].nodes
+        assert "l3" not in sc.docs["network"].links
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out_redo = tmp_path / "out_redo"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out_redo)]) == 0
+    redone = (out_redo / "network.xml").read_text(encoding="utf-8")
+    assert '<node id="n4"' not in redone
+    assert '<link id="l3"' not in redone and '<link id="l3r"' not in redone
+
+
+# ------------------------------------- normalización explícita (1.2, streaming)
+
+def test_export_enrich_no_parsea_ni_muta_la_poblacion_no_editada(tmp_path, fx,
+                                                                monkeypatch):
+    """enrich=True no toca population.xml: verbatim y sin ET.parse (sin OOM)."""
+    import xml.etree.ElementTree as ET
+
+    from matsimkit.io.xmlmini import parse_file
+
+    src = tmp_path / "escenario"
+    shutil.copytree(fx / "scenario_min", src)
+    persons = []
+    for index in range(1500):
+        persons.append(
+            f'  <person id="p{index}">\n'
+            f'    <plan selected="yes">\n'
+            f'      <activity type="home" end_time="undefined" link="l1"/>\n'
+            f'      <leg mode="car" dep_time="08:15:00"/>\n'
+            f'      <activity type="work" max_dur="undefined" link="l3"/>\n'
+            f'    </plan>\n'
+            f'  </person>')
+    population = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM '
+        '"http://www.matsim.org/files/dtd/population_v6.dtd">\n'
+        '<population>\n' + "\n".join(persons) + '\n</population>\n')
+    (src / "population.xml").write_text(population, encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError(
+            "el export no debe usar xml.etree.ElementTree.parse")
+
+    monkeypatch.setattr(ET, "parse", boom)
+
+    sc = Scenario.load(str(src), crs="EPSG:2154")
+    try:
+        payload = sc.export(str(tmp_path / "out"), enrich=True)
+    finally:
+        sc.close()
+    entry = next(e for e in payload["files"] if e["file"] == "population.xml")
+    assert entry["status"] == "verbatim"
+    assert (tmp_path / "out" / "population.xml").read_bytes() == (
+        src / "population.xml").read_bytes()
+    # el XML sigue siendo parseable y conserva DOCTYPE/raíz
+    tree = parse_file(str(tmp_path / "out" / "population.xml"))
+    assert tree.doctype_sysid.endswith("population_v6.dtd")
+    assert tree.root_elem.tag == "population"
+    assert len(list(tree.root_elem.find_all("person"))) == 1500
+
+
+def test_normalize_population_times_streaming_v5_y_typical_duration_real(
+        tmp_path, monkeypatch):
+    """La utilidad soporta <act> v5, conserva DOCTYPE y lee el config real."""
+    import xml.etree.ElementTree as ET
+
+    from matsimkit.session import normalize_population_times
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("la utilidad debe iterar en streaming, no ET.parse")
+
+    monkeypatch.setattr(ET, "parse", boom)
+
+    population = tmp_path / "population.xml"
+    population.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM '
+        '"http://www.matsim.org/files/dtd/population_v5.dtd">\n'
+        '<population desc="v5">\n'
+        '  <person id="p1">\n'
+        '    <plan selected="yes">\n'
+        '      <act type="home" x="1" y="2" link="l1"/>\n'
+        '      <leg mode="car"/>\n'
+        '      <act type="work" x="3" y="4" link="l2" max_dur="undefined"/>\n'
+        '    </plan>\n'
+        '  </person>\n'
+        '</population>\n', encoding="utf-8")
+    config = tmp_path / "config.xml"
+    config.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<config>\n'
+        '  <module name="scoring">\n'
+        '    <parameterset type="scoringParameters">\n'
+        '      <parameterset type="activityParams">\n'
+        '        <param name="activityType" value="home"/>\n'
+        '        <param name="typicalDuration" value="06:30:00"/>\n'
+        '      </parameterset>\n'
+        '    </parameterset>\n'
+        '  </module>\n'
+        '</config>\n', encoding="utf-8")
+
+    out = tmp_path / "population_clean.xml"
+    changed, notes = normalize_population_times(
+        str(population), str(out), config_path=str(config))
+
+    assert changed is True and notes
+    content = out.read_text(encoding="utf-8")
+    assert "undefined" not in content
+    # el elemento v5 <act> se conserva y la duración viene del config (no del
+    # hardcode histórico 43200/28800)
+    assert "<act " in content and "<activity " not in content
+    assert 'max_dur="06:30:00"' in content
+    assert content.startswith(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM '
+        '"http://www.matsim.org/files/dtd/population_v5.dtd">')
+
+
+def test_normalize_population_times_in_situ_conserva_la_cabecera(tmp_path, fx):
+    """El envoltorio del plugin reescribe en sitio sin perder el DOCTYPE."""
+    from matsimkit.session import _normalize_population_times
+
+    target = tmp_path / "population.xml"
+    shutil.copyfile(fx / "population_v5.xml", target)
+
+    changed, notes = _normalize_population_times(str(target))
+
+    assert changed is True and notes
+    content = target.read_text(encoding="utf-8")
+    assert "undefined" not in content
+    assert "<act " in content
+    assert ('<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v5.dtd">') in content
+
+
+def test_normalize_no_reescribe_si_no_cambia_y_conserva_attributes(tmp_path):
+    """Sin cambios: dst byte-idéntico (y el origen in situ ni se toca)."""
+    from matsimkit.session import (_normalize_population_times,
+                                   normalize_population_times)
+
+    body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v6.dtd">\n'
+            '<population desc="attr">\n'
+            '  <!-- comentario de raíz -->\n'
+            '  <attributes><attribute name="k" class="java.lang.String">v'
+            '</attribute></attributes>\n'
+            '  <person id="p1"><plan selected="yes">'
+            '<act type="home" end_time="08:00:00"/></plan></person>\n'
+            '</population>\n')
+    src = tmp_path / "p.xml"
+    src.write_text(body, encoding="utf-8")
+    dst = tmp_path / "o.xml"
+
+    changed, notes = normalize_population_times(str(src), str(dst))
+
+    assert changed is False and notes == []
+    assert dst.read_text(encoding="utf-8") == body
+    assert dst.read_bytes() == src.read_bytes()
+
+    # in situ: no se reescribe (mismo contenido y mismo mtime)
+    before = src.stat().st_mtime_ns
+    changed, notes = _normalize_population_times(str(src))
+    assert changed is False and notes == []
+    assert src.read_text(encoding="utf-8") == body
+    assert src.stat().st_mtime_ns == before
+
+
+def test_normalize_con_cambios_conserva_attributes_comentarios_y_root_text(
+        tmp_path):
+    """Al normalizar SÍ se reescribe, pero los hijos no-person de la raíz y el
+    texto/indentación iniciales se conservan verbatim."""
+    from matsimkit.session import normalize_population_times
+
+    body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v6.dtd">\n'
+            '<population desc="attr">\n'
+            '  <!-- comentario de raíz -->\n'
+            '  <attributes><attribute name="k" class="java.lang.String">v'
+            '</attribute></attributes>\n'
+            '  <person id="p1"><plan selected="yes">'
+            '<act type="home" end_time="undefined"/>'
+            '<leg mode="car" dep_time="08:00:00"/><act type="work"/>'
+            '</plan></person>\n'
+            '</population>\n')
+    src = tmp_path / "p.xml"
+    src.write_text(body, encoding="utf-8")
+    dst = tmp_path / "o.xml"
+
+    changed, notes = normalize_population_times(str(src), str(dst))
+
+    assert changed is True and notes
+    content = dst.read_text(encoding="utf-8")
+    assert content.startswith(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM '
+        '"http://www.matsim.org/files/dtd/population_v6.dtd">\n'
+        '<population desc="attr">\n'
+        '  <!-- comentario de raíz -->\n'
+        '  <attributes><attribute name="k" class="java.lang.String">v'
+        '</attribute></attributes>\n'
+        '  <person id="p1">')
+    assert content.endswith('</person>\n</population>\n')
+    assert "undefined" not in content
+    assert 'end_time="08:00:00"' in content
+    assert 'trav_time="00:10:00"' in content
+    assert 'start_time="08:10:00"' in content
+
+
+def test_normalize_utf16_un_solo_bom_y_xml_valido(tmp_path):
+    """UTF-16 (BOM): un único BOM, EOL CRLF preservado y <attributes> intacto."""
+    import codecs
+    import xml.etree.ElementTree as ET
+
+    from matsimkit.session import normalize_population_times
+
+    body = ('<?xml version="1.0" encoding="UTF-16"?>\r\n'
+            '<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v6.dtd">\r\n'
+            '<population desc="u16">\r\n'
+            '  <attributes><attribute name="k" class="java.lang.String">v'
+            '</attribute></attributes>\r\n'
+            '  <person id="p1"><plan selected="yes">'
+            '<act type="home" end_time="undefined"/>'
+            '<leg mode="car" dep_time="08:00:00"/><act type="work"/>'
+            '</plan></person>\r\n'
+            '</population>\r\n')
+    src = tmp_path / "p16.xml"
+    src.write_bytes(body.encode("utf-16"))
+    dst = tmp_path / "o16.xml"
+
+    changed, notes = normalize_population_times(str(src), str(dst))
+
+    assert changed is True and notes
+    raw = dst.read_bytes()
+    assert raw.count(codecs.BOM_UTF16_LE) + raw.count(codecs.BOM_UTF16_BE) == 1
+    root = ET.fromstring(raw)  # XML válido de verdad
+    assert root.tag == "population" and root.get("desc") == "u16"
+    assert root.find("attributes/attribute").get("name") == "k"
+    text = raw.decode("utf-16")
+    assert "undefined" not in text
+    assert 'encoding="UTF-16"' in text
+    assert "\ufeff" not in text  # sin BOM incrustado en el contenido
+    # EOL CRLF preservado en TODO el documento
+    assert "\n" not in text.replace("\r\n", "")
+
+
+def test_normalize_utf32_un_solo_bom_y_contenido_valido(tmp_path):
+    """UTF-32: expat no lo parsea, pero la salida es UTF-32 válido con 1 BOM."""
+    import codecs
+    import xml.etree.ElementTree as ET
+
+    from matsimkit.session import normalize_population_times
+
+    body = ('<?xml version="1.0" encoding="UTF-32"?>\r\n'
+            '<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v6.dtd">\r\n'
+            '<population desc="u32">\r\n'
+            '  <attributes><attribute name="k" class="java.lang.String">v'
+            '</attribute></attributes>\r\n'
+            '  <person id="p1"><plan selected="yes">'
+            '<act type="home" end_time="undefined"/>'
+            '<leg mode="car" dep_time="08:00:00"/><act type="work"/>'
+            '</plan></person>\r\n'
+            '</population>\r\n')
+    src = tmp_path / "p32.xml"
+    src.write_bytes(body.encode("utf-32"))
+    dst = tmp_path / "o32.xml"
+
+    changed, notes = normalize_population_times(str(src), str(dst))
+
+    assert changed is True and notes
+    raw = dst.read_bytes()
+    assert raw.count(codecs.BOM_UTF32_LE) + raw.count(codecs.BOM_UTF32_BE) == 1
+    text = raw.decode("utf-32")
+    assert "undefined" not in text
+    assert 'encoding="UTF-32"' in text
+    assert "\ufeff" not in text
+    assert "\n" not in text.replace("\r\n", "")
+    assert "<attributes><attribute" in text
+    # ElementTree/expat no soportan UTF-32: se valida el contenido transcodificado
+    utf8 = text.replace('encoding="UTF-32"', 'encoding="UTF-8"', 1).encode()
+    root = ET.fromstring(utf8)
+    assert root.tag == "population" and root.get("desc") == "u32"
+    assert root.find("attributes/attribute").get("name") == "k"
+
+
+def test_normalize_utf16_sin_cambios_no_reescribe(tmp_path):
+    """UTF-16 sin nada que corregir: dst idéntico y el origen in situ intacto."""
+    import codecs
+
+    from matsimkit.session import (_normalize_population_times,
+                                   normalize_population_times)
+
+    body = ('<?xml version="1.0" encoding="UTF-16"?>\r\n'
+            '<!DOCTYPE population SYSTEM '
+            '"http://www.matsim.org/files/dtd/population_v6.dtd">\r\n'
+            '<population desc="clean">\r\n'
+            '  <person id="p1"><plan selected="yes">'
+            '<act type="home" end_time="08:00:00"/></plan></person>\r\n'
+            '</population>\r\n')
+    src = tmp_path / "clean16.xml"
+    payload = body.encode("utf-16")
+    src.write_bytes(payload)
+    dst = tmp_path / "clean16_out.xml"
+
+    changed, notes = normalize_population_times(str(src), str(dst))
+
+    assert changed is False and notes == []
+    assert dst.read_bytes() == payload
+    assert dst.read_bytes().count(codecs.BOM_UTF16_LE) == 1
+
+    before = src.stat().st_mtime_ns
+    changed, notes = _normalize_population_times(str(src))
+    assert changed is False and notes == []
+    assert src.read_bytes() == payload
+    assert src.stat().st_mtime_ns == before
+
+
+# ------------------------------------- movimiento de nodos (3.2)
+
+def _network(sc):
+    return sc.docs["network"]
+
+
+def test_move_node_actualiza_coordenadas_y_longitudes(tmp_path, fx):
+    """El nodo mueve x/y y TODOS los links incidentes recalculan length."""
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.move_node("n2", 300.0, 300.5)
+        doc = _network(sc)
+        assert doc.nodes["n2"].get("x") == "300.0"
+        assert doc.nodes["n2"].get("y") == "300.5"
+        expected = math.hypot(200.0, 100.0)
+        for link_id in ("l1", "l2", "l1r", "l2r"):
+            assert float(doc.links[link_id].get("length")) == pytest.approx(
+                expected)
+        # un link NO incidente conserva su longitud original
+        assert doc.links["l3"].get("length") == "200.0"
+
+        entries = journal_read(sc.conn)
+        assert entries[0]["entity_type"] == "node"
+        assert entries[0]["entity_id"] == "n2"
+        assert entries[0]["before"]["y"] == "200.5"
+        assert entries[0]["after"]["y"] == "300.5"
+        assert [e["entity_id"] for e in entries[1:]] == [
+            "l1", "l2", "l1r", "l2r"]
+        assert all(e["entity_type"] == "link" for e in entries[1:])
+
+        assert sc.sync_links_table() == 6
+        assert sc.sync_nodes_table() == 4
+        sc.conn.commit()
+        row = sc.conn.execute(
+            "SELECT x, y FROM mk_nodes WHERE id = 'n2'").fetchone()
+        assert (row[0], row[1]) == (300.0, 300.5)
+    finally:
+        sc.close()
+
+
+def test_move_node_replay_en_otra_sesion_y_export(tmp_path, fx):
+    import xml.etree.ElementTree as ET
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.move_node("n2", 300.0, 300.5)
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.journal_report == {"applied": 5, "deferred": 0,
+                                     "ignored": []}
+        doc = _network(sc)
+        assert doc.nodes["n2"].get("y") == "300.5"
+        assert float(doc.links["l1"].get("length")) == pytest.approx(
+            math.hypot(200.0, 100.0))
+        sc.sync_links_table()
+        sc.sync_nodes_table()
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    tree = ET.parse(out / "network.xml")
+    node = tree.find("./nodes/node[@id='n2']")
+    assert (node.get("x"), node.get("y")) == ("300.0", "300.5")
+    links = {link.get("id"): link.attrib
+             for link in tree.findall("./links/link")}
+    for link_id in ("l1", "l2", "l1r", "l2r"):
+        assert float(links[link_id]["length"]) == pytest.approx(
+            math.hypot(200.0, 100.0))
+    assert links["l3"]["length"] == "200.0"
+
+
+def test_move_node_undo_restaura_byte_identico(tmp_path, fx):
+    """Mover + undo: longitudes y coordenadas vuelven EXACTAS (R0 verbatim)."""
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.move_node("n2", 300.0, 300.5)
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.undo_group("edit")
+        assert result == {"reverted": 5, "skipped": []}
+        doc = _network(sc)
+        assert doc.nodes["n2"].get("x") == "300.0"
+        assert doc.nodes["n2"].get("y") == "200.5"
+        for link_id in ("l1", "l2", "l1r", "l2r"):
+            assert doc.links[link_id].get("length") == "200.0"
+        assert sc.sync_links_table() == 6
+        assert sc.sync_nodes_table() == 4
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+
+
+def test_move_node_sin_cambio_no_journaliza(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.move_node("n1", 100.0, 200.5)
+        assert journal_read(sc.conn) == []
+        assert _network(sc).nodes["n1"].get("x") == "100.0"
+    finally:
+        sc.close()
+
+
+def test_move_node_rechaza_nodo_inexistente_y_coordenadas(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert not sc.move_node("nX", 1.0, 2.0)
+        with pytest.raises(ValueError, match="coordenada x"):
+            sc.move_node("n2", "no", 2.0)
+        with pytest.raises(ValueError, match="coordenada y"):
+            sc.move_node("n2", 1.0, float("nan"))
+        assert journal_read(sc.conn) == []
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
+# -------------------------------- vía bidireccional / sentido (3.2)
+
+def test_add_bidirectional_link_crea_dos_y_exporta(tmp_path, fx):
+    import xml.etree.ElementTree as ET
+
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.add_bidirectional_link(
+            "n4", "n1",
+            {"length": "250.0", "freespeed": "10.0", "capacity": "1800",
+             "permlanes": "1", "modes": "car"},
+            ids=("l9", "l10"))
+        assert result == {"forward_id": "l9", "reverse_id": "l10"}
+        doc = _network(sc)
+        assert doc.links["l9"].get("from") == "n4"
+        assert doc.links["l9"].get("to") == "n1"
+        assert doc.links["l10"].get("from") == "n1"
+        assert doc.links["l10"].get("to") == "n4"
+        for attr in ("length", "freespeed", "capacity", "permlanes", "modes"):
+            assert doc.links["l9"].get(attr) == doc.links["l10"].get(attr)
+        entries = journal_read(sc.conn)
+        assert [(e["entity_type"], e["entity_id"]) for e in entries] == [
+            ("link", "l9"), ("link", "l10")]
+        assert all(e["before"] is None for e in entries)
+        assert sc.sync_links_table() == 8
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    links = {link.get("id"): link.attrib
+             for link in ET.parse(out / "network.xml").findall("./links/link")}
+    assert links["l9"]["from"] == "n4" and links["l9"]["to"] == "n1"
+    assert links["l10"]["from"] == "n1" and links["l10"]["to"] == "n4"
+    assert links["l9"]["length"] == "250.0"
+    assert links["l10"]["length"] == "250.0"
+
+
+def test_add_bidirectional_link_ids_siguientes_y_longitud_geometrica(
+        tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.add_bidirectional_link("n1", "n4")
+        # el fixture no trae ids numéricos: la vía usa "1" y "2"
+        assert result == {"forward_id": "1", "reverse_id": "2"}
+        doc = _network(sc)
+        assert float(doc.links["1"].get("length")) == pytest.approx(600.0)
+        assert float(doc.links["2"].get("length")) == pytest.approx(600.0)
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
+def test_add_bidirectional_link_undo_vuelve_verbatim(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.add_bidirectional_link("n4", "n1", {"length": "250.0"},
+                                         ids=("l9", "l10"))
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.undo_group("edit") == {"reverted": 2, "skipped": []}
+        assert "l9" not in _network(sc).links
+        assert "l10" not in _network(sc).links
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+
+
+def test_add_bidirectional_link_rechaza_invalidos_sin_escribir(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        with pytest.raises(ValueError, match="mismo"):
+            sc.add_bidirectional_link("n1", "n1")
+        with pytest.raises(ValueError, match="EXISTENTES"):
+            sc.add_bidirectional_link("n1", "nX")
+        with pytest.raises(ValueError, match="ya existe"):
+            sc.add_bidirectional_link("n1", "n2", ids=("l1", "l9"))
+        with pytest.raises(ValueError, match="número"):
+            sc.add_bidirectional_link("n1", "n2",
+                                      {"length": "mucho"}, ids=("l9", "l10"))
+        assert "l9" not in _network(sc).links
+        assert journal_read(sc.conn) == []
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
+def test_reverse_link_intercambia_sentido_y_undo(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.reverse_link("l1")
+        doc = _network(sc)
+        assert doc.links["l1"].get("from") == "n2"
+        assert doc.links["l1"].get("to") == "n1"
+        entries = journal_read(sc.conn)
+        assert len(entries) == 1
+        assert entries[0]["before"]["from"] == "n1"
+        assert entries[0]["after"]["from"] == "n2"
+        assert sc.sync_links_table() == 6
+        row = sc.conn.execute(
+            "SELECT from_id, to_id FROM mk_links WHERE id = 'l1'").fetchone()
+        assert row == ("n2", "n1")
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.undo_group("edit") == {"reverted": 1, "skipped": []}
+        assert _network(sc).links["l1"].get("from") == "n1"
+        assert _network(sc).links["l1"].get("to") == "n2"
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+
+
+def test_reverse_link_es_idempotente_al_invertir_dos_veces(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.reverse_link("l1")
+        assert sc.reverse_link("l1")
+        doc = _network(sc)
+        assert doc.links["l1"].get("from") == "n1"
+        assert doc.links["l1"].get("to") == "n2"
+        assert len(journal_read(sc.conn)) == 2
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
+def test_reverse_link_desconocido_devuelve_false(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert not sc.reverse_link("lX")
+        assert journal_read(sc.conn) == []
+    finally:
+        sc.close()
+
+
+# --------------------------------- transport público nuevo al XML (F5.3)
+
+def _add_transit_line(gpkg, line_id="L2", route_id="R2", name="Línea nueva"):
+    """Simula lo que escribe `transit_actions.write_transit_plan` en el GPKG."""
+    conn = open_gpkg(gpkg)
+    try:
+        conn.execute(
+            "INSERT INTO mk_transit_lines(id, name, attrs_json) VALUES (?,?,?)",
+            (line_id, name, "{}"))
+        route_attrs = json.dumps({
+            "route_links": ["l1", "l2", "l3"],
+            "route_profile": [
+                {"refId": "s1", "departureOffset": "00:00:00"},
+                {"refId": "s2", "departureOffset": "00:00:14"},
+                {"refId": "s3", "departureOffset": "00:00:29"},
+            ],
+        }, sort_keys=True)
+        conn.execute(
+            "INSERT INTO mk_transit_routes(id, line_id, mode, attrs_json)"
+            " VALUES (?,?,?,?)", (route_id, line_id, "pt", route_attrs))
+        conn.execute(
+            "INSERT INTO mk_departures(id, route_id, line_id, departure_time,"
+            " attrs_json) VALUES (?,?,?,?,?)",
+            ("d3", route_id, line_id, "06:00:00",
+             json.dumps({"vehicleRefId": "v2"})))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_export_incluye_linea_transit_nueva_y_conserva_la_original(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    _add_transit_line(gpkg)
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+
+    text = (out / "transit_schedule.xml").read_text(encoding="utf-8")
+    # R1: la línea/ruta/salidas originales quedan byte a byte en su sitio
+    assert '<transitLine id="L1" name="linea 1">' in text
+    assert '<stop refId="s3" departureOffset="00:05:00"/>' in text
+    assert '<departure id="d2" departureTime="06:10:00"/>' in text
+    # …y la nueva llega con la estructura del DTD
+    assert '<transitLine id="L2" name="Línea nueva">' in text
+    assert '<transitRoute id="R2">' in text
+    assert '<transportMode>pt</transportMode>' in text
+    assert '<link refId="l3"/>' in text
+    assert '<departure id="d3" departureTime="06:00:00" vehicleRefId="v2"/>' in text
+
+    payload = json.loads((out / "export.json").read_text(encoding="utf-8"))
+    entry = next(e for e in payload["files"]
+                 if e["file"] == "transit_schedule.xml")
+    assert entry["status"] == "reserialized"
+
+    # el XML escrito reparsea y el modelo ve ambas líneas
+    exported = Scenario.load(str(out), crs="EPSG:2154")
+    try:
+        doc = exported.docs["transitSchedule"]
+        assert [line.id for line in doc.lines] == ["L1", "L2"]
+        assert [route.id for _line, route in doc.routes()] == ["R1", "R2"]
+        new_route = doc.lines[1].node.find("transitRoute")
+        assert [dep.get("id") for dep in doc.departures(new_route)] == ["d3"]
+        assert new_route.find("departures").find("departure").get(
+            "vehicleRefId") == "v2"
+    finally:
+        exported.close()
+
+
+def test_export_sin_altas_transit_sigue_verbatim(tmp_path, fx):
+    """Sin filas nuevas el schedule sigue siendo passthrough R0 (no se toca)."""
+    gpkg = _gpkg(tmp_path, fx)
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    payload = json.loads((out / "export.json").read_text(encoding="utf-8"))
+    entry = next(e for e in payload["files"]
+                 if e["file"] == "transit_schedule.xml")
+    assert entry["status"] == "verbatim"
+    assert (out / "transit_schedule.xml").read_bytes() == (
+        fx / "scenario_min" / "transit_schedule.xml").read_bytes()
+
+
+def test_export_transit_solo_agrega_ids_ausentes(tmp_path, fx):
+    """Dos exports no duplican la línea nueva (merge idempotente)."""
+    gpkg = _gpkg(tmp_path, fx)
+    _add_transit_line(gpkg)
+
+    first = tmp_path / "first"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(first)]) == 0
+    text = (first / "transit_schedule.xml").read_text(encoding="utf-8")
+    assert text.count('<transitLine id="L2"') == 1
+
+    # exportar de nuevo el mismo GPKG reescribe el mismo documento
+    second = tmp_path / "second"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(second)]) == 0
+    assert (second / "transit_schedule.xml").read_text(
+        encoding="utf-8") == text

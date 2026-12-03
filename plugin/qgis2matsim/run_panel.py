@@ -13,6 +13,11 @@
   «Abrir salida» al terminar. El resumen de cancelación (`run_logic.
   classify_run_end`) nunca afirma «árbol terminado» si el kill no se confirmó:
   el pid huérfano sale como crítico en la barra de mensajes.
+- N7: la carga automática de resultados corre en un `QgsTask`
+  (`prepare_simulation_outputs` en el worker + `apply_simulation_outputs` en
+  el hilo GUI), nunca bloquea el cierre del dock.
+- «Abrir en SimWrapper» sirve la carpeta con `simwrapper_server` y abre el
+  visor; el `stop_fn` se guarda en el dock y se apaga en `shutdown()`.
 - F3.2: el checkbox «Limpiar carpeta de salida» viaja en
   `RunConfig.clean_output` (el task inyecta `overwriteFiles=
   deleteDirectoryIfExists` en la copia temporal) y, tras un cierre correcto,
@@ -39,10 +44,14 @@ from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 from .counts_logic import (load_counts_scale, read_counts_scale_factor,
                            save_counts_scale)
 from .dialogs import ConfigDialog, _detach_task
-from .layers import load_simulation_outputs
+from .plugin_tasks import TaskHost
+from .results_layers import (apply_simulation_outputs,
+                             prepare_simulation_outputs, _simulation_crs)
 from .run_logic import (RunConfig, available_ram_mb, classify_run_end,
-                        estimate_scenario_gb, load_run_paths, load_toolchain,
-                        memory_warnings, save_run_paths, validate_run_inputs)
+                        estimate_scenario_gb, find_output_links,
+                        find_output_network, find_output_trips,
+                        load_run_paths, load_toolchain, memory_warnings,
+                        save_run_paths, validate_run_inputs)
 from .tasks import LOG_MAX_LINES, RunSimulationTask
 
 LOG_TAG = "QGIS2MATSim"
@@ -133,7 +142,7 @@ def cancel_active_run():
     return True
 
 
-class RunPanel(QDockWidget, FORM_CLASS):
+class RunPanel(QDockWidget, FORM_CLASS, TaskHost):
     """Dock de ejecución: config del motor, salida absoluta y log en vivo."""
 
     LOG_POLL_MS = 250
@@ -164,6 +173,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
         self.runButton.clicked.connect(self._start_run)
         self.cancelButton.clicked.connect(self._cancel_run)
         self.openOutputButton.clicked.connect(self._open_output)
+        self.simwrapperButton.clicked.connect(self._open_simwrapper)
         self._restore_settings()
         self._refresh_summary()
         self._update_controls()
@@ -232,6 +242,8 @@ class RunPanel(QDockWidget, FORM_CLASS):
         self.cancelButton.setEnabled(running)
         output = self.outputWidget.filePath().strip()
         self.openOutputButton.setEnabled(
+            bool(output) and os.path.isabs(output) and os.path.isdir(output))
+        self.simwrapperButton.setEnabled(
             bool(output) and os.path.isabs(output) and os.path.isdir(output))
 
     # ------------------------------------------------------- configuración
@@ -507,10 +519,10 @@ class RunPanel(QDockWidget, FORM_CLASS):
         if not output_dir or not os.path.isdir(output_dir):
             return
 
-        # F3.3: Carga automática de resultados como capas
-        loaded, warnings = load_simulation_outputs(output_dir, self.iface)
-        for warning in warnings:
-            self._push("pushWarning", warning)
+        # F3.3/N7: la lectura de los output_* va a un QgsTask y las capas se
+        # crean en `apply_simulation_outputs` al volver al hilo GUI. El cierre
+        # del dock nunca espera a la descompresión/parseo.
+        self._load_results_async(output_dir)
 
         try:
             parent = (self.iface.mainWindow() if self.iface is not None
@@ -527,6 +539,78 @@ class RunPanel(QDockWidget, FORM_CLASS):
             return
         if answer == QMessageBox.StandardButton.Yes:
             self._open_output()
+
+    def _load_results_async(self, output_dir):
+        """Carga los ``output_*`` en background y crea las capas en el GUI.
+
+        Mismo contrato que `ResultsActions`: `prepare_simulation_outputs`
+        (solo I/O y cálculo) corre en el worker; `apply_simulation_outputs`
+        (capas, simbología, registro) corre en ``done``. Un fallo no rompe el
+        cierre del dock: se avisa en la barra y en el log.
+        """
+        try:
+            if not (find_output_network(output_dir)
+                    or find_output_links(output_dir)
+                    or find_output_trips(output_dir)):
+                return
+            crs = _simulation_crs(self.iface)
+            crs_authid = crs.authid()
+
+            def work():
+                return prepare_simulation_outputs(output_dir, crs_authid)
+
+            def done(result):
+                prepared, _prepare_warnings = result
+                loaded, warnings = apply_simulation_outputs(
+                    prepared, self.iface)
+                for warning in warnings:
+                    self._push("pushWarning", warning)
+                if loaded:
+                    message = (f"Resultados cargados: {len(loaded)} capa(s)")
+                    QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Success)
+                    self._push("pushSuccess", message)
+
+            def fail(exc):
+                message = f"No se pudieron cargar los resultados: {exc}"
+                QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
+                self._push("pushWarning", message)
+
+            self._run_background("Cargando resultados MATSim", work, done, fail)
+        except Exception as exc:  # noqa: BLE001 - nunca tumbar el cierre
+            QgsMessageLog.logMessage(
+                f"No se pudo lanzar la carga de resultados: {exc}", LOG_TAG,
+                Qgis.Warning)
+
+    def _open_simwrapper(self):
+        """«Abrir en SimWrapper»: YAML + servidor local de la salida actual."""
+        output = self._last_output or self.outputWidget.filePath().strip()
+        if not output or not os.path.isdir(output):
+            self._show_status("El directorio de salida todavía no existe.")
+            return
+        self._stop_simwrapper()
+        try:
+            from .simwrapper_actions import open_simwrapper
+
+            ok, message, _port, stop = open_simwrapper(output)
+            if not ok:
+                self._push("pushWarning", message)
+                return
+            self._simwrapper_stop = stop
+            self._push("pushSuccess", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot
+            message = f"No se pudo abrir la salida en SimWrapper: {exc}"
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Warning)
+            self._push("pushWarning", message)
+
+    def _stop_simwrapper(self):
+        """Apaga el servidor abierto por el dock (idempotente)."""
+        stop, self._simwrapper_stop = getattr(self, "_simwrapper_stop", None), None
+        if stop is None:
+            return
+        try:
+            stop()
+        except Exception:  # noqa: BLE001 - nunca romper el cierre
+            pass
 
     def _push(self, method, message):
         if self.iface is None:
@@ -570,6 +654,7 @@ class RunPanel(QDockWidget, FORM_CLASS):
         mientras muere el primero.
         """
         self._timer.stop()
+        self._stop_simwrapper()
         if self._feedback is not None:
             self._feedback.cancel()
         task, self._task = self._task, None

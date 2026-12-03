@@ -10,11 +10,19 @@ la capa Qt solo recolecta insumos, escribe el archivo y lo abre.
 Nunca se descarta un link: la tabla completa incluye los sin volumen
 simulado («sin dato») y los de conteo parcial, ordenados por GEH
 descendente para que lo peor quede arriba.
+
+Las métricas de ajuste (R² y %RMSE) y el gráfico de dispersión viven aquí
+y no en `matsimkit.calibration`: ese motor solo expone GEH/cobertura y este
+módulo debe importarse sin matsimkit instalado (igual que los umbrales GEH
+espejo). Fórmulas estándar, sobre los pares observado/modelado comparables
+(los mismos que tienen GEH diario): ``R² = 1 − SSE/SST`` con SST respecto
+a la media observada, ``%RMSE = 100·RMSE/media(observado)``.
 """
 
 from __future__ import annotations
 
 import html
+import math
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -149,6 +157,129 @@ def _svg_histogram(values: list) -> str:
         '<line x1="55" y1="160" x2="690" y2="160" stroke="#b0b0b0"/>'
         '</svg>')
     return "".join(parts)
+
+
+def _nice_max(value: float) -> float:
+    """Máximo del eje redondeado hacia arriba a 1/2/2.5/5×10^k (legible)."""
+    if value <= 0:
+        return 1.0
+    magnitude = 10.0 ** math.floor(math.log10(value))
+    for factor in (1.0, 2.0, 2.5, 5.0, 10.0):
+        if value <= factor * magnitude:
+            return factor * magnitude
+    return 10.0 * magnitude
+
+
+def _fmt_axis(value: float) -> str:
+    """Tick de eje: entero sin decimales, si no 1 decimal."""
+    return f"{value:.0f}" if float(value).is_integer() else f"{value:.1f}"
+
+
+def _fmt_metric(value, digits: int) -> str:
+    """Métrica con `digits` decimales, o «—» si no está definida."""
+    return "—" if value is None else f"{value:.{digits}f}"
+
+
+def calibration_metrics(pairs) -> dict:
+    """R² y %RMSE de pares ``(observado, modelado)``, sin dependencias.
+
+    ``R² = 1 − SSE/SST`` (SST respecto a la media observada) y
+    ``%RMSE = 100·RMSE/media(observado)``. Devuelve ``count``, ``rmse``,
+    ``mean_observed``, ``r2`` y ``rmse_pct``; los valores quedan en ``None``
+    cuando no están definidos: sin pares, observado constante (SST = 0, salvo
+    ajuste perfecto: R² = 1) o media observada nula (%RMSE).
+    """
+    values = [(float(observed), float(modelled))
+              for observed, modelled in pairs]
+    count = len(values)
+    if not count:
+        return {"count": 0, "r2": None, "rmse": None, "rmse_pct": None,
+                "mean_observed": None}
+    mean_observed = sum(observed for observed, _ in values) / count
+    sse = sum((modelled - observed) ** 2 for observed, modelled in values)
+    sst = sum((observed - mean_observed) ** 2 for observed, _ in values)
+    rmse = math.sqrt(sse / count)
+    if sst == 0.0:
+        r2 = 1.0 if sse == 0.0 else None
+    else:
+        r2 = 1.0 - sse / sst
+    rmse_pct = None if mean_observed == 0 else 100.0 * rmse / mean_observed
+    return {"count": count, "r2": r2, "rmse": rmse, "rmse_pct": rmse_pct,
+            "mean_observed": mean_observed}
+
+
+def _svg_scatter(pairs) -> str:
+    """Dispersión observado vs modelado con diagonal ideal ``y = x``."""
+    if not pairs:
+        return ('<p class="empty">Ningún link tiene observado y modelado: no '
+                'hay dispersión que dibujar.</p>')
+    values = [(float(observed), float(modelled))
+              for observed, modelled in pairs]
+    top = _nice_max(max(max(observed, modelled)
+                        for observed, modelled in values))
+    left, margin = 90.0, 24.0
+    size = 380.0
+    right = left + size
+    bottom = margin + size
+
+    def px(value):
+        return left + size * value / top
+
+    def py(value):
+        return bottom - size * value / top
+
+    parts = [
+        f'<svg class="chart" width="580" height="{bottom + 56:.0f}"'
+        ' role="img" aria-label="Dispersión observado vs modelado">',
+        f'<line x1="{left:.0f}" y1="{bottom:.0f}" x2="{right:.0f}"'
+        f' y2="{bottom:.0f}" stroke="#b0b0b0"/>',
+        f'<line x1="{left:.0f}" y1="{margin:.0f}" x2="{left:.0f}"'
+        f' y2="{bottom:.0f}" stroke="#b0b0b0"/>',
+    ]
+    for index in range(5):
+        value = top * index / 4
+        parts.append(
+            f'<text x="{left - 8:.0f}" y="{py(value) + 4:.1f}" class="axis"'
+            f' text-anchor="end">{_fmt_axis(value)}</text>'
+            f'<line x1="{px(value):.1f}" y1="{bottom:.0f}"'
+            f' x2="{px(value):.1f}" y2="{bottom + 5:.0f}" stroke="#b0b0b0"/>'
+            f'<text x="{px(value):.1f}" y="{bottom + 20:.0f}" class="axis"'
+            f' text-anchor="middle">{_fmt_axis(value)}</text>')
+        if index:
+            parts.append(
+                f'<line x1="{left:.0f}" y1="{py(value):.1f}"'
+                f' x2="{right:.0f}" y2="{py(value):.1f}" stroke="#eeeeee"/>')
+    parts.append(
+        f'<line x1="{px(0):.1f}" y1="{py(0):.1f}" x2="{px(top):.1f}"'
+        f' y2="{py(top):.1f}" stroke="#c62828" stroke-dasharray="6 4"/>'
+        f'<text x="{px(top) - 6:.1f}" y="{py(top) + 18:.1f}" class="axis"'
+        ' text-anchor="end">y = x (ideal)</text>')
+    for observed, modelled in values:
+        parts.append(
+            f'<circle cx="{px(observed):.1f}" cy="{py(modelled):.1f}"'
+            ' r="3.4" fill="#1565c0" fill-opacity="0.75"/>')
+    parts.append(
+        f'<text x="{left + size / 2:.0f}" y="{bottom + 42:.0f}" class="axis"'
+        ' text-anchor="middle">Observado (volumen diario)</text>'
+        f'<text x="22" y="{margin + size / 2:.0f}" class="axis"'
+        f' text-anchor="middle" transform="rotate(-90 22 '
+        f'{margin + size / 2:.0f})">Modelado</text>'
+        '</svg>')
+    return "".join(parts)
+
+
+def _metrics_line(metrics: dict) -> str:
+    """Línea con R², %RMSE y número de pares del ajuste."""
+    return (
+        f'<p class="metrics"><strong>R²</strong> = '
+        f'{_fmt_metric(metrics["r2"], 3)} · <strong>%RMSE</strong> = '
+        f'{_fmt_metric(metrics["rmse_pct"], 1)} · pares comparables: '
+        f'{metrics["count"]}.</p>')
+
+
+def _scatter_block(pairs) -> str:
+    """Gráfico de dispersión más sus métricas de ajuste."""
+    return _svg_scatter(pairs) + _metrics_line(calibration_metrics(pairs))
 
 
 def _svg_compare(items) -> str:
@@ -293,6 +424,7 @@ def build_calibration_report(results, summary, *, counts_path="",
         classes[item.geh_class] = classes.get(item.geh_class, 0) + 1
     classes["sin_dato"] = len(results) - len(evaluated)
     worst = sorted(evaluated, key=lambda item: -item.geh)[:CHART_LINKS]
+    pairs = [(item.observed, item.modelled) for item in evaluated]
 
     insumos = []
     if counts_path:
@@ -328,6 +460,8 @@ p.empty {{ color: #757575; font-style: italic; }}
 .chart .label {{ font-size: 12px; fill: #424242; }}
 .chart .value {{ font-size: 12px; fill: #212121; }}
 .chart .tick {{ font-size: 12px; fill: #616161; text-anchor: middle; }}
+.chart .axis {{ font-size: 12px; fill: #616161; }}
+.metrics {{ color: #424242; margin: 8px 0 0; }}
 table {{ border-collapse: collapse; width: 100%; margin-top: 8px;
          font-size: 14px; }}
 th, td {{ text-align: left; padding: 5px 8px; border-bottom: 1px solid #eee; }}
@@ -351,13 +485,16 @@ footer {{ color: #9e9e9e; font-size: 12px; margin-top: 40px;
 {_svg_histogram([item.geh for item in evaluated])}
 <h2>Observado vs modelado (peores {len(worst)} links)</h2>
 {_svg_compare(worst)}
+<h2>Dispersión observado vs modelado</h2>
+{_scatter_block(pairs)}
 <h2>Peores horas</h2>
 {_worst_hours_table(results)}
 <h2>Todos los links</h2>
 {_full_table(results)}
 <footer>Generado por QGIS2MATSim (plugin GPL-2.0-or-later; núcleo
 matsimkit MIT). GEH = √(2·(M−C)²/(M+C)); bien &lt; 5, revisar 5–10,
-malo ≥ 10.</footer>
+malo ≥ 10. R² = 1 − SSE/SST (SST respecto a la media observada);
+%RMSE = 100·RMSE/media(observado), sobre los links con GEH diario.</footer>
 </body>
 </html>
 """

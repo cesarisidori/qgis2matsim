@@ -260,8 +260,9 @@ def test_load_simulation_outputs_join_links_to_network(project, qgis_app, tmp_pa
     
     assert abs(values['l1']['vol_car'] - 100) < 0.001
     assert abs(values['l2']['vol_car'] - 500) < 0.001
-    assert abs(values['l1']['v_c_ratio'] - 100/1800) < 0.001
-    assert abs(values['l2']['v_c_ratio'] - 500/1800) < 0.001
+    # vol_car es DIARIO: V/C = (vol_car * k=0.1) / capacity_horaria.
+    assert abs(values['l1']['v_c_ratio'] - (100 * 0.1) / 1800) < 0.0001
+    assert abs(values['l2']['v_c_ratio'] - (500 * 0.1) / 1800) < 0.0001
     assert values['l1']['LOS'] == 'A'
     assert values['l2']['LOS'] == 'A'
 
@@ -492,8 +493,8 @@ def test_load_simulation_outputs_vc_ratio_field(project, qgis_app, tmp_path, mon
     output_dir.mkdir()
     
     _write_output_links_zst(output_dir / "output_links.csv.zst", [
-        ("l1", 100, 1800),    # V/C = 0.055
-        ("l2", 1000, 1800),   # V/C = 0.555
+        ("l1", 3600, 1800),    # (3600*0.1)/1800 = 0.20
+        ("l2", 10000, 1800),   # (10000*0.1)/1800 = 0.5556
     ])
     _write_output_network_xml(output_dir / "output_network.xml")
     
@@ -523,8 +524,8 @@ def test_load_simulation_outputs_vc_ratio_field(project, qgis_app, tmp_path, mon
         vc = feat['v_c_ratio']
         vc_ratios[link_id] = vc
     
-    assert abs(vc_ratios['l1'] - 0.055) < 0.001, f"l1 V/C incorrecto: {vc_ratios['l1']}"
-    assert abs(vc_ratios['l2'] - 0.555) < 0.001, f"l2 V/C incorrecto: {vc_ratios['l2']}"
+    assert abs(vc_ratios['l1'] - 0.2) < 0.001, f"l1 V/C incorrecto: {vc_ratios['l1']}"
+    assert abs(vc_ratios['l2'] - 0.5556) < 0.001, f"l2 V/C incorrecto: {vc_ratios['l2']}"
 
 
 def test_load_simulation_outputs_los_field(project, qgis_app, tmp_path, monkeypatch):
@@ -535,13 +536,14 @@ def test_load_simulation_outputs_los_field(project, qgis_app, tmp_path, monkeypa
     output_dir = tmp_path / "output"
     output_dir.mkdir()
     
+    # vol_car DIARIO con k=0.1: (vol*0.1)/1800 da el V/C de hora pico.
     _write_output_links_zst(output_dir / "output_links.csv.zst", [
-        ("l1", 100, 1800),    # V/C = 0.055 -> LOS A
-        ("l2", 800, 1800),    # V/C = 0.444 -> LOS B
-        ("l3", 1200, 1800),   # V/C = 0.666 -> LOS C
-        ("l4", 1500, 1800),   # V/C = 0.833 -> LOS D
-        ("l5", 1700, 1800),   # V/C = 0.944 -> LOS E
-        ("l6", 2000, 1800),   # V/C = 1.111 -> LOS F
+        ("l1", 3600, 1800),     # V/C = 0.20 -> LOS A
+        ("l2", 9000, 1800),     # V/C = 0.50 -> LOS B
+        ("l3", 11700, 1800),    # V/C = 0.65 -> LOS C
+        ("l4", 14400, 1800),    # V/C = 0.80 -> LOS D
+        ("l5", 17100, 1800),    # V/C = 0.95 -> LOS E
+        ("l6", 21600, 1800),    # V/C = 1.20 -> LOS F
     ])
     
     # Crear XML personalizado con 6 links (l1 a l6)
@@ -704,6 +706,232 @@ def test_load_simulation_outputs_no_duplicate_layers(project, qgis_app, tmp_path
     assert 'v_c_ratio' in field_names, f"Falta campo v_c_ratio en capa de red: {field_names}"
     assert 'LOS' in field_names, f"Falta campo LOS en capa de red: {field_names}"
     assert network_layer.featureCount() > 0, "La capa de red no debe estar vacía"
+
+def test_load_simulation_outputs_flow_capacity_factor_scales_vc(
+        project, qgis_app, tmp_path):
+    """flowCapacityFactor del config escala la capacidad efectiva (y el LOS).
+
+    Con k=0.1: (10000*0.1)/(1800*0.5) = 1.11 -> F. Además el V/C materializado
+    de la red y el virtual de la tabla deben coincidir (misma fuente).
+    """
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 10000, 1800),
+    ])
+    _write_output_network_xml(output_dir / "output_network.xml")
+    (output_dir / "output_config.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <module name="qsim">
+    <param name="flowCapacityFactor" value="0.5"/>
+  </module>
+</config>""", encoding="utf-8")
+
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+
+    network_layer = next((layer for layer in project.mapLayers().values()
+                          if "Resultados" in layer.name()), None)
+    assert network_layer is not None, "Capa de red no encontrada"
+    feature = next(f for f in network_layer.getFeatures() if f["id"] == "l1")
+    assert feature["v_c_ratio"] == pytest.approx(
+        10000 * 0.1 / (1800 * 0.5), rel=1e-4)
+    assert feature["LOS"] == "F"
+    assert network_layer.customProperty("qgis2matsim/vc_basis") == "daily"
+    index = network_layer.fields().indexFromName("v_c_ratio")
+    assert "pico estimada" in network_layer.fields().at(index).alias()
+
+    links_layer = next((layer for layer in project.mapLayers().values()
+                        if layer.name().startswith("MATSim Output Links")),
+                       None)
+    assert links_layer is not None
+    table = next(f for f in links_layer.getFeatures() if f["link_id"] == "l1")
+    assert table["v_c_ratio"] == pytest.approx(feature["v_c_ratio"], rel=1e-4)
+    assert table["LOS"] == feature["LOS"]
+    assert "pico estimada" in links_layer.fields().at(
+        links_layer.fields().indexFromName("v_c_ratio")).alias()
+
+    error_warnings = [w for w in warnings if "no se pudo" in w.lower()]
+    assert not error_warnings, f"Warnings de error: {error_warnings}"
+
+
+def test_load_simulation_outputs_prefers_hourly_linkstats(
+        project, qgis_app, tmp_path):
+    """Con linkstats, el V/C de la red es horario (directo), no diario*k."""
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_output_links_zst(output_dir / "output_links.csv.zst", [
+        ("l1", 10000, 1800),
+    ])
+    _write_output_network_xml(output_dir / "output_network.xml")
+    iter_dir = output_dir / "ITERS" / "it.3"
+    iter_dir.mkdir(parents=True)
+    (iter_dir / "3.linkstats.txt").write_text(
+        "LINK\tORIG_ID\tDEST_ID\tHRS0-1avg\tHRS1-2avg\tHRS0-24avg\n"
+        "l1\t1\t2\t900\t100\t1000\n",
+        encoding="utf-8")
+
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(
+        str(output_dir), iface, peak_hour=1)
+
+    network_layer = next((layer for layer in project.mapLayers().values()
+                          if "Resultados" in layer.name()), None)
+    assert network_layer is not None, "Capa de red no encontrada"
+    feature = next(f for f in network_layer.getFeatures() if f["id"] == "l1")
+    assert feature["v_c_ratio"] == pytest.approx(900 / 1800)
+    assert feature["LOS"] == "B"
+    assert feature["vol_car"] == pytest.approx(10000)
+    assert network_layer.customProperty("qgis2matsim/vc_basis") == "hourly"
+    index = network_layer.fields().indexFromName("v_c_ratio")
+    assert "simulada" in network_layer.fields().at(index).alias()
+
+    error_warnings = [w for w in warnings if "no se pudo" in w.lower()]
+    assert not error_warnings, f"Warnings de error: {error_warnings}"
+
+
+def test_find_output_trips_prefiere_csv(tmp_path):
+    """TRIPS_OUTPUT_SUFFIXES descubre CSV (comprimido o no) antes que XML."""
+    from qgis2matsim.run_logic import find_output_trips
+
+    (tmp_path / "output_trips.xml").write_text("<trips/>", encoding="utf-8")
+    (tmp_path / "output_trips.csv.zst").write_bytes(b"")
+    assert find_output_trips(str(tmp_path)) == "output_trips.csv.zst"
+
+    (tmp_path / "output_trips.csv.zst").unlink()
+    (tmp_path / "output_trips.csv").write_text(
+        "person;trip_id\n1;1_1\n", encoding="utf-8")
+    assert find_output_trips(str(tmp_path)) == "output_trips.csv"
+
+
+def test_load_simulation_outputs_trips_csv(project, qgis_app, tmp_path):
+    """output_trips.csv se descubre y carga como capa OD con atributos."""
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / "output_trips.csv").write_text(
+        "person;trip_number;trip_id;dep_time;trav_time;wait_time;"
+        "traveled_distance;euclidean_distance;main_mode;"
+        "longest_distance_mode;modes;start_activity_type;"
+        "end_activity_type;start_x;start_y;end_x;end_y\n"
+        "1;1;1_1;06:00:00;00:10:00;00:00:00;38000;1000;car;walk;"
+        "walk-car-walk;h;w;0.0;0.0;1000.0;0.0\n",
+        encoding="utf-8")
+
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+
+    trips_layer = next((layer for layer in project.mapLayers().values()
+                        if layer.name().startswith("MATSim Output Trips")),
+                       None)
+    assert trips_layer is not None, f"Trips no cargados: {loaded}"
+    field_names = [field.name() for field in trips_layer.fields()]
+    for required in ("person", "dep_time", "trav_time", "main_mode",
+                     "longest_distance_mode", "traveled_distance"):
+        assert required in field_names, f"Falta campo {required}: {field_names}"
+
+    feature = next(trips_layer.getFeatures())
+    assert feature["person"] == "1"
+    assert feature["dep_time"] == "06:00:00"
+    assert feature["trav_time"] == "00:10:00"
+    assert feature["main_mode"] == "car"
+    assert feature["longest_distance_mode"] == "walk"
+    assert feature["traveled_distance"] == pytest.approx(38000)
+    assert feature.geometry() is not None
+    assert feature.geometry().length() == pytest.approx(1000.0)
+    assert "Output Trips" in " ".join(loaded)
+    error_warnings = [w for w in warnings if "no se pudo" in w.lower()]
+    assert not error_warnings, f"Warnings de error: {error_warnings}"
+
+
+def test_load_simulation_outputs_trips_xml_streaming(project, qgis_app, tmp_path):
+    """Si solo hay output_trips.xml se parsea en streaming, no con OGR."""
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    (output_dir / "output_trips.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<trips>
+  <person id="7">
+    <trip id="7_1" dep_time="07:30:00" trav_time="00:05:00">
+      <attributes>
+        <attribute name="longest_distance_mode" class="java.lang.String">car</attribute>
+        <attribute name="traveled_distance" class="java.lang.String">2500</attribute>
+      </attributes>
+      <act type="h" x="0.0" y="0.0"/>
+      <act type="w" x="2500.0" y="0.0"/>
+    </trip>
+  </person>
+</trips>""", encoding="utf-8")
+
+    iface = _Iface()
+    loaded, warnings = load_simulation_outputs(str(output_dir), iface)
+
+    trips_layer = next((layer for layer in project.mapLayers().values()
+                        if layer.name().startswith("MATSim Output Trips")),
+                       None)
+    assert trips_layer is not None, f"Trips XML no cargados: {loaded}"
+    feature = next(trips_layer.getFeatures())
+    assert feature["person"] == "7"
+    assert feature["dep_time"] == "07:30:00"
+    assert feature["main_mode"] == "car"
+    assert feature["traveled_distance"] == pytest.approx(2500)
+    error_warnings = [w for w in warnings if "no se pudo" in w.lower()]
+    assert not error_warnings, f"Warnings de error: {error_warnings}"
+
+
+def test_create_memory_layer_from_csv_none_geometry_and_sample_types(
+        qgis_app):
+    """Tabla sin geometría y tipos inferidos sobre una muestra, no rows[0]."""
+    from qgis2matsim.layers import _create_memory_layer_from_csv
+    from qgis.core import QgsWkbTypes
+
+    rows = [
+        {"codigo": "", "valor": "", "nombre": "primero"},
+        {"codigo": "5", "valor": "1.5", "nombre": "segundo"},
+        {"codigo": "7", "valor": "2", "nombre": "tercero"},
+    ]
+    layer = _create_memory_layer_from_csv(
+        rows, ["codigo", "valor", "nombre"], "Tabla sin geometria")
+    assert layer is not None and layer.isValid()
+    assert layer.wkbType() == QgsWkbTypes.NoGeometry
+    assert layer.featureCount() == 3
+
+    types = {field.name(): field.typeName().lower()
+             for field in layer.fields()}
+    assert "int" in types["codigo"]
+    assert "double" in types["valor"]
+    assert "string" in types["nombre"]
+
+    feature = list(layer.getFeatures())[1]
+    assert feature["codigo"] == 5
+    assert feature["valor"] == pytest.approx(1.5)
+
+
+def test_decompress_to_temp_is_registered_and_cleaned(qgis_app, tmp_path):
+    """Los temporales de descompresión se borran al terminar la carga."""
+    import gzip
+
+    from qgis2matsim.layers import _decompress_to_temp, cleanup_temp_files
+
+    compressed = tmp_path / "output_links.csv.gz"
+    with gzip.open(compressed, "wb") as handle:
+        handle.write(b"link_id,vol_car\nl1,100\n")
+
+    temp_path = _decompress_to_temp(str(compressed))
+    assert temp_path and os.path.isfile(temp_path)
+    assert temp_path.endswith(".csv")
+    removed = cleanup_temp_files([temp_path])
+    assert removed == 1
+    assert not os.path.exists(temp_path)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

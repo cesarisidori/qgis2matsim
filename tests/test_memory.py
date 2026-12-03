@@ -148,5 +148,5 @@ def test_export_r2_reserializa_editables_y_copia_poblacion(tmp_path):
         sc.close()
     statuses = {entry["file"]: entry["status"] for entry in payload["files"]}
     assert statuses["network.xml"] == "reserialized"
-    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
-    # Population no longer byte-identical due to normalization
+    assert statuses["population.xml"] == "verbatim"  # R0: sin normalización implícita
+    # Population byte-identical: el export no la muta.

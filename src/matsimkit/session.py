@@ -8,25 +8,35 @@
   defecto.
 - CRS: de config:global.coordinateSystem; confirmación humana = --crs. Sin confirmar,
   sin capas espaciales y export bloqueado (CRS-001 / K2).
+
+La edición journalizada (altas/bajas, undo/redo y el replay del GPKG) vive en
+`matsimkit.journal`: `Scenario` la hereda vía `JournalMixin` y este módulo
+conserva la fachada pública. La limpieza explícita de tiempos de población vive
+en `matsimkit.population_times` y se re-exporta aquí (`normalize_population_times`
+y el envoltorio in situ `_normalize_population_times`).
 """
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import sqlite3
 from typing import Any, Iterable
 
 from . import config_enrich, storage
+from .compress import CompressUnavailable, detect_kind
 from .io import classify_root, discover_scenario, file_base_name, load_file
-from .io.readers import (_coord, config_rows, facilities_rows, network_rows,
+from .io.readers import (config_rows, facilities_rows, network_rows,
                          population_rows, population_rows_stream, transit_rows)
 from .io.writers import write_doc
-from .compress import CompressUnavailable, detect_kind
 from .io.xmlmini import MNode, ParseError, parse_header, serialize_doc
-from .model import (Entity, FileInfo, PopulationDoc, ScenarioMeta, TypedDoc,
-                    parse_epsg, sha256_file)
+from .journal import (JournalMixin, _existing_gpkg_state,
+                      _journal_has_person_edits)
+from .model import (Entity, FileInfo, PopulationDoc, ScenarioMeta,
+                    TransitScheduleDoc, TypedDoc, parse_epsg, sha256_file)
+from .population_times import (_normalize_population_times,
+                               normalize_population_times)  # noqa: F401 - API
+
 
 #: Umbral (MB descomprimidos ESTIMADOS) del modo automático de streaming de
 #: población: por encima, el árbol completo (~×13 el XML) no cabe con holgura y
@@ -88,50 +98,7 @@ def should_stream_population(path: str, enabled: bool | None = None,
 class ExportBlocked(RuntimeError):
     pass
 
-
-def _existing_gpkg_state(path: str) -> tuple[int, int]:
-    """(filas de mk_journal, filas de mk_findings) de un GPKG existente.
-
-    Devuelve (0, 0) si el archivo no es SQLite o no tiene esas tablas: en ese
-    caso la protección sigue aplicando (política conservadora), solo cambia el
-    mensaje de error.
-    """
-    try:
-        conn = sqlite3.connect(path)
-    except sqlite3.Error:
-        return 0, 0
-    try:
-        counts = []
-        for table in ("mk_journal", "mk_findings"):
-            try:
-                counts.append(int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]))
-            except sqlite3.Error:
-                counts.append(0)
-        return counts[0], counts[1]
-    finally:
-        conn.close()
-
-
-def _journal_has_person_edits(journal: str | None) -> bool:
-    """¿El journal trae ediciones de persona? (requieren los nodos del árbol).
-
-    Un journal inexistente/ilegible o sin `mk_journal` devuelve False: el error
-    real (si lo hay) lo reporta el replay posterior con su mensaje habitual.
-    """
-    if not journal:
-        return False
-    conn = storage.open_gpkg(journal)
-    try:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM mk_journal WHERE entity_type = 'person'").fetchone()
-        return bool(row and row[0])
-    except sqlite3.Error:
-        return False
-    finally:
-        conn.close()
-
-
-class Scenario:
+class Scenario(JournalMixin):
     def __init__(self, src: str | None, meta: ScenarioMeta) -> None:
         self.src = src
         self.meta = meta
@@ -201,6 +168,14 @@ class Scenario:
         los `RawDoc`: households/vehicles/counts) sueltan su árbol: no son
         editables y su export R0 copia el archivo original, así que el árbol
         solo costaba RAM. Se re-parsea si se vuelve a pedir (`doc.tree`).
+
+        Transporte público: las líneas/rutas/salidas NUEVAS creadas por el
+        editor del plugin viven en ``mk_transit_lines``/``mk_transit_routes``/
+        ``mk_departures`` del GPKG (no en ``mk_journal``: el journal conserva su
+        contrato de red y esas altas no son undoables). `export` las fusiona en
+        el árbol de ``transitSchedule`` justo antes de escribirlo: se añade solo
+        la entidad cuyo id NO existe ya en el documento, así la línea original
+        queda intacta y el merge es idempotente entre exports.
 
         Aviso de alcance: sin streaming, este release NO reduce el pico del
         parseo (el árbol ya se pagó al cargar): reduce la memoria RETENIDA tras
@@ -351,30 +326,9 @@ class Scenario:
         sc.gpkg_path = gpkg
         sc.conn = conn
         # Replay de las entradas de red del journal (link/node); el resto
-        # (person/facility/transitLine/module) queda para el export.
-        applied = 0
-        deferred = 0
-        ignored: list[dict] = []
-        for entry in storage.journal_read(conn):
-            if _JOURNAL_FORMATS.get(entry["entity_type"]) != "network":
-                deferred += 1
-                continue
-            try:
-                reason = sc._replay_entry(entry)
-            except Exception as exc:  # noqa: BLE001 - una entrada corrupta no aborta
-                reason = f"error al reaplicar: {exc}"
-            if reason is None:
-                applied += 1
-            else:
-                ignored.append({"gid": entry["gid"],
-                                "entity_type": entry["entity_type"],
-                                "entity_id": entry["entity_id"],
-                                "reason": reason})
-        # `ignored` viaja al handler: una entrada descartada deja el GPKG
-        # desincronizado del journal y el usuario debe saberlo, no reportarlo
-        # como un split «a medias» sin motivo.
-        sc.journal_report = {"applied": applied, "deferred": deferred,
-                             "ignored": ignored}
+        # (person/facility/transitLine/module) queda diferido al export, que
+        # recarga el escenario completo.
+        sc._replay_network_journal(conn)
         return sc
 
     def _try_stream_population(self, path: str,
@@ -508,7 +462,8 @@ class Scenario:
                 if kind == "node":
                     geom = storage.point_blob(row["x"], row["y"], srs_id) if srs_id else None
                     storage.insert_feature(conn, "mk_nodes", row["id"],
-                                           {k: row[k] for k in ("id", "x", "y")}, geom)
+                                           {k: row[k] for k in
+                                            ("id", "x", "y", "attrs_json")}, geom)
                 else:
                     coords = None
                     if srs_id:
@@ -526,7 +481,8 @@ class Scenario:
                 if kind == "facility":
                     geom = storage.point_blob(row["x"], row["y"], srs_id) if srs_id else None
                     storage.insert_feature(conn, "mk_facilities", row["id"],
-                                           {k: row[k] for k in ("id", "x", "y")}, geom)
+                                           {k: row[k] for k in
+                                            ("id", "x", "y", "attrs_json")}, geom)
                 else:
                     conn.execute("INSERT OR IGNORE INTO mk_facility_links(facility_id, link_id) VALUES (?,?)",
                                  (row["facility_id"], row["link_id"]))
@@ -537,10 +493,14 @@ class Scenario:
                 if kind == "stop":
                     geom = storage.point_blob(row["x"], row["y"], srs_id) if srs_id else None
                     storage.insert_feature(conn, "mk_stops", row["id"],
-                                           {k: row[k] for k in ("id", "x", "y", "name")}, geom)
+                                           {k: row[k] for k in
+                                            ("id", "x", "y", "name",
+                                             "attrs_json")}, geom)
                 elif kind == "transit_line":
-                    storage.insert_feature(conn, "mk_transit_lines", row["id"],
-                                           {"id": row["id"], "name": row["name"]})
+                    storage.insert_feature(
+                        conn, "mk_transit_lines", row["id"],
+                        {"id": row["id"], "name": row["name"],
+                         "attrs_json": row["attrs_json"]})
                 elif kind == "transit_route":
                     storage.insert_feature(conn, "mk_transit_routes", row["id"], row)
                 else:
@@ -657,634 +617,18 @@ class Scenario:
             storage.set_meta(conn, f"{base}:version", info.schema_version or "")
             storage.set_meta(conn, f"{base}:edited", "1" if info.edited else "0")
 
-    # ---------------------------------------------------------------- edición
-
-    def _locate(self, fmt: str, entity_id: str):
-        """(doc, entidad) por formato/id; (None, None) si no existe."""
-        doc = self.docs.get(fmt)
-        if doc is None:
-            return None, None
-        if fmt == "network":
-            entity = doc.links.get(entity_id) or doc.nodes.get(entity_id)
-        elif fmt == "facilities":
-            entity = next((e for e in doc.facilities if e.id == entity_id), None)
-        elif fmt == "population":
-            # En streaming no hay nodos de persona que editar (población read-only).
-            entity = None if getattr(doc, "streamed", False) else next(
-                (e for e in doc.persons if e.id == entity_id), None)
-        elif fmt == "transitSchedule":
-            entity = doc.stops.get(entity_id) or next(
-                (l for l in doc.lines if l.id == entity_id), None)
-        else:
-            entity = None
-        return doc, entity
-
-    def edit_attr(self, fmt: str, entity_id: str, attr: str, value: str,
-                  group_id: str = "edit") -> bool:
-        """Edita un atributo de entidad vía journal (C9): before/after + SAVEPOINT."""
-        doc = self.docs.get(fmt)
-        if doc is None:
-            return False
-        if fmt == "config":
-            return self._edit_config(doc, entity_id, attr, value, group_id)
-        doc, entity = self._locate(fmt, entity_id)
-        if entity is None:
-            return False
-        before = dict(entity.node.attrs)
-        with storage.transactional(self.conn) if self.conn else _null_ctx():
-            entity.set(attr, value)
-            if self.conn is not None:
-                storage.journal_append(self.conn, group_id, doc.entity_type,
-                                       entity_id, before, dict(entity.node.attrs))
-                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-        doc.info.edited = True
-        return True
-
-    def _edit_config(self, doc, module_id: str, attr: str, value: str,
-                     group_id: str) -> bool:
-        """config: `param:<name>` journaliza el <param> afectado (no el <module>)."""
-        module = doc.modules.get(module_id)
-        if module is None:
-            return False
-        if attr.startswith("param:"):
-            name = attr[len("param:"):]
-            param = _find_param(module, name)
-            before = dict(param.attrs) if param is not None else None
-            with storage.transactional(self.conn) if self.conn else _null_ctx():
-                if param is None:
-                    param = MNode("param", {"name": name, "value": value})
-                    module.children.append(param)
-                else:
-                    param.attrs["value"] = value
-                if self.conn is not None:
-                    storage.journal_append(self.conn, group_id, "module", module_id,
-                                           before, dict(param.attrs))
-                    storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-        else:
-            before = dict(module.attrs)
-            with storage.transactional(self.conn) if self.conn else _null_ctx():
-                module.attrs[attr] = value
-                if self.conn is not None:
-                    storage.journal_append(self.conn, group_id, "module", module_id,
-                                           before, dict(module.attrs))
-                    storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-        doc.info.edited = True
-        return True
-
-    # ------------------------------------------------------------- altas (F5.3)
-
-    def add_node(self, entity_id: str, attrs: dict, group_id: str = "edit") -> bool:
-        """Alta de un ``<node>`` vía journal (F5.3).
-
-        ``attrs`` usa los NOMBRES DE COLUMNA de ``mk_nodes``: ``x``/``y``
-        obligatorios y parseables (``id`` va en ``entity_id`` y se ignora si
-        viene; el resto de columnas pasan tal cual). Rechaza (``False``, sin
-        escribir nada) un id duplicado o coordenadas ausentes/inválidas. Al
-        crear journaliza la CREACIÓN con ``before=None`` dentro de
-        ``transactional`` (el undo del grupo la elimina) y muta el árbol
-        vivo, así el export incluye el ``<node>`` solo.
-        """
-        return self._add_entity("node", entity_id, attrs, group_id)
-
-    def add_link(self, entity_id: str, attrs: dict, group_id: str = "edit") -> bool:
-        """Alta de un ``<link>`` vía journal (F5.3).
-
-        ``attrs`` usa los NOMBRES DE COLUMNA de ``mk_links``: ``from_id``/
-        ``to_id`` obligatorios y existentes en la red, length/freespeed/
-        capacity/permlanes (si vienen) parseables a float, ``modes``
-        opcional (``id`` va en ``entity_id``). Rechaza (``False``, sin
-        escribir nada) un id duplicado, un extremo inexistente o un número
-        inválido; journaliza con ``before=None`` igual que `add_node`.
-        """
-        return self._add_entity("link", entity_id, attrs, group_id)
-
-    def _add_entity(self, etype: str, entity_id: str, attrs: dict,
-                    group_id: str) -> bool:
-        """Alta común de nodo/link: valida, muta el árbol y journaliza.
-
-        Si el id lo dejó libre un borrado de ESTA sesión, consume el stash y
-        reinserta en su posición/orden originales (mismo camino que el replay):
-        delete+add del mismo id deja el árbol vivo idéntico al replay desde
-        cero, requisito para que el export directo y el del CLI coincidan.
-        """
-        doc = self.docs.get("network")
-        if doc is None:
-            return False
-        container = doc.root.find("links" if etype == "link" else "nodes")
-        if container is None:
-            return False
-        registry = doc.links if etype == "link" else doc.nodes
-        if entity_id in registry:
-            return False
-        if etype == "link":
-            from_id, to_id = attrs.get("from_id"), attrs.get("to_id")
-            if from_id not in doc.nodes or to_id not in doc.nodes:
-                return False
-            for column in ("length", "freespeed", "capacity", "permlanes"):
-                if column in attrs and not _float_ok(attrs[column]):
-                    return False
-        else:
-            x, y = attrs.get("x"), attrs.get("y")
-            if x is None or y is None or not (_float_ok(x) and _float_ok(y)):
-                return False
-        xml_attrs: dict[str, str] = {"id": str(entity_id)}
-        for column, value in attrs.items():
-            if column == "id" or value is None:
-                continue
-            xml_attrs[_CREATE_ATTR_MAP.get(column, column)] = str(value)
-        # Un delete_link + add_link del MISMO id en la misma sesión debe dejar
-        # el árbol vivo igual que el replay desde cero: ambas vías consumen el
-        # stash y reinsertan en la posición/orden originales (no al final).
-        stash = self._removed_entities.pop((etype, entity_id), None)
-        node = (_restore_entity(stash, etype, xml_attrs) if stash is not None
-                else _append_entity(container, etype, xml_attrs))
-        registry[entity_id] = Entity(node, entity_id)
-        doc.info.edited = True
-        if self.conn is not None:
-            with storage.transactional(self.conn):
-                storage.journal_append(self.conn, group_id, etype, entity_id,
-                                       None, dict(xml_attrs))
-                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-        return True
-
-    # ------------------------------------------------- bajas y cortes (F5.4)
-
-    def delete_link(self, entity_id: str, group_id: str = "edit") -> bool:
-        """Baja de un ``<link>`` PREEXISTENTE vía journal (F5.4).
-
-        Devuelve ``False`` (sin escribir nada) si el link no existe. Si existe,
-        journaliza el BORRADO (``before=attrs actuales``, ``after=None``) y
-        quita la entidad del árbol vivo en la MISMA transacción, así que el
-        undo del grupo la recrea con sus attrs y el replay del export la
-        aplica igual. Es la pieza que faltaba para editar topología: hasta
-        0.9.3 solo se journalizaban altas.
-
-        La baja conserva la POSICIÓN del nodo en el contenedor (ver
-        `_replay_delete`): recrear el link al final cambiaría el orden del XML
-        y el undo dejaría de ser byte-idéntico.
-        """
-        doc = self.docs.get("network")
-        if not (isinstance(doc, TypedDoc) and doc.format == "network"):
-            return False
-        entity = doc.links.get(entity_id)
-        if entity is None:
-            return False
-        before = dict(entity.node.attrs)
-        with storage.transactional(self.conn) if self.conn else _null_ctx():
-            if self.conn is not None:
-                storage.journal_append(self.conn, group_id, "link", entity_id,
-                                       before, None)
-                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-            reason = self._replay_delete("link", entity_id)
-        if reason is not None:  # imposible tras comprobar que existe
-            raise RuntimeError(f"no se pudo borrar '{entity_id}': {reason}")
-        return True
-
-    def split_link(self, link_id: str, node_id: str, x, y, second_id: str,
-                   length_first, length_second, group_id: str = "edit",
-                   create_node: bool = True) -> dict:
-        """Divide un link en dos mitades alrededor de un nodo (F5.4).
-
-        El link original se BORRA y se recrean dos mitades: la mitad-1
-        conserva el id y el extremo ``from`` originales; la mitad-2 toma
-        ``second_id`` y el extremo ``to`` original; ambas heredan el resto de
-        attrs (freespeed/capacity/modes/permlanes). Las longitudes se reparten
-        sobre el punto de corte que calcula el plugin (proporción sobre la
-        longitud DECLARADA, no la geométrica).
-
-        ``create_node=True`` da de alta ``<node id=node_id x=... y=...>``;
-        ``create_node=False`` REUSA un nodo existente (corte pegado a un
-        extremo o a una intersección ya modelada).
-
-        Valida todo ANTES de escribir: link inexistente, ids de nodo/mitad
-        ocupados, coordenadas o longitudes no numéricas/≤ 0 lanzan
-        ``ValueError`` con el motivo, y el journal/árbol quedan intactos. La
-        ejecución journaliza (en una sola transacción, en este orden) el
-        borrado, el alta del nodo y las altas de ambas mitades, y muta el
-        árbol vivo en el MISMO orden. Devuelve ``{"node_id", "first_id",
-        "second_id"}``.
-        """
-        doc = self.docs.get("network")
-        if not (isinstance(doc, TypedDoc) and doc.format == "network"):
-            raise ValueError(
-                "la sesión no tiene la red cargada: el corte requiere "
-                "Scenario.edit_session sobre un GPKG de sesión.")
-        if link_id not in doc.links:
-            raise ValueError(
-                f"el link '{link_id}' no existe en la red; no hay nada que dividir.")
-
-        self._split_number(x, "la coordenada x")
-        self._split_number(y, "la coordenada y")
-        first = self._split_number(length_first, "la longitud de la mitad 1")
-        second = self._split_number(length_second, "la longitud de la mitad 2")
-        if first <= 0 or second <= 0:
-            raise ValueError(
-                "las longitudes de ambas mitades deben ser > 0: el punto de "
-                "corte cayó sobre un extremo del link; elige un punto interno.")
-        if create_node:
-            if node_id in doc.nodes:
-                raise ValueError(
-                    f"el nodo '{node_id}' ya existe en la red; elige otro id o "
-                    "reutiliza ese nodo (create_node=False).")
-        elif node_id not in doc.nodes:
-            raise ValueError(
-                f"create_node=False exige que el nodo '{node_id}' exista en la red.")
-        if second_id in doc.links:
-            raise ValueError(
-                f"el id '{second_id}' de la segunda mitad ya existe en la red.")
-
-        entity = doc.links[link_id]
-        attrs = dict(entity.node.attrs)
-        if not attrs.get("from") or not attrs.get("to"):
-            raise ValueError(
-                f"el link '{link_id}' no declara from/to; no se puede dividir.")
-        if not create_node and node_id in (attrs.get("from"), attrs.get("to")):
-            raise ValueError(
-                f"el nodo de corte '{node_id}' es un extremo del link "
-                f"'{link_id}': produciría un self-loop (from==to) o una mitad "
-                "de longitud 0. Elige un punto INTERIOR del trazado.")
-        first_attrs = dict(attrs)
-        first_attrs["id"] = str(link_id)
-        first_attrs["to"] = str(node_id)
-        first_attrs["length"] = str(length_first)
-        second_attrs = dict(attrs)
-        second_attrs["id"] = str(second_id)
-        second_attrs["from"] = str(node_id)
-        second_attrs["length"] = str(length_second)
-        node_attrs = {"id": str(node_id), "x": str(x), "y": str(y)}
-
-        entries: list[tuple[str, str, dict | None, dict | None]] = [
-            ("link", link_id, attrs, None),
-        ]
-        if create_node:
-            entries.append(("node", node_id, None, node_attrs))
-        entries.append(("link", link_id, None, first_attrs))
-        entries.append(("link", str(second_id), None, second_attrs))
-
-        with storage.transactional(self.conn) if self.conn else _null_ctx():
-            # árbol primero (mismo orden que el journal); la validación previa
-            # garantiza que ninguna reaplicación rebote.
-            for etype, eid, before, after in entries:
-                reason = (self._replay_delete(etype, eid) if after is None
-                          else self._replay_entry(
-                              {"entity_type": etype, "entity_id": eid,
-                               "before": before, "after": after}))
-                if reason is not None:
-                    raise RuntimeError(
-                        f"no se pudo aplicar el corte en el árbol ({eid}): {reason}")
-            if self.conn is not None:
-                for etype, eid, before, after in entries:
-                    storage.journal_append(self.conn, group_id, etype, eid,
-                                           before, after)
-                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
-        return {"node_id": str(node_id), "first_id": str(link_id),
-                "second_id": str(second_id)}
-
-    @staticmethod
-    def _split_number(value, label: str) -> float:
-        """Coordenada/longitud del corte como float finito, o ValueError."""
-        try:
-            number = float(str(value))
-        except (TypeError, ValueError):
-            raise ValueError(f"{label} '{value}' no es un número.") from None
-        if not math.isfinite(number):
-            raise ValueError(f"{label} '{value}' no es un número finito.")
-        return number
-
-    # ------------------------------------------------------- undo / redo
-
-    def undo_group(self, group_id: str) -> dict:
-        """Revierte las entradas del journal con ese ``group_id`` (F5.2).
-
-        Recorre las entradas del grupo de la última a la primera y, por cada
-        una, journaliza una REVERSIÓN (before/after intercambiados) y la aplica
-        sobre el árbol en vivo: el replay del export conserva el estado
-        deshecho (R2) porque la reversión es una entrada más del journal.
-        Eliminar un ``<param>`` creado por la edición se journaliza con
-        ``value=None`` y la replay lo interpreta como borrado.
-
-        Requiere sesión con GPKG (`edit_session`); sobre escenario sin conexión
-        lanza ValueError. Devuelve ``{"reverted": n, "skipped": [...]}``; los
-        skips (entidad inexistente, JSON roto) NUNCA abortan el lote.
-        """
-        if self.conn is None:
-            raise ValueError(
-                "undo_group requiere una sesión de edición con GPKG "
-                "(Scenario.edit_session); un escenario sin conexión no tiene "
-                "journal que deshacer.")
-        entries = [e for e in storage.journal_read(self.conn)
-                   if e["group_id"] == group_id]
-        reverted = 0
-        skipped: list[dict] = []
-        for entry in reversed(entries):
-            reversal = self._reversal_entry(entry)
-            if reversal is None:
-                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
-                                "reason": "sin estado previo registrable"})
-                continue
-            try:
-                reason = self._replay_entry(reversal)
-            except Exception as exc:  # noqa: BLE001 - una reversión rota no aborta el lote
-                reason = f"error al revertir: {exc}"
-            if reason is None:
-                with storage.transactional(self.conn):
-                    storage.journal_append(self.conn, f"undo:{group_id}",
-                                           entry["entity_type"], entry["entity_id"],
-                                           reversal["before"], reversal["after"])
-                reverted += 1
-            else:
-                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
-                                "reason": reason})
-        return {"reverted": reverted, "skipped": skipped}
-
-    def redo_group(self, group_id: str) -> dict:
-        """Reaplica en orden original las entradas de ese ``group_id``.
-
-        Complemento de `undo_group`: tras deshacer, vuelve a aplicar las
-        entradas ORIGINALES del grupo (primera→última) y journaliza cada
-        reaplicación, así el replay del export también reproduce el rehacer.
-        Reaplicar un grupo que nunca se deshizo es un no-op en los datos
-        (reescribe los mismos valores) pero añade entradas al journal.
-        """
-        if self.conn is None:
-            raise ValueError(
-                "redo_group requiere una sesión de edición con GPKG "
-                "(Scenario.edit_session).")
-        entries = [e for e in storage.journal_read(self.conn)
-                   if e["group_id"] == group_id]
-        reapplied = 0
-        skipped: list[dict] = []
-        for entry in entries:
-            if entry["after"] is None:
-                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
-                                "reason": "after ausente o inválido"})
-                continue
-            try:
-                reason = self._replay_entry(entry)
-            except Exception as exc:  # noqa: BLE001 - una reaplicación rota no aborta el lote
-                reason = f"error al reaplicar: {exc}"
-            if reason is None:
-                with storage.transactional(self.conn):
-                    storage.journal_append(self.conn, f"redo:{group_id}",
-                                           entry["entity_type"], entry["entity_id"],
-                                           entry["before"], entry["after"])
-                reapplied += 1
-            else:
-                skipped.append({"gid": entry["gid"], "entity_id": entry["entity_id"],
-                                "reason": reason})
-        return {"reapplied": reapplied, "skipped": skipped}
-
-    @staticmethod
-    def _reversal_entry(entry: dict) -> dict | None:
-        """Entrada de journal que revierte una operación, o ``None`` si no hay
-        estado previo registrable (before sin dict y sin param que borrar)."""
-        before, after = entry["before"], entry["after"]
-        if entry["entity_type"] == "module":
-            name = (after or {}).get("name") or (before or {}).get("name")
-            if not name:
-                return None
-            if before is None:
-                # el <param> no existía: la reversión lo elimina (value=None)
-                return {"entity_type": "module", "entity_id": entry["entity_id"],
-                        "before": after, "after": {"name": name, "value": None}}
-            return {"entity_type": "module", "entity_id": entry["entity_id"],
-                    "before": after, "after": dict(before)}
-        if entry["entity_type"] in ("link", "node") and before is None \
-                and isinstance(after, dict):
-            # alta: la reversión es el BORRADO de la entidad (after=None);
-            # `_replay_entry` lo interpreta como tal.
-            return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
-                    "before": after, "after": None}
-        if not isinstance(before, dict):
-            return None
-        return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
-                "before": after, "after": dict(before)}
-
-    def sync_links_table(self) -> int:
-        """Reescribe ``mk_links`` del GPKG de sesión desde la red cargada.
-
-        El registro de ediciones sincroniza vía `commitChanges` de QGIS; undo/
-        redo no pasan por el buffer, así que la tabla se reescribe aquí (mismo
-        camino que `_fill_gpkg`: filas de `network_rows` + geometría de
-        nodos). Devuelve el número de links reescritos.
-        """
-        net = self.docs.get("network")
-        if self.conn is None or not (isinstance(net, TypedDoc)
-                                     and net.format == "network"):
-            return 0
-        srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
-        self.conn.execute("DELETE FROM mk_links")
-        count = 0
-        for kind, row in network_rows(net):
-            if kind != "link":
-                continue
-            coords = None
-            if srs_id:
-                a = net.nodes.get(row["from_id"])
-                b = net.nodes.get(row["to_id"])
-                if a and b:
-                    # Misma convención que el import (`readers._coord`): una
-                    # coordenada basura da NaN y la fila se escribe igual, en
-                    # vez de reventar el sync y dejar el journal a medias.
-                    coords = [(_coord(a.node.get("x")), _coord(a.node.get("y"))),
-                              (_coord(b.node.get("x")), _coord(b.node.get("y")))]
-            geom = storage.line_blob(coords, srs_id) if coords else None
-            storage.insert_feature(self.conn, "mk_links", row["id"], row, geom)
-            count += 1
-        return count
-
-    def sync_nodes_table(self) -> int:
-        """Reescribe ``mk_nodes`` del GPKG de sesión desde la red cargada.
-
-        Espejo de `sync_links_table` para el otro lado del corte: undo/redo y
-        `split_link` mutan el árbol sin pasar por el buffer de QGIS, así que la
-        fila del nodo nuevo (o la que desaparece al deshacer) solo llega al
-        GPKG reescribiendo la tabla. La geometría es el point del nodo, con el
-        MISMO srs_id que usan los links (`meta.crs` confirmado; sin CRS no hay
-        capa espacial). No hace commit: el caller decide, igual que en
-        `sync_links_table`. Devuelve el número de nodos reescritos.
-        """
-        net = self.docs.get("network")
-        if self.conn is None or not (isinstance(net, TypedDoc)
-                                     and net.format == "network"):
-            return 0
-        srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
-        self.conn.execute("DELETE FROM mk_nodes")
-        count = 0
-        for kind, row in network_rows(net):
-            if kind != "node":
-                continue
-            geom = (storage.point_blob(row["x"], row["y"], srs_id)
-                    if srs_id else None)
-            storage.insert_feature(
-                self.conn, "mk_nodes", row["id"],
-                {key: row[key] for key in ("id", "x", "y")}, geom)
-            count += 1
-        return count
-
-    def rollback_journal_since(self, gid: int) -> None:
-        """Descarta y revierte las entradas del journal posteriores a ``gid``.
-
-        Semántica LIFO: las revierte de la ÚLTIMA a la PRIMERA con
-        `_reversal_entry` + `_replay_entry`, **sin journalizar** las
-        reversiones (no deben quedar en el journal: el objetivo es que el
-        estado quede EXACTAMENTE como antes del intento fallido), y luego
-        borra las filas ``gid > gid`` en bloque + commit. Uso exclusivo del
-        corte fallido (`split_logic.apply_split`): si el sync de tablas revienta
-        tras journalizar el split, sin esto un reintento encontraría el link
-        ya borrado y destruiría una mitad.
-
-        Una reversión que no se pueda aplicar no aborta la limpieza: se salta
-        para que el DELETE siempre corra (dejar las filas en el journal sería
-        peor: el próximo replay las aplicaría sobre un árbol ya revertido).
-        """
-        if self.conn is None:
-            raise ValueError(
-                "rollback_journal_since requiere una sesión de edición con "
-                "GPKG (Scenario.edit_session).")
-        entries = [e for e in storage.journal_read(self.conn) if e["gid"] > gid]
-        for entry in reversed(entries):
-            reversal = self._reversal_entry(entry)
-            if reversal is None:
-                continue
-            try:
-                self._replay_entry(reversal)
-            except Exception:  # noqa: BLE001 - la limpieza del journal manda
-                continue
-        self.conn.execute("DELETE FROM mk_journal WHERE gid > ?", (gid,))
-        self.conn.commit()
-
-    # ---------------------------------------------------------------- replay
-
-    def replay_journal(self, conn: sqlite3.Connection) -> dict:
-        """Reaplica el journal sobre el escenario recién cargado (export CLI).
-
-        Las entradas obsoletas (entidad/attr inexistente, JSON roto) se ignoran y
-        quedan registradas en `journal_report`; nunca abortan el replay.
-        """
-        applied = 0
-        ignored: list[dict] = []
-        for entry in storage.journal_read(conn):
-            try:
-                reason = self._replay_entry(entry)
-            except Exception as exc:  # noqa: BLE001 - una entrada corrupta no aborta el replay
-                reason = f"error al reaplicar: {exc}"
-            if reason is None:
-                applied += 1
-            else:
-                ignored.append({"gid": entry["gid"], "entity_type": entry["entity_type"],
-                                "entity_id": entry["entity_id"], "reason": reason})
-        self.journal_report = {"applied": applied, "ignored": ignored}
-        return self.journal_report
-
-    def _replay_entry(self, entry: dict) -> str | None:
-        """Aplica una entrada; devuelve None si aplicó o el motivo del descarte."""
-        etype = entry["entity_type"]
-        eid = entry["entity_id"]
-        before = entry["before"] or {}
-        after = entry["after"]
-        if etype in ("link", "node"):
-            if after is None:
-                # BORRADO (reversión de una alta): quitar la entidad.
-                if not isinstance(before, dict):
-                    return "after ausente o inválido"
-                return self._replay_delete(etype, eid)
-            if not before and isinstance(after, dict):
-                # CREACIÓN (alta del journal): crear si aún no existe; si ya
-                # existe cae al camino normal de edición (reescritura de attrs).
-                # `not before` cubre before=None y before={} (sin estado previo).
-                doc = self.docs.get("network")
-                if doc is None:
-                    return "red no cargada"
-                registry = doc.links if etype == "link" else doc.nodes
-                if eid not in registry:
-                    container = doc.root.find("links" if etype == "link" else "nodes")
-                    if container is None:
-                        return "contenedor inexistente"
-                    if etype == "link" and (after.get("from") not in doc.nodes
-                                            or after.get("to") not in doc.nodes):
-                        return "nodo from/to inexistente"
-                    stash = self._removed_entities.pop((etype, eid), None)
-                    if stash is not None:
-                        # Recreación de algo que se borró antes en este mismo
-                        # replay (undo del delete de un split): reinsertar en su
-                        # posición y orden de attrs conserva el XML original.
-                        node = _restore_entity(stash, etype, dict(after))
-                    else:
-                        node = _append_entity(container, etype, dict(after))
-                    registry[eid] = Entity(node, eid)
-                    doc.info.edited = True
-                    return None
-        if not isinstance(after, dict):
-            return "after ausente o inválido"
-        if etype == "module":
-            doc = self.docs.get("config")
-            module = doc.modules.get(eid) if getattr(doc, "format", None) == "config" else None
-            if module is None:
-                return "módulo inexistente"
-            name = after.get("name") or before.get("name")
-            if name and "value" in after:
-                param = _find_param(module, name)
-                if param is not None and after["value"] is None:
-                    # reversión de un <param> creado por la edición: borrarlo
-                    module.children.remove(param)
-                    doc.info.edited = True
-                    return None
-                if param is None:
-                    param = MNode("param", {"name": name})
-                    module.children.append(param)
-                param.attrs["value"] = after["value"]
-            elif name:
-                for key, val in after.items():
-                    if before.get(key) != val:
-                        module.attrs[key] = val
-            else:
-                return "param sin nombre"
-            doc.info.edited = True
-            return None
-        fmt = _JOURNAL_FORMATS.get(etype)
-        if fmt is None:
-            return f"entity_type desconocido '{etype}'"
-        doc, entity = self._locate(fmt, eid)
-        if entity is None:
-            return "entidad inexistente"
-        for key, val in after.items():
-            if before.get(key) != val:
-                entity.set(key, val)
-        doc.info.edited = True
-        return None
-
-    def _replay_delete(self, etype: str, eid: str) -> str | None:
-        """Replay de un BORRADO (reversión de una alta): idempotente.
-
-        Quitar una entidad que ya no existe no es error (devuelve None): la
-        entrada del journal puede reaplicarse tras un replay parcial.
-        """
-        doc = self.docs.get("network")
-        if doc is None:
-            return "red no cargada"
-        entity = (doc.links if etype == "link" else doc.nodes).pop(eid, None)
-        if entity is None:
-            return None
-        container = doc.root.find("links" if etype == "link" else "nodes")
-        if container is not None:
-            try:
-                index = container.children.index(entity.node)
-            except ValueError:
-                index = len(container.children)
-            container.children.remove(entity.node)
-            # guarda posición/attrs: una creación posterior con el mismo id
-            # (mitad-1 del split o undo de un delete) restaura el XML exacto.
-            self._removed_entities[(etype, eid)] = (container, index, entity.node)
-        doc.info.edited = True
-        return None
-
     # ---------------------------------------------------------------- export
 
     def export(self, out_dir: str, formats: Iterable[str] | None = None,
                overwrite: bool = False, conn: sqlite3.Connection | None = None,
                enrich: bool = True) -> dict:
         """Export con passthrough R0 + reserialize de editados + export.json.
+
+        Antes de escribir, las líneas/rutas/salidas NUEVAS del GPKG de sesión
+        (`mk_transit_*`, ver `_merge_session_transit`) se fusionan en el árbol
+        de ``transitSchedule``; solo se agregan ids ausentes, así que la línea
+        original sale intacta y el merge es idempotente. Sin esas filas el
+        archivo sigue su camino normal (verbatim si no se editó).
 
         Con ``enrich`` (por defecto) el config YA ESCRITO se post-procesa
         (`config_enrich`): activityParams de los tipos de actividad de los
@@ -1301,6 +645,11 @@ class Scenario:
                 f"el directorio {out_dir} no está vacío; use --overwrite")
         os.makedirs(out_dir, exist_ok=True)
         wanted = set(formats) if formats else None
+        # Las líneas/rutas/salidas nuevas viven solo en el GPKG de sesión: se
+        # fusionan en el árbol antes de decidir verbatim/reserialized. Si el
+        # formato no se exporta, no se toca el árbol (la entrada sería orphan).
+        if wanted is None or "transitSchedule" in wanted:
+            self._merge_session_transit(conn)
         entries = []
         for info in self.meta.files.values():
             if wanted and info.format not in wanted:
@@ -1341,21 +690,11 @@ class Scenario:
             "crs_confirmed": self.meta.crs_confirmed,
             "files": entries,
         }
-        # Normalize population times after export to fix PlanRouter "Undefined time"
-        # Only when enrich=True (R0 fidelity requires byte-identical when enrich=False)
-        if enrich:
-            pop_entry = next((e for e in entries if e.get("format") == "population"), None)
-            if pop_entry:
-                pop_path = os.path.join(out_dir, pop_entry["file"])
-                if os.path.exists(pop_path) and not pop_path.endswith((".gz", ".zst", ".bz2")):
-                    changed, norm_notes = _normalize_population_times(pop_path)
-                    if changed:
-                        # Update entry status if it was verbatim
-                        if pop_entry.get("status") == "verbatim":
-                            pop_entry["status"] = "reserialized"
-                            pop_entry.pop("sha256", None)
-                            pop_entry.pop("size", None)
-                            pop_entry["schema_version"] = pop_entry.get("schema_version")
+        # La población NO se toca aquí: un archivo no editado sale verbatim
+        # (bytes originales, aunque tenga tiempos 'undefined') y uno editado se
+        # re-serializa desde su árbol sin post-proceso implícito (R0/R2). La
+        # limpieza de tiempos es una utilidad EXPLÍCITA:
+        # `normalize_population_times(src, dst, config_path=...)`.
         if self.journal_report is not None:
             payload["journal"] = self.journal_report
         if enrich:
@@ -1370,6 +709,33 @@ class Scenario:
         return payload
 
     # ---------------------------------------------------------------- helpers
+
+    def _merge_session_transit(self, conn: sqlite3.Connection | None) -> bool:
+        """Vuelca al árbol las líneas/rutas/salidas NUEVAS del GPKG de sesión.
+
+        La fuente es ``conn`` (el GPKG que pasa el CLI/plugin) o, en su defecto,
+        ``self.conn`` (``load(..., out_gpkg=...)``). Sin conexión no hay tablas
+        que leer. Solo se añade lo que el árbol NO tiene por id: la línea/ruta/
+        salida original se conserva intacta y un segundo export no duplica nada
+        (idempotente). Si el escenario no trae ``transitSchedule`` no se crea un
+        documento nuevo: el editor necesita las paradas del schedule original
+        (`mk_stops` sale de él) y un schedule sin ``transitStops`` no describiría
+        la red. Devuelve True si insertó alguna entidad.
+        """
+        session = conn if conn is not None else self.conn
+        doc = self.docs.get("transitSchedule")
+        if session is None or not isinstance(doc, TransitScheduleDoc):
+            return False
+        lines, routes, departures = _session_transit_rows(session)
+        if not lines or not routes:
+            return False
+        if not _merge_transit_entities(doc, lines, routes, departures):
+            return False
+        doc.info.edited = True
+        info = self.meta.files.get(doc.info.name)
+        if info is not None:
+            info.edited = True
+        return True
 
     def _enrich_config(self, out_dir: str, entries: list[dict],
                        conn: sqlite3.Connection | None) -> list[str]:
@@ -1415,242 +781,6 @@ class Scenario:
             self.conn = None
 
 
-# entity_type del journal → formato del doc (replay)
-_JOURNAL_FORMATS = {
-    "link": "network", "node": "network", "person": "population",
-    "facility": "facilities", "transitLine": "transitSchedule",
-}
-
-
-#: Columnas mk_* de altas cuyo atributo XML cambia de nombre.
-_CREATE_ATTR_MAP = {"from_id": "from", "to_id": "to"}
-def _normalize_population_times(pop_path: str) -> tuple[bool, list[str]]:
-    """Normaliza tiempos 'undefined' en population.xml para que PlanRouter no falle.
-
-    Reemplaza 'undefined' en end_time, start_time, max_dur, dep_time, trav_time
-    con valores validos o elimina el atributo. Devuelve (cambio, notas).
-
-    Además, infiere tiempos faltantes para completar la cadena temporal:
-    - activity end_time = siguiente leg dep_time (si existe)
-    - activity max_dur = typicalDuration del config (si no hay end_time)
-    - leg trav_time = siguiente activity start_time - leg dep_time (si existe start_time)
-    - leg trav_time = default 00:10:00 (si no hay siguiente activity start_time)
-    - activity start_time = anterior leg dep_time + trav_time (si falta)
-    """
-    import xml.etree.ElementTree as ET
-    from datetime import datetime, timedelta
-    
-    tree = ET.parse(pop_path)
-    root = tree.getroot()
-    changed = False
-    notes = []
-
-    for person in root.findall("person"):
-        for plan in person.findall("plan"):
-            activities = list(plan.findall("activity"))
-            legs = list(plan.findall("leg"))
-
-            # First pass: remove 'undefined' values
-            for activity in activities:
-                for attr in ("end_time", "start_time", "max_dur"):
-                    val = activity.get(attr)
-                    if val == "undefined":
-                        activity.attrib.pop(attr, None)
-                        changed = True
-                        notes.append("person {}: activity {} {}='undefined' removido".format(
-                            person.get('id'), activity.get('type'), attr))
-
-            for leg in legs:
-                for attr in ("dep_time", "trav_time"):
-                    val = leg.get(attr)
-                    if val == "undefined":
-                        leg.attrib.pop(attr, None)
-                        changed = True
-                        notes.append("person {}: leg {} {}='undefined' removido".format(
-                            person.get('id'), leg.get('mode'), attr))
-
-            # Second pass: infer missing times
-            for i, activity in enumerate(activities):
-                # activity end_time = next leg dep_time
-                if i < len(legs):
-                    leg = legs[i]
-                    dep_time = leg.get("dep_time")
-                    if dep_time and not activity.get("end_time") and not activity.get("max_dur"):
-                        activity.attrib["end_time"] = dep_time
-                        changed = True
-                        notes.append("person {}: activity {} end_time inferido='{}' desde siguiente leg dep_time".format(
-                            person.get('id'), activity.get('type'), dep_time))
-                
-                # If still no end_time/max_dur, add typicalDuration from config
-                # ONLY if this activity has a next leg (not the last activity)
-                # For the last activity, PlanRouter can infer end-of-plan
-                if not activity.get("end_time") and not activity.get("max_dur"):
-                    # Only add max_dur if this activity has a next leg (i < len(legs))
-                    if i < len(legs):
-                        act_type = activity.get("type")
-                        if act_type == "home":
-                            activity.attrib["max_dur"] = "43200"
-                            changed = True
-                            notes.append("person {}: activity {} max_dur='43200' (typicalDuration home)".format(
-                                person.get('id'), act_type))
-                        elif act_type == "work":
-                            activity.attrib["max_dur"] = "28800"
-                            changed = True
-                            notes.append("person {}: activity {} max_dur='28800' (typicalDuration work)".format(
-                                person.get('id'), act_type))
-
-            # leg trav_time inference
-            for i, leg in enumerate(legs):
-                dep_time = leg.get("dep_time")
-                trav_time_set = False
-                
-                if i + 1 < len(activities):
-                    next_act = activities[i + 1]
-                    start_time = next_act.get("start_time")
-                    if start_time and dep_time and not leg.get("trav_time"):
-                        # Parse times and compute difference
-                        try:
-                            dep = datetime.strptime(dep_time, "%H:%M:%S")
-                            start = datetime.strptime(start_time, "%H:%M:%S")
-                            diff = start - dep
-                            if diff.total_seconds() > 0:
-                                trav = str(diff).split(".")[0]  # HH:MM:SS format
-                                leg.attrib["trav_time"] = trav
-                                changed = True
-                                trav_time_set = True
-                                notes.append("person {}: leg {} trav_time inferido='{}' (dep={}, next start={})".format(
-                                    person.get('id'), leg.get('mode'), trav, dep_time, start_time))
-                        except ValueError:
-                            pass
-                
-                # Default trav_time if still missing and dep_time exists
-                if dep_time and not leg.get("trav_time"):
-                    leg.attrib["trav_time"] = "00:10:00"
-                    changed = True
-                    notes.append("person {}: leg {} trav_time default='00:10:00' (no siguiente activity start_time o no se pudo inferir)".format(
-                        person.get('id'), leg.get('mode')))
-
-            # activity start_time inference (from previous leg)
-            for i, activity in enumerate(activities):
-                if i > 0 and i - 1 < len(legs):
-                    prev_leg = legs[i - 1]
-                    dep_time = prev_leg.get("dep_time")
-                    trav_time = prev_leg.get("trav_time")
-                    if dep_time and trav_time and not activity.get("start_time"):
-                        try:
-                            dep = datetime.strptime(dep_time, "%H:%M:%S")
-                            trav = datetime.strptime(trav_time, "%H:%M:%S") - datetime(1900, 1, 1)
-                            start = dep + trav
-                            start_str = start.strftime("%H:%M:%S")
-                            activity.attrib["start_time"] = start_str
-                            changed = True
-                            notes.append("person {}: activity {} start_time inferido='{}' (prev dep={} + trav={})".format(
-                                person.get('id'), activity.get('type'), start_str, dep_time, trav_time))
-                        except ValueError:
-                            pass
-
-    if changed:
-        # Preserve original DOCTYPE before rewriting
-        import re
-        original_doctype = None
-        with open(pop_path, 'r', encoding='utf-8') as f:
-            first_lines = ''.join([f.readline() for _ in range(3)])
-            match = re.search(r'<!DOCTYPE population SYSTEM "([^"]+)"', first_lines)
-            if match:
-                original_doctype = match.group(1)
-        
-        tree.write(pop_path, encoding="utf-8", xml_declaration=True)
-        
-        # Re-add DOCTYPE preserving original version
-        with open(pop_path, "r+", encoding="utf-8") as f:
-            content = f.read()
-            if not content.startswith("<?xml"):
-                pass
-            if "<!DOCTYPE" not in content:
-                lines = content.split("\n")
-                if lines[0].startswith("<?xml"):
-                    if original_doctype:
-                        doctype_line = f'<!DOCTYPE population SYSTEM "{original_doctype}">'
-                    else:
-                        doctype_line = '<!DOCTYPE population SYSTEM "http://www.matsim.org/files/dtd/population_v6.dtd">'
-                    lines.insert(1, doctype_line)
-                    f.seek(0)
-                    f.write("\n".join(lines))
-                    f.truncate()
-    return changed, notes
-
-def _float_ok(value) -> bool:
-    """¿El valor de una columna numérica opcional parsea a float?
-
-    ``None`` cuenta como ausente (la columna es opcional); una cadena vacía o
-    no numérica NO vale (``float("")``/``float("mucho")`` levantan).
-    """
-    if value is None:
-        return True
-    try:
-        float(str(value))
-    except (TypeError, ValueError):
-        return False
-    return True
-
-
-def _append_entity(container: MNode, tag: str, xml_attrs: dict[str, str]) -> MNode:
-    """Agrega un elemento nuevo al contenedor copiando la sangría del último hijo.
-
-    El export re-serializa el árbol: sin tail, la entidad nueva quedaría
-    pegada al elemento anterior y ensuciaría el diff del XML.
-    """
-    node = MNode(tag, xml_attrs)
-    for child in reversed(container.children):
-        if child.tail:
-            node.tail = child.tail
-            break
-    container.children.append(node)
-    return node
-
-
-def _ordered_attrs(base: dict[str, str], values: dict[str, str]) -> dict[str, str]:
-    """Attrs con el ORDEN de ``base`` y los VALORES de ``values``.
-
-    El journal serializa con ``sort_keys``, así que recrear un ``<link>``
-    borrado desde el dict del journal emitiría los atributos en orden
-    alfabético y el undo dejaría de ser byte-idéntico al XML original. Aquí el
-    orden lo aporta el nodo que se guardó al borrarlo y del journal solo se
-    toman los valores; las claves que no estaban en ``base`` se añaden al
-    final (altas con atributos extra).
-    """
-    ordered = {key: values[key] for key in base if key in values}
-    ordered.update({key: value for key, value in values.items()
-                    if key not in ordered})
-    return ordered
-
-
-def _restore_entity(stash, etype: str, xml_attrs: dict[str, str]) -> MNode:
-    """Nodo recreado en la posición/attrs guardados por un borrado.
-
-    ``stash`` viene de `Scenario._removed_entities`:
-    ``(contenedor, índice, MNode original)``. Se reinserta el mismo ``<link>``/
-    ``<node>`` donde estaba (con su ``tail``/``children``) y solo se cambian
-    los valores de sus atributos: recrearlo al final con los attrs ordenados
-    del journal rompería tanto el orden del XML como la identidad byte a byte
-    tras undo. Un ``índice`` fuera de rango (se borraron otros hermanos) cae
-    al final del contenedor.
-    """
-    container, index, old = stash
-    node = MNode(etype, _ordered_attrs(dict(old.attrs), xml_attrs),
-                 text=old.text, tail=old.tail)
-    node.children = list(old.children)
-    container.children.insert(min(index, len(container.children)), node)
-    return node
-
-
-def _find_param(module, name: str):
-    for p in module.find_all("param"):
-        if p.get("name") == name:
-            return p
-    return None
-
-
 def _original_bytes(path: str) -> bytes:
     """Contenido descomprimido del input (para detectar reserializados no-op)."""
     from .compress import open_binary
@@ -1670,9 +800,264 @@ def _same_document(data: bytes, original: bytes) -> bool:
     return original.startswith(data) and not original[len(data):].strip()
 
 
-class _null_ctx:
-    def __enter__(self):
-        return None
+# ------------------------------------------------------- export de transit
+#
+# Las líneas/rutas/salidas nuevas las escribe el editor del plugin en las
+# tablas ``mk_transit_*`` del GPKG de sesión (ver transit_actions). El export
+# las fusiona en el árbol del ``transitSchedule`` original justo antes de
+# serializarlo: la línea original no se toca y lo nuevo se añade con la
+# estructura que exige ``transitSchedule_v1/v2.dtd``
+# (transitLine → transitRoute → transportMode/routeProfile/route/departures).
+#
+# Qué tabla alimenta qué:
+#   mk_transit_lines.id/name/attrs_json  → <transitLine id name> (+ <attributes>)
+#   mk_transit_routes.line_id/id/mode    → <transitRoute id>, <transportMode>
+#   mk_transit_routes.attrs_json         → route_links → <route><link refId>
+#                                          route_profile → <routeProfile><stop>
+#   mk_departures.route_id/id/...        → <departures><departure>
+#
+# R0/R1/R2: el journal de red no cambia (las altas de transit NO son
+# undoables: su fuente es la tabla, no ``mk_journal``); el undo/redo y el
+# replay de link/node siguen intactos. El merge es idempotente: solo agrega
+# ids ausentes del árbol, así exportar dos veces no duplica.
 
-    def __exit__(self, *exc):
-        return False
+def _json_object(raw: Any) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _session_transit_rows(conn: sqlite3.Connection
+                          ) -> tuple[list[dict], list[dict], list[dict]]:
+    """Filas (lines, routes, departures) del GPKG, en orden de inserción.
+
+    Un GPKG sin tablas de transporte (escenario sin schedule) devuelve tres
+    listas vacías; cualquier otra lectura es SQLite puro, sin PyQGIS.
+    """
+    try:
+        lines = [{"id": row[0], "name": row[1], "attrs_json": row[2]}
+                 for row in conn.execute(
+                     "SELECT id, name, attrs_json FROM mk_transit_lines"
+                     " ORDER BY fid")]
+    except sqlite3.Error:
+        return [], [], []
+    try:
+        routes = [{"id": row[0], "line_id": row[1], "mode": row[2],
+                   "attrs_json": row[3]}
+                  for row in conn.execute(
+                      "SELECT id, line_id, mode, attrs_json"
+                      " FROM mk_transit_routes ORDER BY fid")]
+    except sqlite3.Error:
+        routes = []
+    try:
+        departures = [{"id": row[0], "route_id": row[1], "line_id": row[2],
+                       "departure_time": row[3], "attrs_json": row[4]}
+                      for row in conn.execute(
+                          "SELECT id, route_id, line_id, departure_time,"
+                          " attrs_json FROM mk_departures ORDER BY fid")]
+    except sqlite3.Error:
+        departures = []
+    return lines, routes, departures
+
+
+def _dedent(indent: str) -> str:
+    """Indentación de cierre de un nivel (``"\\n    "`` → ``"\\n  "``)."""
+    if indent.endswith("  ") and "\n" in indent:
+        return indent[:-2]
+    return "\n"
+
+
+def _inner_indent(indent: str) -> str:
+    """Indentación de los hijos de un elemento con esa indentación de cierre."""
+    if not indent.startswith("\n"):
+        return "\n  "
+    return indent + "  "
+
+
+def _append_child(parent: MNode, node: MNode, child_indent: str) -> None:
+    """Agrega ``node`` conservando la sangría del cierre de ``parent``.
+
+    Reutiliza el tail del último hijo como indentación de cierre y deja al
+    nuevo hijo la indentación de sus hermanos: el XML añadido queda alineado
+    con el original sin tocar su contenido (solo whitespace del último tail).
+    """
+    close = _dedent(child_indent)
+    if parent.children:
+        last = parent.children[-1]
+        if last.tail is not None:
+            close = last.tail
+            last.tail = child_indent
+    elif parent.text is None:
+        parent.text = child_indent
+    node.tail = close
+    parent.children.append(node)
+
+
+def _attributes_node(extra: dict, inner: str, close: str) -> MNode:
+    """``<attributes><attribute name="...">valor</attribute>…</attributes>``."""
+    holder = MNode("attributes", text=inner)
+    items = sorted(extra.items(), key=lambda item: str(item[0]))
+    for index, (name, value) in enumerate(items):
+        attribute = MNode("attribute", {"name": str(name)},
+                          text="" if value is None else str(value))
+        attribute.tail = close if index == len(items) - 1 else inner
+        holder.children.append(attribute)
+    return holder
+
+
+def _container_node(tag: str, children: list[MNode], inner: str,
+                    close: str) -> MNode:
+    """Contenedor (route/routeProfile/departures) con hijos ya construidos."""
+    node = MNode(tag)
+    if not children:
+        return node  # self-closing (<route/>): válido para el DTD
+    node.text = inner
+    for index, child in enumerate(children):
+        child.tail = close if index == len(children) - 1 else inner
+        node.children.append(child)
+    return node
+
+
+def _new_transit_line_node(row: dict) -> MNode:
+    attrs = {"id": str(row.get("id") or "")}
+    name = str(row.get("name") or "").strip()
+    if name:
+        attrs["name"] = name
+    # Los hijos se agregan con `_append_child(line, ..., "\n    ")`.
+    return MNode("transitLine", attrs, text="\n    ")
+
+
+def _new_transit_route_node(row: dict, departures: list[dict]) -> MNode:
+    node = MNode("transitRoute", {"id": str(row.get("id") or "")},
+                 text="\n      ")
+    attrs = _json_object(row.get("attrs_json"))
+    links = attrs.pop("route_links", None)
+    profile = attrs.pop("route_profile", None)
+    if attrs:
+        _append_child(node, _attributes_node(attrs, "\n        ", "\n      "),
+                      "\n      ")
+    mode = str(row.get("mode") or "").strip()
+    if mode:
+        _append_child(node, MNode("transportMode", text=mode), "\n      ")
+    stops = []
+    if isinstance(profile, list):
+        for entry in profile:
+            if not isinstance(entry, dict) or entry.get("refId") in (None, ""):
+                continue
+            stops.append(MNode("stop", {
+                "refId": str(entry["refId"]),
+                "departureOffset": str(entry.get("departureOffset") or "00:00:00"),
+            }))
+    if stops:
+        _append_child(node, _container_node("routeProfile", stops,
+                                            "\n        ", "\n      "),
+                      "\n      ")
+    link_nodes = []
+    if isinstance(links, list):
+        for link_id in links:
+            if link_id not in (None, ""):
+                link_nodes.append(MNode("link", {"refId": str(link_id)}))
+    _append_child(node, _container_node("route", link_nodes,
+                                        "\n        ", "\n      "),
+                  "\n      ")
+    departure_nodes = [_new_departure_node(dep) for dep in departures
+                       if str(dep.get("id") or "").strip()
+                       and str(dep.get("departure_time") or "").strip()]
+    if departure_nodes:
+        _append_child(node, _container_node("departures", departure_nodes,
+                                            "\n        ", "\n      "),
+                      "\n      ")
+    return node
+
+
+def _new_departure_node(row: dict) -> MNode:
+    attrs = {"id": str(row.get("id") or ""),
+             "departureTime": str(row.get("departure_time") or "")}
+    for key, value in sorted(_json_object(row.get("attrs_json")).items()):
+        if key in ("id", "departureTime") or value is None:
+            continue
+        attrs[str(key)] = str(value)
+    return MNode("departure", attrs)
+
+
+def _merge_transit_entities(doc: TransitScheduleDoc, lines: list[dict],
+                            routes: list[dict], departures: list[dict]) -> bool:
+    """Fusiona filas del GPKG en ``doc``; solo agrega ids ausentes."""
+    line_entities = {entity.id: entity for entity in doc.lines}
+    routes_by_line: dict[str, list[dict]] = {}
+    for row in routes:
+        line_id = str(row.get("line_id") or "")
+        if line_id and str(row.get("id") or ""):
+            routes_by_line.setdefault(line_id, []).append(row)
+    departures_by_route: dict[str, list[dict]] = {}
+    for row in departures:
+        route_id = str(row.get("route_id") or "")
+        if route_id:
+            departures_by_route.setdefault(route_id, []).append(row)
+
+    known_routes: dict[str, MNode] = {}
+    for entity in doc.lines:
+        for route_node in entity.node.find_all("transitRoute"):
+            known_routes[str(route_node.get("id") or "")] = route_node
+
+    changed = False
+
+    def append_route(line_node: MNode, row: dict) -> None:
+        nonlocal changed
+        route_id = str(row.get("id") or "")
+        route_node = _new_transit_route_node(
+            row, departures_by_route.get(route_id, []))
+        _append_child(line_node, route_node, line_node.text or "\n    ")
+        known_routes[route_id] = route_node
+        changed = True
+
+    for row in lines:
+        line_id = str(row.get("id") or "")
+        if not line_id:
+            continue
+        pending = [route for route in routes_by_line.get(line_id, [])
+                   if str(route.get("id") or "") not in known_routes]
+        entity = line_entities.get(line_id)
+        if entity is not None:
+            for route in pending:
+                append_route(entity.node, route)
+            continue
+        if not pending:
+            # Una línea sin transitRoute no describe servicio: no se inventa.
+            continue
+        line_node = _new_transit_line_node(row)
+        extra = _json_object(row.get("attrs_json"))
+        if extra:
+            _append_child(line_node,
+                          _attributes_node(extra, "\n      ", "\n    "),
+                          "\n    ")
+        _append_child(doc.root, line_node, doc.root.text or "\n  ")
+        entity = Entity(line_node, line_id)
+        doc.lines.append(entity)
+        line_entities[line_id] = entity
+        for route in pending:
+            append_route(line_node, route)
+
+    # Salidas NUEVAS de rutas que ya existían (ruta nueva ya las trae).
+    for route_id, route_node in known_routes.items():
+        holder = route_node.find("departures")
+        existing = ({str(dep.get("id") or "") for dep in holder.find_all("departure")}
+                    if holder is not None else set())
+        new_rows = [dep for dep in departures_by_route.get(route_id, [])
+                    if str(dep.get("id") or "").strip()
+                    and str(dep.get("id") or "") not in existing
+                    and str(dep.get("departure_time") or "").strip()]
+        if not new_rows:
+            continue
+        if holder is None:
+            holder = _container_node("departures", [], "", "")
+            _append_child(route_node, holder, route_node.text or "\n      ")
+        inner = holder.text or _inner_indent(route_node.text or "\n      ")
+        for dep_row in new_rows:
+            _append_child(holder, _new_departure_node(dep_row), inner)
+        changed = True
+
+    return changed
+

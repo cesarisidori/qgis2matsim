@@ -200,6 +200,35 @@ def insert_feature(conn: sqlite3.Connection, table: str, entity_id: str,
     conn.execute(f"INSERT OR IGNORE INTO {table} ({names}) VALUES ({placeholders})", vals)
 
 
+def insert_features(conn: sqlite3.Connection, table: str,
+                    rows: list[dict[str, Any]],
+                    geoms: list[bytes | None] | None = None) -> int:
+    """Inserta un lote con la misma semántica que `insert_feature` (OR IGNORE).
+
+    Las filas deben compartir columnas (las de la primera). ``geoms`` es la
+    secuencia paralela de geometrías cuando la tabla es espacial; un solo
+    ``executemany`` sustituye el INSERT por fila (sync de redes grandes).
+    Devuelve el número de filas enviadas.
+    """
+    if not rows:
+        return 0
+    cols = list(rows[0].keys())
+    if table in _SPATIAL_GEOM:
+        if geoms is None:
+            geoms = [None] * len(rows)
+        cols.append("geom")
+        payload = [tuple(row[c] for c in cols[:-1]) + (geom,)
+                   for row, geom in zip(rows, geoms)]
+    else:
+        payload = [tuple(row[c] for c in cols) for row in rows]
+    placeholders = ",".join("?" for _ in cols)
+    names = ",".join(cols)
+    conn.executemany(
+        f"INSERT OR IGNORE INTO {table} ({names}) VALUES ({placeholders})",
+        payload)
+    return len(payload)
+
+
 def register_spatial_layer(conn: sqlite3.Connection, table: str, srs_id: int) -> None:
     conn.execute(
         "INSERT OR REPLACE INTO gpkg_contents(table_name, data_type, identifier, srs_id)"

@@ -3,8 +3,9 @@
 Cubre:
 - Apertura del panel con feature válido
 - Cálculo correcto del GEH
-- Modificación de capacity y freespeed
-- Persistencia vía journal (integración con edit_logic)
+- Modificación de capacity, freespeed, permlanes y modes
+- Persistencia vía journal (buffer y «Aplicar y Registrar»)
+- Tabla horaria 24 h observado vs simulado desde linkstats.txt
 """
 
 import sys
@@ -277,7 +278,8 @@ def test_quick_adjust_panel_opens_for_resultados_layer(project, qgis_app):
     assert dock.spinFreespeed.value() == pytest.approx(50.0, abs=0.1)
     assert "km/h" in dock.spinFreespeed.suffix()
     assert "13.9" in dock.lblFreespeedSecondary.text()
-    assert dock.lblPermlanes.text() == "2"
+    assert dock.spinPermLanes.value() == 2.0
+    assert dock.editModes.text() == "car"
     assert dock.lblLinkType.text() == "primary"
 
 
@@ -498,7 +500,8 @@ def test_contexto_sin_campos_muestra_guion(project, qgis_app):
         QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
     dock.show_for_feature(results_layer, feature)
 
-    assert dock.lblPermlanes.text() == "—"
+    assert dock.spinPermLanes.value() == 0.0
+    assert not dock.spinPermLanes.isEnabled()
     assert dock.lblLinkType.text() == "—"
 
 
@@ -545,8 +548,11 @@ def test_panel_disabled_without_network_layer(project, qgis_app):
 
     # Acciones y spinboxes deben estar deshabilitados
     assert not dock.btnApply.isEnabled()
+    assert not dock.btnApplyAndRegister.isEnabled()
     assert not dock.spinCapacity.isEnabled()
     assert not dock.spinFreespeed.isEnabled()
+    assert not dock.spinPermLanes.isEnabled()
+    assert not dock.editModes.isEnabled()
 
 
 def test_quick_adjust_click_on_link(project, qgis_app):
@@ -756,6 +762,323 @@ def test_counts_hours_for_link_separa_horas_y_total_diario(project, qgis_app):
                                                   14736.0)
     assert counts_hours_for_link(layer, "l2") == ({3: 5.0}, None)
     assert counts_hours_for_link(layer, "l3") == ({}, None)
+
+
+def test_filtro_de_link_id_con_comilla_simple_es_valido(project, qgis_app):
+    """Un link_id con ``'`` no rompe ni inyecta el filtro del panel.
+
+    El panel interpola el id en expresiones QGIS; el literal debe escaparse
+    duplicando la comilla (``BW-0''1``) para que el parser lo lea como un
+    único valor y no como el cierre de cadena.
+    """
+    from qgis.core import (QgsExpression, QgsFeature, QgsFeatureRequest,
+                           QgsVectorLayer)
+
+    from qgis2matsim.panel_quick_adjust import _quoted
+
+    link_id = "BW-0'1"
+    assert _quoted(link_id) == "'BW-0''1'"
+
+    layer = QgsVectorLayer("None?field=link_id:string(20)", "quoted", "memory")
+    assert layer.isValid()
+    features = []
+    for value in (link_id, "BW-01"):
+        feature = QgsFeature(layer.fields())
+        feature.setAttribute("link_id", value)
+        features.append(feature)
+    layer.dataProvider().addFeatures(features)
+
+    expression = f'"link_id" = {_quoted(link_id)}'
+    assert not QgsExpression(expression).hasParserError()
+    found = [feature["link_id"] for feature in layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression(expression))]
+    assert found == [link_id]
+
+
+
+def test_aplicar_permlanes_y_modes_escribe_en_el_buffer(project, qgis_app):
+    """permlanes y modes se aplican con la misma mecánica que capacity."""
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    iface = _Iface()
+    results_layer = _memory_links_layer("Resultados")
+    project.addMapLayer(results_layer)
+    project.addMapLayer(_memory_calibration_layer())
+    network_layer = _session_network_layer()
+    project.addMapLayer(network_layer)
+
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(results_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(results_layer, feature)
+
+    dock.spinPermLanes.setValue(3.0)
+    dock.editModes.setText("car, truck")
+    dock._on_apply()
+
+    network_feat = next(network_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    assert network_feat["permlanes"] == pytest.approx(3.0)
+    # normalize_modes quita el espacio: MATSim separa con comas.
+    assert network_feat["modes"] == "car,truck"
+    assert network_layer.isEditable()  # sigue en el buffer, sin commit
+    assert "carriles 3" in dock.lblStatus.text()
+    assert "modos car,truck" in dock.lblStatus.text()
+
+
+def test_validacion_es_aviso_y_no_bloquea(project, qgis_app):
+    """Los valores dudosos se avisan pero se aplican igual (sin candado)."""
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    iface = _Iface()
+    results_layer = _memory_links_layer("Resultados")
+    project.addMapLayer(results_layer)
+    project.addMapLayer(_memory_calibration_layer())
+    network_layer = _session_network_layer()
+    project.addMapLayer(network_layer)
+
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(results_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(results_layer, feature)
+
+    dock.spinCapacity.setValue(0.0)
+    dock.spinPermLanes.setValue(0.0)
+    dock.editModes.setText("car truck")
+
+    assert not dock.lblValidation.isHidden()
+    assert "capacidad" in dock.lblValidation.text()
+    assert "permlanes" in dock.lblValidation.text()
+    assert "modes" in dock.lblValidation.text()
+    assert dock.btnApply.isEnabled()  # el aviso NO bloquea
+
+    dock._on_apply()
+    network_feat = next(network_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    assert network_feat["capacity"] == 0.0
+    assert network_feat["permlanes"] == 0.0
+    assert network_feat["modes"] == "car truck"
+
+
+def test_aplicar_y_registrar_sin_gpkg_aplica_el_buffer_y_avisa(project,
+                                                               qgis_app):
+    """Sin GeoPackage de sesión no se inventa journal: se avisa y se deja buffer."""
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    iface = _Iface()
+    results_layer = _memory_links_layer("Resultados")
+    project.addMapLayer(results_layer)
+    project.addMapLayer(_memory_calibration_layer())
+    network_layer = _session_network_layer()
+    project.addMapLayer(network_layer)
+
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(results_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(results_layer, feature)
+
+    dock.spinCapacity.setValue(2500.0)
+    dock._on_apply_and_register()
+
+    network_feat = next(network_layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    assert network_feat["capacity"] == 2500.0
+    assert network_layer.isEditable()
+    assert "sin registrar" in dock.lblStatus.text()
+    assert "Registrar ediciones de red" in dock.lblStatus.text()
+
+
+def test_aplicar_y_registrar_journaliza_y_confirma_la_capa(project, tmp_path,
+                                                           qgis_app):
+    """«Aplicar y Registrar» escribe journal + mk_links en un solo clic."""
+    import sqlite3
+
+    from qgis.core import QgsVectorLayer
+    from matsimkit import Scenario
+
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    fixtures = REPO / "tests" / "fixtures" / "scenario_min"
+    gpkg = tmp_path / "esc.gpkg"
+    Scenario.load(str(fixtures), out_gpkg=str(gpkg),
+                  crs="EPSG:2154").close()
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links", "MATSim links", "ogr")
+    assert layer.isValid()
+    project.addMapLayer(layer)
+
+    iface = _Iface(active_layer=layer)
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(layer, feature)
+
+    dock.spinCapacity.setValue(4200.0)
+    dock.spinPermLanes.setValue(2.0)
+    dock.editModes.setText("car,truck")
+    dock._on_apply_and_register()
+
+    assert "Aplicado y registrado" in dock.lblStatus.text()
+    assert not layer.isEditable()
+    committed = {item["id"]: item for item in layer.getFeatures()}
+    assert committed["l1"]["capacity"] == pytest.approx(4200.0)
+    assert committed["l1"]["permlanes"] == pytest.approx(2.0)
+    assert committed["l1"]["modes"] == "car,truck"
+
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        rows = conn.execute(
+            "SELECT entity_id, after_json FROM mk_journal ORDER BY gid"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert [row[0] for row in rows] == ["l1", "l1", "l1"]
+    assert any('"capacity": "4200"' in row[1] for row in rows)
+    assert any('"permlanes": "2"' in row[1] for row in rows)
+    assert any('"modes": "car,truck"' in row[1] for row in rows)
+
+
+def test_flujo_de_dos_pasos_y_luego_registrar(project, tmp_path, qgis_app):
+    """«Aplicar» y después «Aplicar y Registrar» journaliza lo pendiente."""
+    import sqlite3
+
+    from qgis.core import QgsVectorLayer
+    from matsimkit import Scenario
+
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    fixtures = REPO / "tests" / "fixtures" / "scenario_min"
+    gpkg = tmp_path / "esc.gpkg"
+    Scenario.load(str(fixtures), out_gpkg=str(gpkg),
+                  crs="EPSG:2154").close()
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links", "MATSim links", "ogr")
+    assert layer.isValid()
+    project.addMapLayer(layer)
+
+    iface = _Iface(active_layer=layer)
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(layer, feature)
+
+    dock.spinCapacity.setValue(2500.0)
+    dock._on_apply()
+    assert layer.isEditable()  # el flujo de dos pasos conserva el buffer
+    assert "Aplicado: capacidad 2500" in dock.lblStatus.text()
+
+    dock._on_apply_and_register()
+    assert "Registrado" in dock.lblStatus.text()
+    assert not layer.isEditable()
+    committed = {item["id"]: item for item in layer.getFeatures()}
+    assert committed["l1"]["capacity"] == pytest.approx(2500.0)
+
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        rows = conn.execute(
+            "SELECT entity_id, after_json FROM mk_journal").fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0][0] == "l1"
+    assert '"capacity": "2500"' in rows[0][1]
+
+
+def test_aplicar_y_registrar_no_confirma_cambios_de_otros_links(
+        project, tmp_path, qgis_app):
+    """El 1 paso no saca del buffer cambios ajenos sin pasar por el journal."""
+    import sqlite3
+
+    from qgis.core import QgsVectorLayer
+    from matsimkit import Scenario
+
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+
+    fixtures = REPO / "tests" / "fixtures" / "scenario_min"
+    gpkg = tmp_path / "esc.gpkg"
+    Scenario.load(str(fixtures), out_gpkg=str(gpkg),
+                  crs="EPSG:2154").close()
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links", "MATSim links", "ogr")
+    assert layer.isValid()
+    project.addMapLayer(layer)
+
+    # Cambio pendiente de OTRO link en el mismo buffer.
+    assert layer.startEditing()
+    index = layer.fields().indexFromName("capacity")
+    other_fid = next(item.id() for item in layer.getFeatures()
+                     if item["id"] == "l2")
+    assert layer.changeAttributeValue(other_fid, index, 999.0)
+
+    iface = _Iface(active_layer=layer)
+    dock = QuickAdjustmentPanel(iface)
+    feature = next(layer.getFeatures(
+        QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+    dock.show_for_feature(layer, feature)
+
+    dock.spinCapacity.setValue(2500.0)
+    dock._on_apply_and_register()
+
+    assert "sin registrar" in dock.lblStatus.text()
+    assert "1 link" in dock.lblStatus.text()
+    assert layer.isEditable()
+    pending = {item["id"]: item["capacity"] for item in layer.getFeatures()}
+    assert pending["l1"] == pytest.approx(2500.0)
+    assert pending["l2"] == pytest.approx(999.0)
+
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM mk_journal").fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 0
+
+
+def _hourly_linkstats_text(link_id="l1", base=100.0):
+    header = ["LINK"] + [f"HRS{hour}-{hour + 1}avg" for hour in range(24)]
+    row = [link_id] + [str(base + hour) for hour in range(24)]
+    return "\t".join(header) + "\n" + "\t".join(row) + "\n"
+
+
+def test_perfil_horario_24h_lee_linkstats_del_directorio_de_salida(
+        project, qgis_app, tmp_path):
+    """Con linkstats.txt en la salida, la tabla muestra las 24 h."""
+    from qgis.core import QgsSettings
+
+    from qgis2matsim.panel_quick_adjust import QuickAdjustmentPanel
+    from qgis2matsim.runner import KEY_RUN_OUTPUT
+
+    folder = tmp_path / "ITERS" / "it.2"
+    folder.mkdir(parents=True)
+    linkstats = folder / "2.linkstats.txt"
+    linkstats.write_text(_hourly_linkstats_text(), encoding="utf-8")
+
+    settings = QgsSettings()
+    settings.setValue(KEY_RUN_OUTPUT, str(tmp_path))
+    try:
+        iface = _Iface()
+        results_layer = _memory_links_layer("Resultados")
+        project.addMapLayer(results_layer)
+        project.addMapLayer(_memory_calibration_layer())
+        project.addMapLayer(_session_network_layer())
+        _counts_layer({1: 251.0, 12: 999.0})
+
+        dock = QuickAdjustmentPanel(iface)
+        feature = next(results_layer.getFeatures(
+            QgsFeatureRequest().setFilterExpression('"id" = \'l1\'')))
+        dock.show_for_feature(results_layer, feature)
+
+        assert not dock.grpHourly.isHidden()
+        assert dock.tblHourly.rowCount() == 24
+        # Hora 1: observado de «Conteos», simulado de linkstats.
+        assert dock.tblHourly.item(0, 0).text() == "1"
+        assert dock.tblHourly.item(0, 1).text() == "251"
+        assert dock.tblHourly.item(0, 2).text() == "100"
+        assert dock.tblHourly.item(0, 3).text() != "—"
+        # Hora 12: fila 11 (índice 0 = hora 1).
+        assert dock.tblHourly.item(11, 1).text() == "999"
+        assert dock.tblHourly.item(11, 2).text() == "111"
+        assert "2.linkstats.txt" in dock.lblHourlySource.text()
+        assert "peor GEH" in dock.lblHourlySource.text()
+    finally:
+        settings.remove(KEY_RUN_OUTPUT)
 
 
 if __name__ == "__main__":

@@ -157,13 +157,21 @@ def project(qgis_app):
     project.removeAllMapLayers()
 
 
-def _plugin(monkeypatch, settings, iface=None, counts_path=""):
-    from qgis2matsim import mainPlugin
+def _run_task_inline(task):
+    """Ejecuta el `QgsTask` en el hilo del test (sin event loop headless)."""
+    result = task.run()
+    task.finished(result)
 
-    monkeypatch.setattr(mainPlugin, "QgsSettings", lambda: settings)
+
+def _plugin(monkeypatch, settings, iface=None, counts_path=""):
+    from qgis2matsim import calibration_actions, mainPlugin
+
+    monkeypatch.setattr(calibration_actions, "QgsSettings", lambda: settings)
     _FileDialog.path = str(counts_path)
-    monkeypatch.setattr(mainPlugin, "QFileDialog", _FileDialog)
-    return mainPlugin.MatsimPlugin(iface or _Iface())
+    monkeypatch.setattr(calibration_actions, "QFileDialog", _FileDialog)
+    plugin = mainPlugin.MatsimPlugin(iface or _Iface())
+    plugin._submit_task = _run_task_inline
+    return plugin
 
 
 def _settings(output_dir, **extra):
@@ -243,6 +251,52 @@ def test_flujo_diario_completo(project, qgis_app, tmp_path, monkeypatch):
     plugin._restore_network_style()
     assert not isinstance(network.renderer(), QgsRuleBasedRenderer)
     assert iface.bar.calls[-1][0] == "success"
+
+
+def test_puntos_medios_de_la_capa_se_calculan_en_el_hilo_gui(
+        project, qgis_app, tmp_path, monkeypatch):
+    """B3: el worker NO puede leer la `QgsVectorLayer` (no es thread-safe).
+
+    `_load_counts` debe resolver `layer_midpoints` antes de crear la tarea y
+    pasar solo el dict plano `link_id -> (x, y)`. Se instrumenta la función
+    real para comprobar que ya se ejecutó al llegar al punto de envío y que
+    `work()` no la vuelve a invocar.
+    """
+    from qgis2matsim import calibration_actions
+
+    original = calibration_actions.layer_midpoints
+    calls = []
+
+    def counting(layer):
+        calls.append(layer.name())
+        return original(layer)
+
+    monkeypatch.setattr(calibration_actions, "layer_midpoints", counting)
+
+    counts_path = _write_counts(tmp_path / "counts.xml", {"l1": FULL_DAY})
+    output = tmp_path / "out"
+    output.mkdir()
+    _write_output_links(output / "output_links.csv", {"l1": 240})
+    network = _line_layer()
+    project.addMapLayer(network)
+    iface = _Iface(network)
+    plugin = _plugin(monkeypatch, _settings(output), iface, counts_path)
+
+    seen = {}
+
+    def submit(task):
+        # Con la tarea ya construida, la capa se leyó en el hilo del slot.
+        seen["antes"] = list(calls)
+        result = task.run()  # simula el worker
+        seen["despues"] = list(calls)
+        task.finished(result)
+
+    plugin._submit_task = submit
+    plugin._load_counts()
+
+    assert seen["antes"] == [network.name()]
+    assert seen["despues"] == seen["antes"]  # el worker no tocó la capa
+    assert project.mapLayersByName("Conteos")  # el flujo sigue completo
 
 
 def test_cargar_conteos_sin_capa_usa_red_xml(project, qgis_app, tmp_path,
@@ -332,7 +386,7 @@ def test_join_sin_coincidencias_es_error(project, qgis_app, tmp_path,
     La verificación real del join se cubre en `test_counts_layers.py`; aquí se
     comprueba el mensaje accionable del slot con un join que falla.
     """
-    from qgis2matsim import mainPlugin
+    from qgis2matsim import calibration_actions
 
     counts_path = _write_counts(tmp_path / "counts.xml", {"l1": FULL_DAY})
     output = tmp_path / "out"
@@ -342,7 +396,7 @@ def test_join_sin_coincidencias_es_error(project, qgis_app, tmp_path,
     project.addMapLayer(network)
     iface = _Iface(network)
     plugin = _plugin(monkeypatch, _settings(output), iface, counts_path)
-    monkeypatch.setattr(mainPlugin, "join_geh_layer",
+    monkeypatch.setattr(calibration_actions, "join_geh_layer",
                         lambda *args, **kwargs: False)
 
     plugin._load_counts()

@@ -167,6 +167,16 @@
        </widget>
       </item>
       <item>
+       <widget class="QPushButton" name="simwrapperButton">
+        <property name="toolTip">
+         <string>Genera los YAML de SimWrapper, sirve la carpeta solo en 127.0.0.1 y abre el visor en el navegador (la URL base se configura en QGIS2MATSim/simwrapperUrl).</string>
+        </property>
+        <property name="text">
+         <string>Abrir en SimWrapper</string>
+        </property>
+       </widget>
+      </item>
+      <item>
        <spacer name="actionsSpacer">
         <property name="orientation">
          <enum>Qt::Horizontal</enum>

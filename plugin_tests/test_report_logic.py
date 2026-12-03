@@ -156,3 +156,75 @@ def test_formatos_de_numeros():
     assert report_logic._fmt_volume(123.4) == "123.4"
     assert report_logic._fmt_geh(None) == "—"
     assert report_logic._fmt_geh(8.51) == "8.5"
+
+
+# ------------------------------------------------- métricas y dispersión
+
+
+def test_metricas_ajuste_perfecto():
+    metrics = report_logic.calibration_metrics(
+        [(100.0, 100.0), (250.0, 250.0)])
+    assert metrics["count"] == 2
+    assert metrics["r2"] == 1.0
+    assert metrics["rmse"] == 0.0
+    assert metrics["rmse_pct"] == 0.0
+
+
+def test_metricas_observado_constante():
+    perfecto = report_logic.calibration_metrics([(100.0, 100.0),
+                                                 (100.0, 100.0)])
+    assert perfecto["r2"] == 1.0
+    disperso = report_logic.calibration_metrics([(100.0, 90.0),
+                                                 (100.0, 110.0)])
+    assert disperso["r2"] is None          # SST = 0: R² indefinido
+    assert round(disperso["rmse_pct"], 6) == 10.0
+    sin_media = report_logic.calibration_metrics([(0.0, 0.0), (0.0, 0.0)])
+    assert sin_media["rmse_pct"] is None   # media observada nula
+
+
+def test_metricas_con_escalado():
+    metrics = report_logic.calibration_metrics([(100.0, 50.0),
+                                                (200.0, 100.0)])
+    assert metrics["r2"] == -1.5           # 1 − 12500/5000
+    assert round(metrics["rmse_pct"], 1) == 52.7
+
+
+def test_metricas_sin_pares_no_definen_nada():
+    metrics = report_logic.calibration_metrics([])
+    assert metrics["count"] == 0
+    for key in ("r2", "rmse", "rmse_pct", "mean_observed"):
+        assert metrics[key] is None
+
+
+def test_svg_scatter_tiene_ejes_diagonal_y_un_punto_por_par():
+    svg = report_logic._svg_scatter([(100.0, 120.0), (400.0, 380.0)])
+    assert svg.startswith("<svg") and svg.endswith("</svg>")
+    assert svg.count("<circle") == 2
+    assert 'stroke-dasharray="6 4"' in svg          # diagonal ideal
+    assert "y = x (ideal)" in svg
+    assert ">Observado (volumen diario)<" in svg     # eje etiquetado
+    assert ">Modelado<" in svg
+    assert 'role="img"' in svg and "aria-label" in svg
+
+
+def test_svg_scatter_sin_pares_avisa():
+    assert "no hay dispersión" in report_logic._svg_scatter([])
+
+
+def test_html_incluye_dispersion_metricas_y_un_punto_por_link():
+    results = [_result("a", 100.0, 100.0, 0.0),
+               _result("b", 300.0, 300.0, 0.0)]
+    html = _build(results)
+    section = html.split("Dispersión observado vs modelado</h2>")[1]
+    section = section.split("<h2>")[0]
+    assert "R²</strong> = 1.000" in section
+    assert "%RMSE</strong> = 0.0" in section
+    assert "pares comparables: 2." in section
+    assert section.count("<circle") == 2
+
+
+def test_dispersion_solo_usa_links_con_geh_diario():
+    section = _build().split("Dispersión observado vs modelado</h2>")[1]
+    section = section.split("<h2>")[0]
+    assert section.count("<circle") == 4   # link 4 (sin volumen) queda fuera
+    assert "pares comparables: 4." in section

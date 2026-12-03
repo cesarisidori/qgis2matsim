@@ -212,3 +212,16 @@ def test_node_create_rows_rechaza_x_y_ausentes_o_invalidas():
     fields = {(r["fid"], r["field"]) for r in rejected}
     assert (1, "x") in fields and (2, "x") in fields
     assert all(r["reason"] for r in rejected)
+
+
+# ------------------------------------------------------- bajas (F5.4)
+
+
+def test_node_delete_rows_prepara_ids_para_delete_node():
+    """Las bajas de nodos viajan como ``str`` (``Scenario.delete_node``)."""
+    entries, rejected = edit_logic.node_delete_rows({7: "n4", 8: 42, 9: None})
+
+    assert entries == [{"fid": 7, "node_id": "n4"},
+                       {"fid": 8, "node_id": "42"}]
+    assert [r["fid"] for r in rejected] == [9]
+    assert "id del nodo" in rejected[0]["reason"]

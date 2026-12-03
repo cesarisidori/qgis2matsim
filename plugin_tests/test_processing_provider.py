@@ -37,13 +37,14 @@ def provider(qgis_app):
     reg.removeProvider(prov)
 
 
-def test_proveedor_registra_tres_algoritmos(provider):
+def test_proveedor_registra_cuatro_algoritmos(provider):
     from qgis.core import QgsApplication
 
     reg = QgsApplication.processingRegistry()
     for alg_id in ("qgis2matsim:import_scenario",
                    "qgis2matsim:export_scenario",
-                   "qgis2matsim:validate_scenario"):
+                   "qgis2matsim:validate_scenario",
+                   "qgis2matsim:compare_scenarios"):
         assert reg.algorithmById(alg_id) is not None, alg_id
     assert provider.id() == "qgis2matsim"
 

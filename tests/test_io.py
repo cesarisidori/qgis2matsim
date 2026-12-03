@@ -26,7 +26,7 @@ def test_r1_network_editado_y_releido(tmp_path, fx):
     payload = sc.export(str(out))
     statuses = {e["file"]: e["status"] for e in payload["files"]}
     assert statuses["network.xml"] == "reserialized"
-    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
+    assert statuses["population.xml"] == "verbatim"  # R0: no se normaliza implícitamente
 
     # releer: mismo modelo + cambios
     sc2 = Scenario.load(str(out), crs="EPSG:2154")

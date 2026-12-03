@@ -19,7 +19,7 @@ Reglas del corte (acordadas en BACKLOG F5.4):
 """
 from __future__ import annotations
 
-from qgis.core import QgsGeometry, QgsPointXY
+from qgis.core import QgsFeatureRequest, QgsGeometry, QgsPointXY, QgsRectangle
 
 from .edit_logic import next_numeric_id
 
@@ -27,23 +27,37 @@ from .edit_logic import next_numeric_id
 CLICK_TOLERANCE_PIXELS = 12.0
 
 
+def _search_rect(point: QgsPointXY, tolerance: float) -> QgsRectangle:
+    """Cuadrado de ``tolerance`` alrededor del punto (unidades de la capa)."""
+    return QgsRectangle(point.x() - tolerance, point.y() - tolerance,
+                        point.x() + tolerance, point.y() + tolerance)
+
+
 def nearest_link(links_layer, point: QgsPointXY, tolerance: float):
     """Link más cercano a ``point`` dentro de ``tolerance`` → ``(fid, feature)``.
 
-    ``None`` si ningún trazado cae dentro del radio. Itera la capa (redes de
-    edición son pequeñas/medianas; no se construye índice para un clic).
+    ``None`` si ningún trazado cae dentro del radio. El ``setFilterRect``
+    delega la preselección en el ÍNDICE ESPACIAL que el proveedor mantiene
+    (``QgsSpatialIndex`` en memoria/OGR): un clic toca solo los links cuyo
+    bbox cae en el cuadrado, no los N de la capa. La distancia exacta a la
+    GEOMETRÍA decide el ganador, así que el resultado es idéntico al barrido
+    lineal; los empates se rompen por fid ascendente (el orden del barrido).
     """
+    if tolerance < 0:
+        return None
     point_geom = QgsGeometry.fromPointXY(point)
+    request = QgsFeatureRequest().setFilterRect(_search_rect(point, tolerance))
     best = None
-    best_distance = None
-    for feature in links_layer.getFeatures():
+    best_key = None
+    for feature in links_layer.getFeatures(request):
         geom = feature.geometry()
         if geom is None or geom.isEmpty():
             continue
         distance = point_geom.distance(geom)
-        if distance <= tolerance and (best_distance is None
-                                      or distance < best_distance):
-            best, best_distance = feature, distance
+        if distance <= tolerance:
+            key = (distance, feature.id())
+            if best_key is None or key < best_key:
+                best, best_key = feature, key
     return None if best is None else (best.id(), best)
 
 
@@ -80,20 +94,26 @@ def _nearest_node_id(nodes_layer, point: QgsPointXY, tolerance: float) -> str | 
 
     Misma tolerancia de 1 m que usa el autollenado de extremos
     (`layers._meter_tolerance`): si el corte cae sobre un nodo ya modelado se
-    reusa en vez de crear un gemelo.
+    reusa en vez de crear un gemelo. El ``setFilterRect`` usa el índice
+    espacial del proveedor (no se recorre la capa entera) y la distancia
+    exacta + fid ascendente conservan el resultado del barrido lineal.
     """
+    if tolerance < 0:
+        return None
     point_geom = QgsGeometry.fromPointXY(point)
-    best_id = None
-    best_distance = None
-    for feature in nodes_layer.getFeatures():
+    request = QgsFeatureRequest().setFilterRect(_search_rect(point, tolerance))
+    best = None
+    best_key = None
+    for feature in nodes_layer.getFeatures(request):
         geom = feature.geometry()
         if geom is None or geom.isEmpty():
             continue
         distance = point_geom.distance(geom)
-        if distance <= tolerance and (best_distance is None
-                                      or distance < best_distance):
-            best_id, best_distance = feature["id"], distance
-    return None if best_id is None else str(best_id)
+        if distance <= tolerance:
+            key = (distance, feature.id())
+            if best_key is None or key < best_key:
+                best, best_key = feature, key
+    return None if best is None else str(best["id"])
 
 
 def split_plan(links_layer, nodes_layer, link_feature,

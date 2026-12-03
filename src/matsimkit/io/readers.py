@@ -20,6 +20,33 @@ def _attrs_json(extra: dict[str, str]) -> str:
     return json.dumps(extra, ensure_ascii=False, sort_keys=True) if extra else "{}"
 
 
+def _holder_attrs(holder) -> dict[str, str]:
+    """``{name: valor}`` de un elemento ``<attributes>`` ya localizado.
+
+    MATSim escribe el valor como TEXTO del ``<attribute>``; algunos writers
+    usan ``value``. Un valor ausente queda como cadena vacía para que el JSON
+    conserve la clave. ``_attrs_json`` ordena las claves: el resultado es
+    determinista.
+    """
+    if holder is None:
+        return {}
+    values: dict[str, str] = {}
+    for attribute in holder.find_all("attribute"):
+        name = attribute.get("name")
+        if not name:
+            continue
+        text = attribute.text
+        values[name] = text if text is not None else (attribute.get("value") or "")
+    return values
+
+
+def _element_attrs(node) -> dict[str, str]:
+    """Atributos propios de una entidad: su hijo ``<attributes>`` (o ``{}``)."""
+    if node is None:
+        return {}
+    return _holder_attrs(node.find("attributes"))
+
+
 def _coord(value) -> float:
     """Coordenada numérica; ausente, vacía o inválida ⇒ NaN.
 
@@ -40,11 +67,18 @@ def _bbox(roi: tuple[float, float, float, float] | None, x: float, y: float) -> 
 
 
 def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
-    """yield ("node", row) y ("link", row)."""
+    """yield ("node", row) y ("link", row).
+
+    El ``<attributes>`` de la raíz ``<network>`` (metadatos de toda la red) no
+    tiene fila propia: se adjunta a nodos y links, que lo heredan salvo que la
+    entidad traiga su propio ``<attributes>``.
+    """
+    network_attrs = _holder_attrs(doc.attributes_elem)
     for eid, ent in doc.nodes.items():
         n = ent.node
         x, y = _coord(n.get("x")), _coord(n.get("y"))
-        yield "node", {"id": eid, "x": x, "y": y, "attrs_json": _attrs_json({})}
+        yield "node", {"id": eid, "x": x, "y": y,
+                       "attrs_json": _attrs_json(_element_attrs(n) or network_attrs)}
     for eid, ent in doc.links.items():
         l = ent.node
         length = _coord(l.get("length"))
@@ -60,7 +94,7 @@ def network_rows(doc: NetworkDoc) -> Iterator[tuple[str, list[dict]]]:
             "capacity": capacity,
             "permlanes": permlanes,
             "modes": l.get("modes") or "",
-            "attrs_json": _attrs_json({}),
+            "attrs_json": _attrs_json(_element_attrs(l) or network_attrs),
         }
 
 
@@ -68,7 +102,8 @@ def facilities_rows(doc: FacilitiesDoc) -> Iterator[tuple[str, dict]]:
     for ent in doc.facilities:
         f = ent.node
         x, y = _coord(f.get("x")), _coord(f.get("y"))
-        yield "facility", {"id": ent.id, "x": x, "y": y, "attrs_json": _attrs_json({})}
+        yield "facility", {"id": ent.id, "x": x, "y": y,
+                           "attrs_json": _attrs_json(_element_attrs(f))}
         link_id = f.get("linkId")
         if link_id:
             yield "facility_link", {"facility_id": ent.id, "link_id": link_id}
@@ -78,17 +113,24 @@ def transit_rows(doc: TransitScheduleDoc) -> Iterator[tuple[str, dict]]:
     for eid, ent in doc.stops.items():
         s = ent.node
         x, y = _coord(s.get("x")), _coord(s.get("y"))
+        # `linkRefId` es un ATRIBUTO XML (no va en <attributes>) y sin él el
+        # editor de transporte del plugin no puede enrutar entre paradas: se
+        # materializa junto a los attrs del holder para no perderlo en el GPKG.
+        stop_attrs = _element_attrs(s)
+        link_ref = s.get("linkRefId")
+        if link_ref:
+            stop_attrs.setdefault("linkRefId", link_ref)
         yield "stop", {"id": eid, "x": x, "y": y, "name": s.get("name") or "",
-                       "attrs_json": _attrs_json({})}
+                       "attrs_json": _attrs_json(stop_attrs)}
     for line in doc.lines:
         yield "transit_line", {"id": line.id, "name": line.node.get("name") or "",
-                               "attrs_json": _attrs_json({})}
+                               "attrs_json": _attrs_json(_element_attrs(line.node))}
         for rnode in line.node.find_all("transitRoute"):
             rid = rnode.get("id", "")
             yield "transit_route", {
                 "id": rid, "line_id": line.id,
                 "mode": _route_mode(rnode) or "",
-                "attrs_json": _attrs_json({}),
+                "attrs_json": _attrs_json(_element_attrs(rnode)),
             }
             dep = rnode.find("departures")
             if dep is not None:
@@ -96,7 +138,7 @@ def transit_rows(doc: TransitScheduleDoc) -> Iterator[tuple[str, dict]]:
                     yield "departure", {
                         "id": d.get("id", ""), "route_id": rid, "line_id": line.id,
                         "departure_time": d.get("departureTime") or "",
-                        "attrs_json": _attrs_json({}),
+                        "attrs_json": _attrs_json(_element_attrs(d)),
                     }
 
 

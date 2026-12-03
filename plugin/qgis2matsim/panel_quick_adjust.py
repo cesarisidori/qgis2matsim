@@ -1,126 +1,61 @@
-"""Panel de Ajuste Rápido de Link (F5.x).
+"""Panel de Ajuste Rápido de Link (F5.x, v2 del Hito 3.2).
 
-Panel lateral (QDockWidget) que se abre al hacer clic en un link de la capa
-"Resultados" o en la tabla de calibración. Muestra:
-- Volumen Observado (del CSV de conteos)
-- Volumen Simulado (del vol_car de la capa)
-- GEH calculado
-- Capacidad y velocidad actuales del link, editables con spinboxes
-- Contexto de solo lectura: carriles (permlanes) y tipo (type)
+El dock permite ajustar ``capacity``, ``freespeed``, ``permlanes`` y ``modes``
+del link seleccionado en «Resultados»/«Calibración GEH» contra la red de
+sesión (``mk_links``). La partición del Hito 3.2 deja este módulo como
+orquestación y pintado:
 
-La velocidad se edita en km/h por defecto (la unidad que usa el modelador) y
-hay un toggle para editarla en m/s, la unidad de MATSim; al aplicar se guarda
-SIEMPRE en m/s. Un botón «Aplicar cambios» escribe capacidad y velocidad en la
-capa de red (mk_links del GPKG de sesión) y luego, al ejecutar "Registrar
-ediciones de red", en el journal.
+- ``quick_adjust_logic`` — lógica pura: escape ``_quoted``, unidades, avisos y
+  registro atómico del link en el journal con ``Scenario.edit_session``.
+- ``quick_adjust_data`` — lectura de capas QGIS (link, red, calibración,
+  conteos horarios, zoom).
+- ``quick_adjust_edits`` — mixin de aplicación/registro (buffer + journal).
+- ``linkstats_logic`` — perfil horario 24 h observado vs simulado leído de
+  ``linkstats.txt`` (o eventos pequeños) con la lectura de matsimkit.
+
+Se conserva el flujo de dos pasos («Aplicar cambios» deja el buffer de QGIS
+sin confirmar; «Registrar ediciones de red» del plugin journaliza) y se añade
+«Aplicar y Registrar (1 paso)», que journaliza el link y confirma la capa solo
+cuando no hay otros cambios pendientes. La validación es un AVISO visible, no
+un candado: los valores se aplican igual y MATSim/la validación deciden.
 """
 
 import os
-import re
 
-from qgis.core import (
-    Qgis,
-    QgsExpression,
-    QgsExpressionContext,
-    QgsExpressionContextUtils,
-    QgsFeature,
-    QgsFeatureRequest,
-    QgsGeometry,
-    QgsMessageLog,
-    QgsProject,
-    QgsSettings,
-    QgsVectorLayer,
-)
+from qgis.core import (Qgis, QgsMessageLog, QgsProject, QgsSettings,
+                       QgsVectorLayer)
 from qgis.PyQt import uic
-from qgis.PyQt.QtCore import Qt, QTimer
-from qgis.PyQt.QtWidgets import QDockWidget
+from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtWidgets import QDockWidget, QTableWidgetItem
 
-from .counts_layers import (COUNTS_LAYER_NAME, GEH_LAYER_NAME, GEH_GOOD,
-                            GEH_ACCEPTABLE, counts_hours_for_link,
-                            is_network_layer, network_id_field)
-from .edit_logic import session_table
+from . import linkstats_logic
+from . import quick_adjust_data as layer_data
+from . import quick_adjust_logic as logic
+from .counts_layers import GEH_ACCEPTABLE, GEH_GOOD
+from .edit_logic import layer_gpkg_path
+from .quick_adjust_logic import (  # re-export de la API histórica del panel
+    HOURLY_GEH_HINT, KMH_PER_MS, MAX_CAPACITY, MAX_PERMLANES, SPEED_UNIT_KMH,
+    SPEED_UNIT_MS, VOLUME_UNIT_DAILY, VOLUME_UNIT_HOURLY, _quoted,
+    calculate_geh, hourly_volume_fields, kmh_to_ms, ms_to_kmh, speed_in_unit,
+    speed_to_layer)
+from .quick_adjust_edits import QuickAdjustEdits
+from .runner import KEY_RUN_OUTPUT
+
 LOG_TAG = "QGIS2MATSim"
 
-#: Factor de conversión entre km/h (UI) y m/s (freespeed de MATSim).
-KMH_PER_MS = 3.6
-
-#: Unidades del control de velocidad; la capa SIEMPRE guarda m/s.
-SPEED_UNIT_KMH = "km/h"
-SPEED_UNIT_MS = "m/s"
-
-#: Rango de edición de la velocidad en km/h (la unidad por defecto).
-MAX_SPEED_KMH = 200.0
-
-#: Rango de edición de la capacidad.
-MAX_CAPACITY = 100000.0
-
-#: Unidades de los volúmenes: ambos totales son diarios en el modo diario;
-#: una hora de la capa «Conteos» es un volumen por hora.
-VOLUME_UNIT_DAILY = "veh/día"
-VOLUME_UNIT_HOURLY = "veh/h"
-
-#: Aviso del modo horario cuando el simulado disponible es diario.
-HOURLY_GEH_HINT = (
-    "comparación hora-vs-día no válida; usa «Ver Calibración» con "
-    "linkstats.txt para GEH por hora")
-
-#: Campos de volumen simulado POR HORA (p. ej. ``vol_12``, ``volumen_12``).
-_HOURLY_VOLUME_FIELD = re.compile(
-    r"^(?:vol|volumen|vol_car|volume)[_ ]?(\d{1,2})$", re.IGNORECASE)
-
-
-def hourly_volume_fields(fields) -> dict[int, str]:
-    """``{hora: campo}`` de los campos de volumen simulado horario de la capa.
-
-    Reconoce ``vol_1``..``vol_24`` (también ``volumen_12``/``vol_car_12``).
-    No adivina otros nombres: las capas del plugin traen ``vol_car`` DIARIO y
-    solo estos campos explícitos cuentan como simulado por hora.
-    """
-    names = fields.names() if hasattr(fields, "names") else list(fields)
-    found: dict[int, str] = {}
-    for name in names:
-        match = _HOURLY_VOLUME_FIELD.match(name)
-        if not match:
-            continue
-        hour = int(match.group(1))
-        if 1 <= hour <= 24:
-            found.setdefault(hour, name)
-    return found
-
-
-def kmh_to_ms(value: float) -> float:
-    """Velocidad de la UI (km/h) → m/s, la unidad de MATSim."""
-    return float(value) / KMH_PER_MS
-
-
-def ms_to_kmh(value: float) -> float:
-    """Velocidad de MATSim (m/s) → km/h, la unidad por defecto de la UI."""
-    return float(value) * KMH_PER_MS
-
-
-def speed_to_layer(value: float, unit: str) -> float:
-    """Valor del control en ``unit`` → m/s para la capa de red."""
-    return kmh_to_ms(value) if unit == SPEED_UNIT_KMH else float(value)
-
-
-def speed_in_unit(value_ms: float, unit: str) -> float:
-    """Valor de la capa (m/s) → ``unit`` para mostrarlo en el control."""
-    return ms_to_kmh(value_ms) if unit == SPEED_UNIT_KMH else float(value_ms)
-
+#: Claves QgsSettings para el panel
+KEY_QUICK_ADJUST_LAST_LINK = "QGIS2MATSim/quick_adjust/last_link_id"
+KEY_QUICK_ADJUST_LAST_LAYER = "QGIS2MATSim/quick_adjust/last_layer_name"
 
 FORM_CLASS, _ = uic.loadUiType(
     os.path.join(os.path.dirname(__file__), "panel_quick_adjust.ui"))
 
-# Claves QgsSettings para el panel
-KEY_QUICK_ADJUST_LAST_LINK = "QGIS2MATSim/quick_adjust/last_link_id"
-KEY_QUICK_ADJUST_LAST_LAYER = "QGIS2MATSim/quick_adjust/last_layer_name"
-
-# Nombres de capas que pueden activar el panel
-RESULTS_LAYER_NAME = "Resultados"
-CALIBRATION_LAYER_NAME = GEH_LAYER_NAME
+#: Columnas de la tabla horaria: (título, alineación).
+HOURLY_HEADERS = ("Hora", "Observado", "Simulado", "GEH")
 
 
-class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
+class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
     """Panel de ajuste rápido para links de la red de resultados."""
 
     def __init__(self, iface, parent=None):
@@ -135,6 +70,7 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._current_link_id = None
         self._network_layer = None
         self._network_id_field = None
+        self._network_fid = None
         self._is_session_layer = False
 
         # Estado del control de velocidad (la capa guarda m/s).
@@ -153,12 +89,37 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._geh_max_hora = None
         self._status_base = ""
 
+        # Perfil horario de linkstats (tabla del dock).
+        self._linkstats_hourly = {}
+        self._linkstats_path = ""
+        self._hourly_kind = ""
+        self._hourly_note = ""
+        self._hourly_cache = {}
+
+        # Valores leídos de la red (para aplicar solo lo que cambió).
+        self._stored_values = {}
+        self._has_permlanes = False
+        self._has_modes = False
+
+        # Tabla horaria: QTableWidget (sin Qt Charts, que añadiría dependencia).
+        self.tblHourly.setColumnCount(len(HOURLY_HEADERS))
+        self.tblHourly.setHorizontalHeaderLabels(list(HOURLY_HEADERS))
+        self.tblHourly.horizontalHeader().setStretchLastSection(True)
+        self.tblHourly.verticalHeader().setVisible(False)
+        self.tblHourly.setMaximumHeight(220)
+        self.grpHourly.setVisible(False)
+
         # Conectar botones y controles
         self.btnApply.clicked.connect(self._on_apply)
+        self.btnApplyAndRegister.clicked.connect(self._on_apply_and_register)
         self.btnZoomToLink.clicked.connect(self._on_zoom_to_link)
         self.chkFreespeedMs.toggled.connect(self._on_speed_unit_toggled)
         self.spinFreespeed.valueChanged.connect(self._update_speed_secondary)
         self.spinCapacity.setMaximum(MAX_CAPACITY)
+        self.spinCapacity.valueChanged.connect(self._refresh_validation)
+        self.spinPermLanes.setMaximum(MAX_PERMLANES)
+        self.spinPermLanes.valueChanged.connect(self._refresh_validation)
+        self.editModes.textChanged.connect(self._refresh_validation)
         self.chkModoHorario.toggled.connect(self._on_hourly_mode_toggled)
         self.spinHora.valueChanged.connect(self._on_hour_changed)
 
@@ -167,7 +128,7 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
 
     # -------------------------------------------------------------------- API pública
 
-    def show_for_feature(self, layer: QgsVectorLayer, feature: QgsFeature):
+    def show_for_feature(self, layer: QgsVectorLayer, feature):
         """Muestra el panel con los datos del feature indicado."""
         if not layer or not feature:
             self._clear_panel()
@@ -176,8 +137,7 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._current_layer = layer
         self._current_feature = feature
 
-        # Identificar el link_id
-        link_id = self._get_link_id_from_feature(layer, feature)
+        link_id = layer_data.link_id_from_feature(layer, feature)
         if not link_id:
             self._show_status("El feature no tiene un link_id válido")
             self._clear_panel()
@@ -185,27 +145,25 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
 
         self._current_link_id = link_id
 
-        # Buscar la capa de red (mk_links del GPKG de sesión)
-        self._network_layer, self._network_id_field = self._find_network_layer()
+        self._network_layer, self._network_id_field = \
+            layer_data.find_network_layer(self.iface, QgsProject.instance())
         self._is_session_layer = (
             self._network_layer is not None and
-            session_table(self._network_layer.source()) == "mk_links"
-        )
+            layer_gpkg_path(self._network_layer.source()) is not None)
 
+        self._has_permlanes = False
+        self._has_modes = False
         if not self._network_layer:
             self._show_status("No se encontró la capa de red de sesión (mk_links)")
             self._disable_actions()
         else:
             self._enable_actions()
 
-        # Cargar datos y actualizar UI
         self._load_and_display_data(link_id)
 
-        # Guardar último link visitado
         self._settings.setValue(KEY_QUICK_ADJUST_LAST_LINK, link_id)
         self._settings.setValue(KEY_QUICK_ADJUST_LAST_LAYER, layer.name())
 
-        # Mostrar el dock si estaba oculto
         self.setVisible(True)
         self.raise_()
 
@@ -215,7 +173,9 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self.lblVolumenObservado.setText("—")
         self.lblVolumenSimulado.setText("—")
         self.lblGEH.setText("—")
-        self.lblGEH.setStyleSheet("font-family: monospace; font-size: 14px; font-weight: bold; color: #000000;")
+        self.lblGEH.setStyleSheet(
+            "font-family: monospace; font-size: 14px; font-weight: bold; "
+            "color: #000000;")
         self.lblGehMaxHora.setText("—")
         self._observed_daily = None
         self._simulated_daily = None
@@ -229,6 +189,12 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self.spinHora.blockSignals(False)
         self._set_hourly_controls(False)
         self.spinCapacity.setValue(0)
+        self.spinPermLanes.blockSignals(True)
+        self.spinPermLanes.setValue(0.0)
+        self.spinPermLanes.blockSignals(False)
+        self.editModes.blockSignals(True)
+        self.editModes.setText("")
+        self.editModes.blockSignals(False)
         self._freespeed_ms = None
         self._freespeed_loaded = False
         self._speed_display = None
@@ -240,52 +206,82 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self.spinFreespeed.setValue(0)
         self.lblFreespeedSecondary.setText("—")
         self.lblLength.setText("—")
-        self.lblPermlanes.setText("—")
         self.lblLinkType.setText("—")
+        self._stored_values = {}
+        self._linkstats_hourly = {}
+        self._linkstats_path = ""
+        self._hourly_kind = ""
+        self._hourly_note = ""
+        self.lblHourlySource.setText("—")
+        self.tblHourly.setRowCount(0)
+        self.grpHourly.setVisible(False)
+        self.lblValidation.setText("")
+        self.lblValidation.setVisible(False)
+        self._has_permlanes = False
+        self._has_modes = False
         self._current_layer = None
         self._current_feature = None
         self._current_link_id = None
         self._network_layer = None
         self._network_id_field = None
+        self._network_fid = None
         self._is_session_layer = False
         self._disable_actions()
-        self._show_status("Selecciona un link en la capa \"Resultados\" o \"Calibración GEH\"")
+        self._show_status(
+            "Selecciona un link en la capa \"Resultados\" o \"Calibración GEH\"")
 
     def _disable_actions(self):
         self.btnApply.setEnabled(False)
+        self.btnApplyAndRegister.setEnabled(False)
         self.btnZoomToLink.setEnabled(False)
         self.chkFreespeedMs.setEnabled(False)
         self.spinCapacity.setEnabled(False)
         self.spinFreespeed.setEnabled(False)
+        self.spinPermLanes.setEnabled(False)
+        self.editModes.setEnabled(False)
 
     def _enable_actions(self):
+        if self._network_layer is None:
+            self._disable_actions()
+            return
         self.btnApply.setEnabled(True)
+        self.btnApplyAndRegister.setEnabled(True)
         self.btnZoomToLink.setEnabled(True)
         self.chkFreespeedMs.setEnabled(True)
         self.spinCapacity.setEnabled(True)
         self.spinFreespeed.setEnabled(True)
+        self.spinPermLanes.setEnabled(bool(self._has_permlanes))
+        self.editModes.setEnabled(bool(self._has_modes))
 
     # -------------------------------------------------------------------- Carga de datos
 
     def _load_and_display_data(self, link_id: str):
         """Carga y muestra todos los datos del link."""
-        # 1. Datos de la capa actual (Resultados o Calibración)
-        current_data = self._get_current_layer_data(link_id)
+        project = QgsProject.instance()
+        current_data = layer_data.values_from_feature(
+            self._current_layer, self._current_feature)
+        network_feature = layer_data.feature_for_link(
+            self._network_layer, self._network_id_field, link_id)
+        self._network_fid = (network_feature.id()
+                             if network_feature is not None else None)
+        network_data = layer_data.values_from_feature(
+            self._network_layer, network_feature)
 
-        # 2. Datos de la capa de red (capacity, freespeed, length)
-        network_data = self._get_network_layer_data(link_id)
-
-        # 3. Volúmenes: totales diarios y desglose horario de «Conteos».
-        calibration = self._get_calibration_data(link_id)
+        calibration = layer_data.calibration_data(
+            project, self._current_layer, link_id)
         self._observed_daily = calibration.get('observado')
         self._geh_max_hora = calibration.get('geh_max_hora')
-        self._simulated_daily = (
-            current_data.get('vol_car')
-            if current_data.get('vol_car') is not None
-            else network_data.get('vol_car'))
-        self._simulated_hourly = self._get_simulated_hourly(link_id)
-        self._counts_hourly, self._counts_daily = self._get_counts_hours(
-            link_id)
+        self._simulated_daily = self._first_value(
+            current_data, network_data, 'vol_car')
+        self._simulated_hourly = layer_data.simulated_hourly(
+            self._current_layer, self._current_feature, self._network_layer,
+            self._network_id_field, link_id)
+        self._counts_hourly, self._counts_daily = layer_data.counts_hours(
+            project, self._current_layer, link_id)
+
+        # Perfil 24 h de linkstats antes de pintar el GEH de la hora: si la
+        # capa no trae campos vol_<h>, el linkstats completa el simulado.
+        self._load_hourly_profile(link_id)
 
         # Cada link se abre en modo DIARIO: el simulado de las capas cargadas
         # (output_links.csv / mk_links) es un total diario.
@@ -294,7 +290,6 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self.chkModoHorario.blockSignals(False)
         self._set_hourly_controls(bool(self._counts_hourly))
 
-        # Actualizar UI
         self.lblLinkId.setText(f"Link: {link_id}")
 
         self._status_base = self._counts_status(link_id)
@@ -305,18 +300,14 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._render_volumes()
 
         # Capacidad
-        capacity = network_data.get('capacity')
-        if capacity is None:
-            capacity = current_data.get('capacity')
+        capacity = self._first_value(network_data, current_data, 'capacity')
         self.spinCapacity.blockSignals(True)
         self.spinCapacity.setValue(
             float(capacity) if capacity is not None else 0.0)
         self.spinCapacity.blockSignals(False)
 
         # Freespeed: se guarda en m/s y se muestra en la unidad activa.
-        freespeed = network_data.get('freespeed')
-        if freespeed is None:
-            freespeed = current_data.get('freespeed')
+        freespeed = self._first_value(network_data, current_data, 'freespeed')
         if freespeed is not None:
             self._freespeed_ms = float(freespeed)
             self._freespeed_loaded = True
@@ -326,19 +317,39 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._render_freespeed()
 
         # Longitud (solo lectura)
-        length = network_data.get('length')
-        if length is None:
-            length = current_data.get('length')
+        length = self._first_value(network_data, current_data, 'length')
         if length is not None:
             self.lblLength.setText(f"{float(length):.1f} m")
         else:
             self.lblLength.setText("—")
 
-        # Contexto (solo lectura): carriles y tipo del link.
-        self.lblPermlanes.setText(self._format_perm_lanes(
-            self._first_value(network_data, current_data, 'permlanes')))
-        self.lblLinkType.setText(self._format_link_type(
+        # permlanes y modes: editables si la red de sesión tiene las columnas.
+        fields = self._network_layer.fields() if self._network_layer else None
+        self._has_permlanes = bool(
+            fields is not None and fields.indexFromName('permlanes') >= 0)
+        self._has_modes = bool(
+            fields is not None and fields.indexFromName('modes') >= 0)
+        permlanes = self._as_float(
+            self._first_value(network_data, current_data, 'permlanes'))
+        modes = self._first_value(network_data, current_data, 'modes')
+        self.spinPermLanes.blockSignals(True)
+        self.spinPermLanes.setValue(permlanes if permlanes is not None else 0.0)
+        self.spinPermLanes.blockSignals(False)
+        self.editModes.blockSignals(True)
+        self.editModes.setText("" if modes is None else str(modes))
+        self.editModes.blockSignals(False)
+        self._stored_values = {
+            'capacity': capacity,
+            'freespeed': self._freespeed_ms,
+            'permlanes': permlanes,
+            'modes': None if modes is None else str(modes),
+        }
+        self._enable_actions()
+
+        # Contexto (solo lectura): tipo del link.
+        self.lblLinkType.setText(logic.format_link_type(
             self._first_value(network_data, current_data, 'type')))
+        self._refresh_validation()
 
     @staticmethod
     def _first_value(network_data: dict, current_data: dict, name: str):
@@ -347,72 +358,16 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         return value if value is not None else current_data.get(name)
 
     @staticmethod
-    def _format_perm_lanes(value) -> str:
-        """Carriles como entero legible; ``—`` si falta el campo."""
+    def _as_float(value):
+        """Número o ``None`` (texto vacío/ilegible no rompe la carga)."""
         if value is None or str(value).strip() == "":
-            return "—"
+            return None
         try:
-            number = float(value)
+            return float(value)
         except (TypeError, ValueError):
-            return str(value)
-        return str(int(number)) if number.is_integer() else f"{number:g}"
-
-    @staticmethod
-    def _format_link_type(value) -> str:
-        """Tipo del link como texto; ``—`` si falta el campo."""
-        if value is None or str(value).strip() == "":
-            return "—"
-        return str(value)
+            return None
 
     # ------------------------------------------------------- volúmenes y horas
-
-    def _get_counts_hours(self, link_id: str):
-        """``(hourly, daily)`` del link en la capa «Conteos» del proyecto."""
-        project = QgsProject.instance()
-        layers = project.mapLayersByName(COUNTS_LAYER_NAME)
-        layer = layers[0] if layers else None
-        if (layer is None and self._current_layer is not None
-                and self._current_layer.name() == COUNTS_LAYER_NAME):
-            layer = self._current_layer
-        if layer is None:
-            return {}, None
-        return counts_hours_for_link(layer, link_id)
-
-    def _get_simulated_hourly(self, link_id: str) -> dict[int, float]:
-        """Volúmenes simulados por hora si las capas traen campos ``vol_<h>``.
-
-        ``vol_car`` es DIARIO y no se reparte por hora: sin campos horarios
-        explícitos el GEH por hora no se puede calcular.
-        """
-        values = self._hourly_values(self._current_layer,
-                                    self._current_feature)
-        if (not self._network_layer or not self._network_id_field
-                or not hourly_volume_fields(self._network_layer.fields())):
-            return values
-        request = QgsFeatureRequest().setFilterExpression(
-            f'"{self._network_id_field}" = \'{link_id}\'').setLimit(1)
-        for feature in self._network_layer.getFeatures(request):
-            for hour, value in self._hourly_values(
-                    self._network_layer, feature).items():
-                values.setdefault(hour, value)
-            break
-        return values
-
-    @staticmethod
-    def _hourly_values(layer, feature) -> dict[int, float]:
-        """``{hora: valor}`` de los campos horarios del feature (si existen)."""
-        if layer is None or feature is None:
-            return {}
-        values: dict[int, float] = {}
-        for hour, field_name in hourly_volume_fields(layer.fields()).items():
-            value = feature[field_name]
-            if value is None or str(value).strip() == "":
-                continue
-            try:
-                values[hour] = float(value)
-            except (TypeError, ValueError):
-                continue
-        return values
 
     def _daily_total(self):
         """Total diario disponible: fila ``hora=0`` de «Conteos» o calibración."""
@@ -445,6 +400,10 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         if hourly_mode:
             observed = self._counts_hourly.get(hour)
             simulated_hour = self._simulated_hourly.get(hour)
+            if simulated_hour is None:
+                # linkstats es la fuente horaria de la corrida cuando la capa
+                # no materializó vol_<h>.
+                simulated_hour = self._linkstats_hourly.get(hour)
         else:
             observed = self._observed_daily
             simulated_hour = None
@@ -526,8 +485,113 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
 
     def _on_hour_changed(self, _value):
         """Al cambiar la hora, recalcula el observado y el GEH mostrados."""
+        if self.tblHourly.rowCount() >= int(self.spinHora.value()):
+            self.tblHourly.selectRow(int(self.spinHora.value()) - 1)
         if self.chkModoHorario.isChecked():
             self._render_volumes()
+
+    # ------------------------------------------------------- perfil 24 h
+
+    def _output_directories(self) -> list[str]:
+        """Carpetas donde buscar el linkstats/eventos de la corrida."""
+        directories = []
+        for layer in (self._current_layer, self._network_layer):
+            if layer is None:
+                continue
+            directory = linkstats_logic.output_dir_for_source(layer.source())
+            if directory:
+                directories.append(directory)
+        settings_dir = self._settings.value(KEY_RUN_OUTPUT, "", type=str)
+        if settings_dir:
+            directories.append(settings_dir)
+        return directories
+
+    def _load_hourly_profile(self, link_id: str):
+        """Carga el perfil horario del link y lo pinta (o lo oculta)."""
+        self._linkstats_hourly = {}
+        self._linkstats_path = ""
+        self._hourly_kind = ""
+        self._hourly_note = ""
+        source = linkstats_logic.hourly_source(self._output_directories())
+        if not source.path:
+            self._hourly_note = source.note
+            self._render_hourly_table()
+            return
+
+        cache_key = (source.path, link_id)
+        hourly = self._hourly_cache.get(cache_key)
+        if hourly is None:
+            try:
+                hourly = linkstats_logic.link_hourly(source.path, link_id)
+            except Exception as exc:  # noqa: BLE001 - archivo ilegible: aviso
+                QgsMessageLog.logMessage(
+                    f"No se pudo leer el perfil horario ({source.path}): {exc}",
+                    LOG_TAG, Qgis.Warning)
+                self._hourly_note = (
+                    f"no se pudo leer {os.path.basename(source.path)}: {exc}")
+                self._render_hourly_table()
+                return
+            self._hourly_cache[cache_key] = hourly
+        self._linkstats_hourly = hourly
+        self._linkstats_path = source.path
+        self._hourly_kind = source.kind
+        if not hourly:
+            self._hourly_note = (
+                f"el link {link_id} no aparece en "
+                f"{os.path.basename(source.path)}")
+        self._render_hourly_table()
+
+    def _render_hourly_table(self):
+        """Pinta las 24 filas observado/simulado/GEH o esconde el grupo."""
+        rows = linkstats_logic.hourly_rows(
+            self._counts_hourly, self._linkstats_hourly)
+        if not self._linkstats_hourly:
+            self.tblHourly.setRowCount(0)
+            self.lblHourlySource.setText(self._hourly_note or "—")
+            # La nota explica por qué no hay tabla (eventos demasiado grandes,
+            # link ausente…); sin nota, el grupo no ocupa espacio.
+            self.grpHourly.setVisible(bool(self._hourly_note))
+            return
+
+        self.tblHourly.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            values = (
+                str(row.hour),
+                "—" if row.observed is None else f"{row.observed:.0f}",
+                "—" if row.simulated is None else f"{row.simulated:.0f}",
+                "—" if row.geh is None else f"{row.geh:.2f}",
+            )
+            for column, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if column:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if column == 3 and row.geh is not None:
+                    item.setForeground(QColor(self._geh_color(row.geh)))
+                self.tblHourly.setItem(index, column, item)
+
+        observed_total, simulated_total, worst_geh = \
+            linkstats_logic.totals(rows)
+        kind = "eventos" if self._hourly_kind == "events" else "linkstats"
+        parts = [f"{os.path.basename(self._linkstats_path)} ({kind})"]
+        if observed_total is not None:
+            parts.append(f"observado (conteo) = {observed_total:.0f}")
+        if simulated_total is not None:
+            parts.append(f"simulado 24 h = {simulated_total:.0f}")
+        if worst_geh is not None:
+            parts.append(f"peor GEH = {worst_geh:.2f}")
+        self.lblHourlySource.setText(" · ".join(parts))
+        self.grpHourly.setVisible(True)
+
+    @staticmethod
+    def _geh_color(geh: float) -> str:
+        """Color del GEH con los mismos umbrales que el label principal."""
+        if geh < GEH_GOOD:
+            return "#2E7D32"
+        if geh < GEH_ACCEPTABLE:
+            return "#F57F17"
+        return "#C62828"
+
+    # ------------------------------------------------------- velocidad
 
     def _configure_speed_spin(self):
         """Rango, decimales y sufijo del control según la unidad activa."""
@@ -535,7 +599,8 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self.spinFreespeed.blockSignals(True)
         self.spinFreespeed.setDecimals(1 if kmh else 2)
         self.spinFreespeed.setMaximum(
-            MAX_SPEED_KMH if kmh else kmh_to_ms(MAX_SPEED_KMH))
+            logic.MAX_SPEED_KMH if kmh
+            else logic.kmh_to_ms(logic.MAX_SPEED_KMH))
         self.spinFreespeed.setSingleStep(1.0 if kmh else 0.5)
         self.spinFreespeed.setSuffix(" km/h" if kmh else " m/s")
         self.spinFreespeed.blockSignals(False)
@@ -584,284 +649,49 @@ class QuickAdjustmentPanel(QDockWidget, FORM_CLASS):
         self._speed_unit = SPEED_UNIT_MS if checked else SPEED_UNIT_KMH
         self._render_freespeed()
 
-    def _get_link_id_from_feature(self, layer: QgsVectorLayer, feature: QgsFeature) -> str | None:
-        """Extrae el link_id canónico del feature."""
-        # Buscar campo de ID en la capa
-        for fname in ('id', 'link_id', 'link'):
-            idx = layer.fields().indexFromName(fname)
-            if idx >= 0:
-                value = feature[fname]
-                if value is not None:
-                    from .counts_logic import canonical_link_id
-                    return canonical_link_id(value)
-        return None
+    # ------------------------------------------------------- validación
 
-    def _get_current_layer_data(self, link_id: str) -> dict:
-        """Obtiene datos del link en la capa actual (Resultados o Calibración)."""
-        if not self._current_layer or not self._current_feature:
-            return {}
-
-        feature = self._current_feature
-        data = {}
-        for fname in ('vol_car', 'capacity', 'freespeed', 'length',
-                      'v_c_ratio', 'LOS', 'permlanes', 'type'):
-            idx = self._current_layer.fields().indexFromName(fname)
-            if idx >= 0:
-                value = feature[fname]
-                if value is not None and str(value).strip() != '':
-                    try:
-                        data[fname] = float(value)
-                    except (ValueError, TypeError):
-                        data[fname] = value
-        return data
-
-    def _get_network_layer_data(self, link_id: str) -> dict:
-        """Obtiene datos del link en la capa de red (mk_links)."""
-        if not self._network_layer or not self._network_id_field:
-            return {}
-
-        from .counts_logic import canonical_link_id
-
-        request = QgsFeatureRequest().setFilterExpression(
-            f'"{self._network_id_field}" = \'{link_id}\''
-        )
-        for feature in self._network_layer.getFeatures(request):
-            data = {}
-            for fname in ('capacity', 'freespeed', 'length', 'vol_car',
-                          'v_c_ratio', 'LOS', 'permlanes', 'type'):
-                idx = self._network_layer.fields().indexFromName(fname)
-                if idx >= 0:
-                    value = feature[fname]
-                    if value is not None and str(value).strip() != '':
-                        try:
-                            data[fname] = float(value)
-                        except (ValueError, TypeError):
-                            data[fname] = value
-            return data
-        return {}
-
-    def _get_calibration_data(self, link_id: str) -> dict:
-        """``observado`` y ``geh_max_hora`` del link en la calibración GEH."""
-        project = QgsProject.instance()
-
-        # Buscar la capa de calibración
-        cal_layers = project.mapLayersByName(CALIBRATION_LAYER_NAME)
-        if not cal_layers:
-            # Intentar buscar en la capa actual si es la de calibración
-            if self._current_layer and self._current_layer.name() == CALIBRATION_LAYER_NAME:
-                cal_layer = self._current_layer
-            else:
-                return {}
-        else:
-            cal_layer = cal_layers[0]
-
-        wanted = tuple(
-            name for name in ('observado', 'geh_max_hora')
-            if cal_layer.fields().indexFromName(name) >= 0)
-        if not wanted:
-            return {}
-
-        # Buscar por link_id en la tabla de calibración
-        for fname in ('link_id', 'link', 'id'):
-            join_idx = cal_layer.fields().indexFromName(fname)
-            if join_idx >= 0:
-                request = QgsFeatureRequest().setFilterExpression(
-                    f'"{fname}" = \'{link_id}\''
-                )
-                for feat in cal_layer.getFeatures(request):
-                    data = {}
-                    for name in wanted:
-                        value = feat[name]
-                        if value is None or str(value).strip() == '':
-                            continue
-                        try:
-                            data[name] = float(value)
-                        except (ValueError, TypeError):
-                            continue
-                    return data
-                break
-        return {}
-
-    def _get_observed_volume(self, link_id: str) -> float | None:
-        """Volumen observado DIARIO del link en la tabla de calibración."""
-        return self._get_calibration_data(link_id).get('observado')
-
-    def _calculate_geh(self, simulated: float | None, observed: float | None) -> float | None:
-        """Calcula el GEH entre simulado y observado."""
-        if simulated is None or observed is None:
-            return None
-        if simulated <= 0 and observed <= 0:
-            return 0.0
-        import math
-        return math.sqrt(2.0 * (simulated - observed) ** 2 / (simulated + observed))
-
-    def _style_geh_label(self, geh: float):
-        """Aplica estilo al label del GEH según umbrales."""
-        if geh < GEH_GOOD:
-            color = "#2E7D32"  # Verde oscuro
-        elif geh < GEH_ACCEPTABLE:
-            color = "#F57F17"  # Amarillo/naranja
-        else:
-            color = "#C62828"  # Rojo
-        self.lblGEH.setStyleSheet(
-            f"font-family: monospace; font-size: 14px; font-weight: bold; color: {color};"
-        )
-
-    def _find_network_layer(self) -> tuple[QgsVectorLayer | None, str | None]:
-        """Busca la capa de red de sesión (mk_links)."""
-        project = QgsProject.instance()
-
-        def is_session_mk_links(layer):
-            return session_table(layer.source()) == "mk_links" or \
-                   layer.customProperty("qgis2matsim/session_table") == "mk_links"
-
-        # Primero: capa de red activa con evidencia
-        active = self.iface.activeLayer()
-        if active and is_network_layer(active) and is_session_mk_links(active):
-            id_field = network_id_field(active)
-            if id_field:
-                return active, id_field
-
-        # Segundo: buscar cualquier capa mk_links en el proyecto
-        for layer in project.mapLayers().values():
-            if is_session_mk_links(layer) and is_network_layer(layer):
-                id_field = network_id_field(layer)
-                if id_field:
-                    return layer, id_field
-
-        return None, None
-
-    # -------------------------------------------------------------------- Acciones
-
-    def _on_apply(self):
-        """Aplica capacidad y velocidad a la capa de red (buffer de edición)."""
-        if not self._network_layer or not self._current_link_id:
+    def _refresh_validation(self, *_args):
+        """Avisos visibles de los valores editados (nunca bloquean)."""
+        if self._network_layer is None:
+            self.lblValidation.setText("")
+            self.lblValidation.setVisible(False)
             return
-
-        applied = []
-        capacity = float(self.spinCapacity.value())
-        if self._apply_attribute_change('capacity', capacity):
-            applied.append(f"capacidad {capacity:.0f} veh/h")
-        freespeed_ms = self._current_speed_ms()
-        if freespeed_ms is not None:
-            if self._apply_attribute_change('freespeed', freespeed_ms):
-                self._freespeed_ms = freespeed_ms
-                applied.append(f"velocidad {freespeed_ms:.2f} m/s")
-
-        self._refresh_geh()
-        if not applied:
-            self._show_status(
-                "No se pudo aplicar: la capa de red no tiene los campos "
-                "capacity/freespeed")
-            return
-        self._show_status("Aplicado: " + ", ".join(applied))
-        QgsMessageLog.logMessage(
-            f"QuickAdjust: link {self._current_link_id} → "
-            + ", ".join(applied), LOG_TAG, Qgis.Info)
-
-    def _apply_attribute_change(self, attr_name: str, value: float) -> bool:
-        """Aplica un cambio de atributo en la capa de red (buffer de edición)."""
-        if not self._network_layer or not self._network_id_field or not self._current_link_id:
-            return False
-
-        if not self._network_layer.isEditable():
-            if not self._network_layer.startEditing():
-                QgsMessageLog.logMessage(
-                    f"No se pudo poner en edición la capa {self._network_layer.name()}",
-                    LOG_TAG, Qgis.Warning)
-                return False
-
-        # Buscar feature por link_id
-        request = QgsFeatureRequest().setFilterExpression(
-            f'"{self._network_id_field}" = \'{self._current_link_id}\''
+        warnings = logic.validation_warnings(
+            capacity=(self.spinCapacity.value()
+                      if self._network_layer.fields().indexFromName(
+                          'capacity') >= 0 else None),
+            permlanes=(self.spinPermLanes.value()
+                       if self._has_permlanes else None),
+            modes=(self.editModes.text() if self._has_modes else None),
         )
-        for feature in self._network_layer.getFeatures(request):
-            idx = self._network_layer.fields().indexFromName(attr_name)
-            if idx >= 0:
-                success = self._network_layer.changeAttributeValue(feature.id(), idx, value)
-                if success:
-                    # No commit aquí: el usuario debe ejecutar "Registrar ediciones de red"
-                    # para confirmar en el journal y el GPKG
-                    return True
-                else:
-                    QgsMessageLog.logMessage(
-                        f"Error cambiando {attr_name} en feature {feature.id()}",
-                        LOG_TAG, Qgis.Warning)
-                    return False
-        return False
+        text = ("Aviso: " + "; ".join(warnings)) if warnings else ""
+        self.lblValidation.setText(text)
+        self.lblValidation.setVisible(bool(text))
 
-    def _refresh_geh(self):
-        """Recalcula volúmenes y GEH tras aplicar, conservando el modo."""
-        link_id = self._current_link_id
-        current = self._get_current_layer_data(link_id)
-        network = self._get_network_layer_data(link_id)
-        self._simulated_daily = (
-            current.get('vol_car') if current.get('vol_car') is not None
-            else network.get('vol_car'))
-        calibration = self._get_calibration_data(link_id)
-        self._observed_daily = calibration.get('observado')
-        self._geh_max_hora = calibration.get('geh_max_hora')
-        self._simulated_hourly = self._get_simulated_hourly(link_id)
-        self._counts_hourly, self._counts_daily = self._get_counts_hours(
-            link_id)
-        self._set_hourly_controls(bool(self._counts_hourly))
-        self._status_base = (self._counts_status(link_id)
-                             or f"Link {link_id} cargado")
-        self._render_volumes()
+    # ------------------------------------------------------- acciones
 
     def _on_zoom_to_link(self):
         """Hace zoom al link en el canvas."""
-        if not self._network_layer or not self._network_id_field or not self._current_link_id:
+        if layer_data.zoom_to_link(
+                self.iface, self._network_layer, self._network_id_field,
+                self._current_link_id):
+            self._show_status(f"Zoom al link {self._current_link_id}")
             return
-
-        request = QgsFeatureRequest().setFilterExpression(
-            f'"{self._network_id_field}" = \'{self._current_link_id}\''
-        ).setLimit(1)
-
-        for feature in self._network_layer.getFeatures(request):
-            geom = feature.geometry()
-            if geom and not geom.isNull():
-                canvas = self.iface.mapCanvas()
-                canvas.setExtent(geom.boundingBox())
-                canvas.refresh()
-                self._show_status(f"Zoom al link {self._current_link_id}")
-                return
-
         self._show_status("No se pudo hacer zoom: geometría inválida")
 
-    # -------------------------------------------------------------------- Utilidades
+    # ------------------------------------------------------- utilidades
+
+    def _calculate_geh(self, simulated, observed):
+        """GEH entre simulado y observado (fórmula estándar)."""
+        return calculate_geh(simulated, observed)
+
+    def _style_geh_label(self, geh: float):
+        """Aplica estilo al label del GEH según umbrales."""
+        self.lblGEH.setStyleSheet(
+            "font-family: monospace; font-size: 14px; font-weight: bold; "
+            f"color: {self._geh_color(geh)};")
 
     def _show_status(self, text: str):
         self.lblStatus.setText(text)
         self.lblStatus.setVisible(bool(text))
-
-
-# ------------------------------------------------------------------------ Helpers para integración
-
-def open_quick_adjust_for_feature(iface, layer: QgsVectorLayer, feature: QgsFeature):
-    """Función helper para abrir el panel desde otras partes del plugin."""
-    # Importar aquí para evitar importación circular
-    from .mainPlugin import MatsimPlugin
-
-    # Buscar la instancia del plugin
-    plugin_instance = None
-    for attr in dir(iface):
-        if 'qgis2matsim' in attr.lower():
-            obj = getattr(iface, attr)
-            if hasattr(obj, 'quick_adjust_dock'):
-                plugin_instance = obj
-                break
-
-    if plugin_instance is None:
-        # Buscar en los docks existentes
-        from qgis.PyQt.QtWidgets import QDockWidget
-        for dock in iface.mainWindow().findChildren(QDockWidget):
-            if isinstance(dock, QuickAdjustmentPanel):
-                dock.show_for_feature(layer, feature)
-                return
-
-    # Si no existe, crear uno nuevo (fallback)
-    from .panel_quick_adjust import QuickAdjustmentPanel
-    dock = QuickAdjustmentPanel(iface, iface.mainWindow())
-    iface.addDockWidget(Qt.RightDockWidgetArea, dock)
-    dock.show_for_feature(layer, feature)

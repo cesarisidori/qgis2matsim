@@ -170,6 +170,91 @@ def test_nearest_link_respeta_la_tolerancia(qgis_app):
     assert nearest_link(links, QgsPointXY(40, 5), 1.0) is None
 
 
+def test_nearest_con_indice_equivale_al_barrido_lineal(qgis_app):
+    """`setFilterRect` (índice del proveedor) da el MISMO ganador que N distancias.
+
+    Incluye un empate exacto: dos links a la misma distancia; ambos caminos
+    rompen por fid ascendente.
+    """
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsVectorLayer
+
+    from qgis2matsim.split_logic import _nearest_node_id, nearest_link
+
+    links = QgsVectorLayer(
+        "LineString?crs=EPSG:25830&field=id:string(20)", "links", "memory")
+    coords = {
+        "a": [(0, 0), (10, 0)],
+        "b": [(0, -1), (100, -1)],
+        "c": [(0, 1), (100, 1)],   # empate con b en y=0
+        "d": [(50, -50), (50, 50)],
+    }
+    features = []
+    for link_id, points in coords.items():
+        feature = QgsFeature(links.fields())
+        feature.setAttribute("id", link_id)
+        feature.setGeometry(QgsGeometry.fromPolylineXY(
+            [QgsPointXY(x, y) for x, y in points]))
+        features.append(feature)
+    links.dataProvider().addFeatures(features)
+    links.updateExtents()
+
+    def barrido_lineal(point, tolerance):
+        point_geom = QgsGeometry.fromPointXY(point)
+        best = best_key = None
+        for feature in links.getFeatures():
+            geom = feature.geometry()
+            if geom is None or geom.isEmpty():
+                continue
+            distance = point_geom.distance(geom)
+            if distance <= tolerance:
+                key = (distance, feature.id())
+                if best_key is None or key < best_key:
+                    best, best_key = feature, key
+        return None if best is None else (best.id(), best["id"])
+
+    for point, tolerance in (
+        (QgsPointXY(5, 0), 10.0),      # sobre a
+        (QgsPointXY(40, 0), 10.0),     # empate b/c
+        (QgsPointXY(50, 20), 10.0),    # sobre d
+        (QgsPointXY(40, 3), 10.0),     # c (dist 2) gana a a (dist 3)
+        (QgsPointXY(40, 4), 1.0),      # fuera de tolerancia
+    ):
+        hit = nearest_link(links, point, tolerance)
+        got = None if hit is None else (hit[0], hit[1]["id"])
+        assert got == barrido_lineal(point, tolerance), (point, tolerance)
+
+    nodes = QgsVectorLayer(
+        "Point?crs=EPSG:25830&field=id:string(20)", "nodes", "memory")
+    node_features = []
+    for node_id, (x, y) in (("n1", (0, 0)), ("n2", (10, 0)),
+                            ("n3", (50, 5)), ("n4", (50, -5))):
+        feature = QgsFeature(nodes.fields())
+        feature.setAttribute("id", node_id)
+        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, y)))
+        node_features.append(feature)
+    nodes.dataProvider().addFeatures(node_features)
+    nodes.updateExtents()
+
+    def barrido_nodos(point, tolerance):
+        point_geom = QgsGeometry.fromPointXY(point)
+        best = best_key = None
+        for feature in nodes.getFeatures():
+            distance = point_geom.distance(feature.geometry())
+            if distance <= tolerance:
+                key = (distance, feature.id())
+                if best_key is None or key < best_key:
+                    best, best_key = feature, key
+        return None if best is None else best["id"]
+
+    for point, tolerance in (
+        (QgsPointXY(50, 0), 10.0),   # empate n3/n4
+        (QgsPointXY(9, 1), 10.0),    # n2
+        (QgsPointXY(0, 50), 10.0),   # sin nodo
+    ):
+        assert _nearest_node_id(nodes, point, tolerance) == \
+            barrido_nodos(point, tolerance), (point, tolerance)
+
+
 def test_summary_y_facilities_del_link_original(qgis_app, tmp_path):
     from qgis.core import QgsPointXY
 

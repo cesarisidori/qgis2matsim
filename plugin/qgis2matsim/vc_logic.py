@@ -1,0 +1,404 @@
+"""Cálculo V/C y LOS (HCM) con la escala real de MATSim.
+
+Módulo puro (sin Qt/PyQGIS) para que las dos rutas que muestran V/C usen la
+MISMA fórmula y los MISMOS umbrales:
+
+- los campos virtuales de la tabla ``output_links``
+  (`layers._add_vc_ratio_and_los_fields`);
+- los campos materializados de la capa de red
+  (`layers._transfer_volumes_to_network`).
+
+Escala MATSim (por qué no se puede dividir ``vol_car`` entre ``capacity``):
+
+- ``output_links.csv`` trae ``vol_car`` **diario** (24 h);
+- ``network.xml`` declara ``capacity`` por **periodo de capacidad**
+  (``<links capperiod="01:00:00">``, 1 h por defecto);
+- ``qsim`` aplica ``flowCapacityFactor`` (y, si la corrida es una muestra,
+  la escala de la muestra) al periodo.
+
+Por eso:
+
+- fuente horaria (``linkstats`` de una hora concreta): V/C directo con la
+  capacidad normalizada a una hora;
+- fuente diaria (``output_links.csv``): volumen de hora pico estimado
+  ``vol_car * k_factor`` frente a la capacidad efectiva
+  ``capacity * (3600 / capperiod_s) * flowCapacityFactor * sample_scale``.
+
+``k_factor`` es configurable (default 0.10: 10 % del volumen diario en la
+hora pico). El campo lleva alias/comentario indicando si el V/C es de **hora
+simulada** o de **hora pico estimada**.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import xml.etree.ElementTree as ET
+
+#: Fracción del volumen diario que se asume en la hora pico (10 %).
+DEFAULT_K_FACTOR = 0.10
+#: ``qsim.flowCapacityFactor`` por defecto de MATSim.
+DEFAULT_FLOW_CAPACITY_FACTOR = 1.0
+#: Escala de la muestra por defecto (1.0 = corrida completa).
+DEFAULT_SAMPLE_SCALE = 1.0
+#: ``capperiod`` por defecto de ``network.xml`` (``01:00:00``).
+DEFAULT_CAPACITY_PERIOD_S = 3600.0
+
+#: Fuente horaria: el volumen YA es de una hora simulada.
+BASIS_HOURLY = "hourly"
+#: Fuente diaria: se estima la hora pico con ``k_factor``.
+BASIS_DAILY = "daily"
+BASIS_LABELS = {
+    BASIS_HOURLY: "hora simulada",
+    BASIS_DAILY: "hora pico estimada",
+}
+
+#: Umbral superior (exclusivo) de cada clase HCM; por encima del último, F.
+#: ÚNICA fuente de verdad: la usan `los_class`, la expresión QGIS y el
+#: renderer (`layers._apply_vc_ratio_symbology`).
+LOS_THRESHOLDS = (
+    (0.4, "A"),
+    (0.6, "B"),
+    (0.7, "C"),
+    (0.9, "D"),
+    (1.0, "E"),
+)
+LOS_OVERFLOW = "F"
+#: LOS vacío = sin dato (volumen/capacidad nulos o capacidad <= 0).
+LOS_NONE = ""
+
+#: Descripción y estilo de cada clase HCM (color/anchura del renderer).
+LOS_STYLES = {
+    "A": ("Flujo libre", "#1b5e20", "0.5"),
+    "B": ("Flujo razonable", "#4caf50", "0.55"),
+    "C": ("Flujo estable", "#ffeb3b", "0.6"),
+    "D": ("Aproximación a capacidad", "#ff9800", "0.65"),
+    "E": ("Capacidad", "#e53935", "0.7"),
+    "F": ("Congestión severa", "#b71c1c", "0.75"),
+}
+#: Estilo de la regla ELSE del renderer (sin dato).
+LOS_STYLE_NONE = ("#a0a0a0", "0.5", "dash")
+
+_NUMERIC = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _number(value) -> float | None:
+    """Float finito o ``None`` (bool, texto no numérico y NaN no valen)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _positive(value, fallback: float) -> float:
+    """Number > 0; un valor inválido cae al ``fallback`` documentado."""
+    number = _number(value)
+    return fallback if number is None or number <= 0 else number
+
+
+def num(value: float) -> str:
+    """Constante numérica para una expresión QGIS (sin notación rara)."""
+    return f"{float(value):.12g}"
+
+
+def los_class(ratio) -> str:
+    """Letra HCM (A-F) del V/C, o ``""`` sin dato."""
+    value = _number(ratio)
+    if value is None:
+        return LOS_NONE
+    for upper, letter in LOS_THRESHOLDS:
+        if value < upper:
+            return letter
+    return LOS_OVERFLOW
+
+
+def hour_factor(capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> float:
+    """Factor que lleva una capacidad de ``capperiod`` a una hora."""
+    return 3600.0 / _positive(capacity_period_s, DEFAULT_CAPACITY_PERIOD_S)
+
+
+def vc_ratio(volume, capacity, *, basis=BASIS_DAILY,
+             k_factor=DEFAULT_K_FACTOR,
+             flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
+             sample_scale=DEFAULT_SAMPLE_SCALE,
+             capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> float | None:
+    """V/C de un link con la escala de MATSim.
+
+    ``basis=BASIS_HOURLY`` usa el volumen tal cual (ya es de una hora); el
+    resto de factores no se aplican ("V/C directo"). ``basis=BASIS_DAILY``
+    estima la hora pico (``volume * k_factor``) y escala la capacidad como lo
+    hace ``qsim``: periodo de capacidad, ``flowCapacityFactor`` y muestra.
+
+    Devuelve ``None`` si volumen o capacidad son nulos/no numéricos, si la
+    capacidad es <= 0 o si la base no es válida (un V/C NULL es "sin dato").
+    """
+    volume_value = _number(volume)
+    capacity_value = _number(capacity)
+    if volume_value is None or volume_value < 0:
+        return None
+    if capacity_value is None or capacity_value <= 0:
+        return None
+    effective_capacity = capacity_value * hour_factor(capacity_period_s)
+    if basis == BASIS_HOURLY:
+        return volume_value / effective_capacity
+    if basis != BASIS_DAILY:
+        return None
+    peak_volume = volume_value * _positive(k_factor, DEFAULT_K_FACTOR)
+    effective_capacity *= _positive(flow_capacity_factor,
+                                    DEFAULT_FLOW_CAPACITY_FACTOR)
+    effective_capacity *= _positive(sample_scale, DEFAULT_SAMPLE_SCALE)
+    return peak_volume / effective_capacity
+
+
+def basis_label(basis: str) -> str:
+    """Etiqueta legible de la base usada en el campo."""
+    return BASIS_LABELS.get(basis, BASIS_LABELS[BASIS_DAILY])
+
+
+def vc_field_alias(basis=BASIS_DAILY, k_factor=DEFAULT_K_FACTOR) -> str:
+    """Alias del campo ``v_c_ratio`` que declara de qué hora es el V/C."""
+    if basis == BASIS_HOURLY:
+        return "V/C (hora simulada)"
+    return f"V/C (hora pico estimada, k={float(_positive(k_factor, DEFAULT_K_FACTOR)):.3g})"
+
+
+def los_field_alias(basis=BASIS_DAILY) -> str:
+    """Alias del campo ``LOS`` coherente con el del V/C."""
+    return f"LOS HCM ({basis_label(basis)})"
+
+
+def vc_field_comment(basis=BASIS_DAILY, *, k_factor=DEFAULT_K_FACTOR,
+                     flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
+                     sample_scale=DEFAULT_SAMPLE_SCALE,
+                     capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> str:
+    """Descripción/tooltip del cálculo, para el alias del campo."""
+    if basis == BASIS_HOURLY:
+        return ("V/C con volumen de una hora simulada (linkstats) y capacidad "
+                f"normalizada a 1 h (capperiod={num(capacity_period_s)} s).")
+    return (
+        "V/C estimado de hora pico: (vol_car diario × "
+        f"k={num(_positive(k_factor, DEFAULT_K_FACTOR))}) / (capacity × "
+        f"3600/capperiod(={num(_positive(capacity_period_s, DEFAULT_CAPACITY_PERIOD_S))} s)"
+        f" × flowCapacityFactor={num(_positive(flow_capacity_factor, DEFAULT_FLOW_CAPACITY_FACTOR))}"
+        f" × muestra={num(_positive(sample_scale, DEFAULT_SAMPLE_SCALE))}).")
+
+
+def vc_expression(*, volume_field="vol_car", capacity_field="capacity",
+                  basis=BASIS_DAILY, k_factor=DEFAULT_K_FACTOR,
+                  flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
+                  sample_scale=DEFAULT_SAMPLE_SCALE,
+                  capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> str:
+    """Expresión QGIS del campo virtual ``v_c_ratio``.
+
+    Es la misma fórmula que `vc_ratio`: ``nullif(capacity, 0)`` convierte la
+    capacidad nula/0 en NULL y la división propaga el NULL ("sin dato").
+    """
+    volume = f'coalesce("{volume_field}", 0)'
+    capacity = f'nullif("{capacity_field}", 0)'
+    factor = hour_factor(capacity_period_s)
+    if basis == BASIS_HOURLY:
+        numerator = volume
+    elif basis == BASIS_DAILY:
+        numerator = (f'{volume} * '
+                     f'{num(_positive(k_factor, DEFAULT_K_FACTOR))}')
+        factor *= _positive(flow_capacity_factor,
+                            DEFAULT_FLOW_CAPACITY_FACTOR)
+        factor *= _positive(sample_scale, DEFAULT_SAMPLE_SCALE)
+    else:
+        raise ValueError(f"base de V/C desconocida: {basis!r}")
+    if abs(factor - 1.0) > 1e-12:
+        denominator = f'({capacity} * {num(factor)})'
+    else:
+        denominator = capacity
+    return f'({numerator}) / ({denominator})'
+
+
+def los_expression(vc_expression_text: str, *,
+                   capacity_field="capacity") -> str:
+    """Expresión QGIS del campo virtual ``LOS`` a partir del V/C."""
+    lines = ["CASE",
+             f'    WHEN "{capacity_field}" IS NULL OR '
+             f'"{capacity_field}" <= 0 THEN \'\'']
+    for upper, letter in LOS_THRESHOLDS:
+        lines.append(f'    WHEN ({vc_expression_text}) < {num(upper)} '
+                     f"THEN '{letter}'")
+    lines.append(f"    ELSE '{LOS_OVERFLOW}'")
+    lines.append("END")
+    return "\n".join(lines)
+
+
+def los_rule_label(letter: str) -> str:
+    """Etiqueta de la regla del renderer: ``LOS C: 0.6 ≤ V/C < 0.7 (…)``."""
+    description = LOS_STYLES.get(letter, ("", "", ""))[0]
+    previous = 0.0
+    for upper, candidate in LOS_THRESHOLDS:
+        if candidate == letter:
+            return (f"LOS {letter}: {num(previous)} ≤ V/C < {num(upper)} "
+                    f"({description})")
+        previous = upper
+    return f"LOS {letter}: V/C ≥ {num(previous)} ({description})"
+
+
+# ------------------------------------------------------------------ config
+
+
+def find_output_config(output_dir) -> str:
+    """``output_config.xml``/``config.xml`` de la corrida, o ``""``.
+
+    MATSim escribe ``output_config.xml`` en la raíz de salida; también se
+    acepta ``config.xml`` y el prefijo ``<runId>.``. La búsqueda es recursiva
+    (algunas corridas dejan la salida en subcarpetas).
+    """
+    if not output_dir or not os.path.isdir(output_dir):
+        return ""
+    exact_names = ("output_config.xml", "config.xml")
+    for name in exact_names:
+        candidate = os.path.join(output_dir, name)
+        if os.path.isfile(candidate):
+            return candidate
+    found: list[str] = []
+    for root, _dirs, files in os.walk(output_dir):
+        for name in files:
+            lowered = name.lower()
+            if lowered.endswith(".xml") and (
+                    lowered == "config.xml" or lowered.endswith("output_config.xml")):
+                found.append(os.path.join(root, name))
+    if not found:
+        return ""
+    try:
+        found.sort(key=os.path.getmtime, reverse=True)
+    except OSError:
+        found.sort()
+    return found[0]
+
+
+def _config_param(config_path: str, names) -> float | None:
+    """Último valor válido de ``param name`` en cualquier módulo del config."""
+    if not config_path or not os.path.isfile(config_path):
+        return None
+    try:
+        root = ET.parse(config_path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    wanted = {name.lower() for name in names}
+    value = None
+    for module in root.iter("module"):
+        for param in module.findall("param"):
+            if (param.get("name") or "").lower() in wanted:
+                number = _number(param.get("value"))
+                if number is not None:
+                    # ConfigDoc se queda con el último módulo/param repetido.
+                    value = number
+    return value
+
+
+def read_flow_capacity_factor(config_path: str,
+                              default: float = DEFAULT_FLOW_CAPACITY_FACTOR) -> float:
+    """``qsim.flowCapacityFactor`` del config (1.0 si falta/inválido).
+
+    Se busca el módulo ``qsim`` primero; si el config enriquecido no lo trae,
+    vale cualquier módulo con ese parámetro (misma semántica de ConfigDoc).
+    """
+    if not config_path or not os.path.isfile(config_path):
+        return default
+    try:
+        root = ET.parse(config_path).getroot()
+    except (OSError, ET.ParseError):
+        return default
+    value = None
+    for module in root.iter("module"):
+        for param in module.findall("param"):
+            if (param.get("name") or "").lower() != "flowcapacityfactor":
+                continue
+            number = _number(param.get("value"))
+            if number is None or number <= 0:
+                continue
+            if module.get("name") == "qsim" or value is None:
+                value = number
+    return default if value is None else value
+
+
+def read_sample_size(config_path: str) -> float | None:
+    """Escala de muestra del config (``sampleSize``), o ``None`` si no existe.
+
+    MATSim no siempre escribe la muestra en el config (se fija en código); por
+    eso el default del cálculo es 1.0 y la escala solo se aplica cuando el
+    config la declara.
+    """
+    return _config_param(config_path, ("sampleSize", "sample"))
+
+
+def capacity_period_seconds(value) -> float:
+    """``capperiod`` (``HH:MM:SS`` o segundos) a segundos; 3600 si no vale."""
+    if value is None:
+        return DEFAULT_CAPACITY_PERIOD_S
+    text = str(value).strip()
+    if not text:
+        return DEFAULT_CAPACITY_PERIOD_S
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            numbers = [float(part) for part in parts]
+        except ValueError:
+            return DEFAULT_CAPACITY_PERIOD_S
+        if not numbers or any(number < 0 for number in numbers):
+            return DEFAULT_CAPACITY_PERIOD_S
+        seconds = 0.0
+        for number in numbers:
+            seconds = seconds * 60.0 + number
+        return _positive(seconds, DEFAULT_CAPACITY_PERIOD_S)
+    return _positive(text, DEFAULT_CAPACITY_PERIOD_S)
+
+
+# ------------------------------------------------------------- volumen hora
+
+
+def find_linkstats(output_dir) -> str:
+    """``ITERS/it.<n>/<n>.linkstats.txt*`` de la iteración más alta, o ``""``.
+
+    Reproduce la búsqueda de ``counts_logic`` sin depender de sus privadas.
+    """
+    if not output_dir or not os.path.isdir(output_dir):
+        return ""
+    import glob
+
+    pattern = os.path.join(output_dir, "ITERS", "it.*", "*.linkstats.txt*")
+    best: tuple[int, str] | None = None
+    for path in sorted(glob.glob(pattern)):
+        match = re.search(r"it\.(\d+)", path.replace("\\", "/"))
+        if not match:
+            continue
+        iteration = int(match.group(1))
+        if best is None or iteration > best[0]:
+            best = (iteration, path)
+    return "" if best is None else best[1]
+
+
+def peak_hour(hourly: dict[str, dict[int, float]],
+              hour: int | None = None) -> int | None:
+    """Hora seleccionada o, sin selección, la de mayor volumen total."""
+    if hour is not None:
+        return int(hour)
+    totals: dict[int, float] = {}
+    for values in hourly.values():
+        for key, volume in values.items():
+            totals[key] = totals.get(key, 0.0) + float(volume)
+    if not totals:
+        return None
+    return max(totals, key=lambda key: (totals[key], -key))
+
+
+def volumes_for_hour(hourly: dict[str, dict[int, float]],
+                     hour: int | None = None) -> tuple[dict[str, float], int | None]:
+    """``({link_id: volumen}, hora)`` de la hora de pico/seleccionada."""
+    selected = peak_hour(hourly, hour)
+    if selected is None:
+        return {}, None
+    return ({link_id: values[selected] for link_id, values in hourly.items()
+             if selected in values}, selected)

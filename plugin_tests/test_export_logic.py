@@ -130,10 +130,10 @@ def test_export_sin_ediciones_es_verbatim(tmp_path):
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["network.xml"] == "verbatim"
     assert statuses["config.xml"] == "reserialized"  # enriquecido, no editado
-    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
+    assert statuses["population.xml"] == "verbatim"  # R0: sin normalización implícita
     assert set(statuses.values()) == {"verbatim", "reserialized"}
-    assert summary["counts"]["reserialized"] == 2  # config + population
-    assert summary["counts"]["verbatim"] == len(summary["files"]) - 2
+    assert summary["counts"]["reserialized"] == 1  # config
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
     # el único cambio del config es el que añade el enriquecimiento del export
     config = (out_dir / "config.xml").read_text(encoding="utf-8")
     assert 'name="activityType" value="home"' in config
@@ -181,7 +181,7 @@ def test_export_con_journal_reserializa(tmp_path):
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["network.xml"] == "reserialized"
     assert statuses["config.xml"] == "reserialized"
-    assert statuses["population.xml"] == "reserialized"  # undefined times normalized
+    assert statuses["population.xml"] == "verbatim"  # R0: sin normalización implícita
     assert summary["journal"]["applied"] == 2
     assert summary["journal"]["ignored"] == []
     assert "aplicado=2" in msg
@@ -256,13 +256,13 @@ def test_export_ok_aunque_no_se_relea_export_json(tmp_path, monkeypatch):
     assert "Aviso" in msg and "en memoria" in msg
     assert (out_dir / "export.json").exists()
     assert summary["files"]
-    # El desfase es el enriquecimiento del export: config.xml (activityParams) y
-    # population.xml (undefined times normalized) pasan a reserialized.
+    # El único desfase es el enriquecimiento del config (activityParams);
+    # population.xml sigue verbatim (el export no la normaliza).
     statuses = {entry["file"]: entry["status"] for entry in summary["files"]}
     assert statuses["config.xml"] == "reserialized"
-    assert statuses["population.xml"] == "reserialized"
-    assert summary["counts"]["reserialized"] == 2  # config + population
-    assert summary["counts"]["verbatim"] == len(summary["files"]) - 2
+    assert statuses["population.xml"] == "verbatim"
+    assert summary["counts"]["reserialized"] == 1  # config
+    assert summary["counts"]["verbatim"] == len(summary["files"]) - 1
 
 
 def test_validaciones_de_entrada(tmp_path):
@@ -329,33 +329,31 @@ def test_validate_export_paths(tmp_path):
     assert validate_export_paths(str(gpkg), str(out_dir), overwrite=True) is None
 
 
-def test_export_population_sin_undefined(tmp_path):
-    """El population.xml exportado NO contiene la cadena 'undefined'.
-    
-    Verifica que _normalize_population_times se ejecuta y elimina todos
-    los atributos end_time/start_time/max_dur/dep_time/trav_time='undefined'
-    que rompen PlanRouter.
+def test_export_no_normaliza_la_poblacion_y_la_utilidad_es_explicita(tmp_path):
+    """El export NO muta population.xml (R0); limpiar tiempos es opt-in.
+
+    Antes el export reescribía el archivo (ET.parse → OOM, DOCTYPE perdido y
+    R0 roto). Ahora un population no editado sale verbatim byte a byte aunque
+    contenga 'undefined'; `normalize_population_times` es la vía explícita.
     """
     gpkg = _load_session(tmp_path)
     out_dir = tmp_path / "out"
-    ok, msg, summary = do_export(str(gpkg), str(out_dir))
-    
+    ok, msg, _summary = do_export(str(gpkg), str(out_dir))
+
     assert ok is True, msg
-    
-    # Leer el population.xml exportado
     pop_path = out_dir / "population.xml"
     assert pop_path.exists(), "population.xml no fue exportado"
-    
-    content = pop_path.read_text(encoding="utf-8")
-    
-    # Verificar que NO contiene 'undefined'
-    assert "undefined" not in content, (
-        f"population.xml exportado contiene 'undefined':\n{content}")
-    
-    # Verificar que los atributos específicos fueron eliminados
-    # (el fixture tiene end_time='undefined', max_dur='undefined')
-    assert 'end_time="undefined"' not in content
-    assert 'start_time="undefined"' not in content
-    assert 'max_dur="undefined"' not in content
-    assert 'dep_time="undefined"' not in content
-    assert 'trav_time="undefined"' not in content
+    assert pop_path.read_bytes() == (SCENARIO / "population.xml").read_bytes()
+    assert "undefined" in pop_path.read_text(encoding="utf-8")
+
+    from matsimkit.session import normalize_population_times
+
+    dst = tmp_path / "population_clean.xml"
+    changed, notes = normalize_population_times(str(pop_path), str(dst))
+    assert changed is True and notes
+    content = dst.read_text(encoding="utf-8")
+    assert "undefined" not in content
+    assert content.startswith(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE population SYSTEM '
+        '"http://www.matsim.org/files/dtd/population_v6.dtd">')

@@ -143,6 +143,53 @@ class NetworkGraph:
                     heapq.heappush(pq, (nd, w))
         return result
 
+    def shortest_path(self, source: str, target: str,
+                      cutoff: float = float("inf")
+                      ) -> tuple[list[str], list[str]] | None:
+        """Ruta mínima source→target: ``(nodos, link_ids)`` o ``None``.
+
+        Dijkstra con seguimiento de predecesores, solo stdlib (el acelerador
+        scipy de `dijkstra_one_to_many` no devuelve la ruta). Devuelve la
+        secuencia de NODOS visitados y la de LINKS recorridos en el mismo
+        orden; ``source == target`` devuelve ``([source], [])``. Sin ruta
+        (inalcanzable o coste > ``cutoff``) devuelve ``None``.
+
+        Determinista para un mismo orden de carga de aristas: ante coste
+        empatado se conserva el predecesor relajado primero, y el heap
+        desempata por id de nodo.
+        """
+        if source not in self.nodes or target not in self.nodes:
+            return None
+        if source == target:
+            return [source], []
+        dist = {source: 0.0}
+        prev_node: dict[str, str] = {}
+        prev_link: dict[str, str] = {}
+        done: set[str] = set()
+        pq: list[tuple[float, str]] = [(0.0, source)]
+        while pq:
+            d, v = heapq.heappop(pq)
+            if v in done or d > dist.get(v, float("inf")):
+                continue
+            done.add(v)
+            if v == target:
+                nodes = [v]
+                links: list[str] = []
+                while nodes[-1] != source:
+                    links.append(prev_link[nodes[-1]])
+                    nodes.append(prev_node[nodes[-1]])
+                nodes.reverse()
+                links.reverse()
+                return nodes, links
+            for w, cost, lid in self.adj.get(v, ()):
+                nd = d + cost
+                if nd <= cutoff and nd < dist.get(w, float("inf")):
+                    dist[w] = nd
+                    prev_node[w] = v
+                    prev_link[w] = lid
+                    heapq.heappush(pq, (nd, w))
+        return None
+
     def _scipy_matrix(self) -> tuple[list[str], dict[str, int], object]:
         """CSR cacheada por grafo (una construcción, muchas rutas en PT-002)."""
         if self._scipy_cache is None:

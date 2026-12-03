@@ -210,6 +210,7 @@ def test_regla_sin_dato_es_gris(project, qgis_app):
 
 
 def test_constantes_sincronizadas_con_matsimkit():
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
     from qgis2matsim import counts_layers
     from matsimkit import calibration
 
@@ -352,6 +353,7 @@ def test_crs_personalizado_se_conserva(project, qgis_app):
 
 
 def test_coercion_int8_e_integer64():
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
     from qgis.core import QgsVectorLayer
     from qgis2matsim import counts_layers
 
