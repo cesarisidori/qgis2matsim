@@ -5,7 +5,10 @@ capas; la lectura de CSV/TSV y los temporales de descompresión viven en
 `csv_layers`, que se re-exporta aquí para la fachada `layers`.
 """
 
+import gzip
+import json
 import os
+import xml.etree.ElementTree as ET
 
 from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY, QgsProject,
                        QgsVectorLayer)
@@ -136,10 +139,146 @@ def _transfer_volumes_to_network(
     return updated
 
 
-def _simulation_crs(iface=None):
-    """CRS de las capas de resultados: proyecto → canvas → EPSG:4326."""
+#: Nombres (en minúsculas) con los que MATSim y qgis2matsim declaran el CRS
+#: de los DATOS: atributo del root de la red o `global.coordinateSystem`.
+_CRS_KEYS = ("coordinatereferencesystem", "coordinatesystem", "crs")
+
+
+def _normalize_crs_authid(value):
+    """``"EPSG:32720"`` (o ``"32720"``/URN mínimo) → ``"EPSG:32720"``.
+
+    ``None`` si el valor no identifica un código EPSG (p. ej. el placeholder
+    ``"Atlantis"`` de algunos configs de prueba): un CRS desconocido no debe
+    llegar a una capa como ``crs=Atlantis``.
+    """
+    from matsimkit.model import parse_epsg
+
+    code = parse_epsg(value)
+    return f"EPSG:{code}" if code is not None else None
+
+
+def _crs_from_attributes_elem(attributes):
+    """CRS declarado en un ``<attributes>`` de MATSim, como ``EPSG:XXXX``."""
+    if attributes is None:
+        return None
+    elems = getattr(attributes, "elems", None)
+    children = elems() if callable(elems) else attributes.findall("attribute")
+    for attribute in children:
+        name = (attribute.get("name") or "").strip().lower()
+        if name not in _CRS_KEYS:
+            continue
+        authid = _normalize_crs_authid(attribute.text)
+        if authid:
+            return authid
+    return None
+
+
+def _crs_from_network_root(root):
+    """CRS declarado en una red MATSim: atributo del root o ``<attributes>``."""
+    if root is None:
+        return None
+    for name in ("crs", "coordinateSystem", "coordinateReferenceSystem"):
+        authid = _normalize_crs_authid(root.get(name))
+        if authid:
+            return authid
+    return _crs_from_attributes_elem(root.find("attributes"))
+
+
+def _crs_from_network_file(path):
+    """CRS del root/``<attributes>`` de una red, sin parsear ``nodes``/``links``."""
+    if not path or not os.path.isfile(path):
+        return None
+    opener = gzip.open if path.lower().endswith(".gz") else open
+    try:
+        with opener(path, "rb") as handle:
+            for event, elem in ET.iterparse(handle, events=("start", "end")):
+                if elem.tag == "network":
+                    authid = _crs_from_network_root(elem)
+                    if authid:
+                        return authid
+                    if event == "end":
+                        return None
+                elif elem.tag == "attributes":
+                    if event == "end":
+                        return _crs_from_attributes_elem(elem)
+                elif elem.tag in ("nodes", "links"):
+                    # El CRS solo puede estar en el root o su `<attributes>`
+                    # inicial; el resto de la red no se lee.
+                    return None
+    except (OSError, ET.ParseError):
+        return None
+    return None
+
+
+def _crs_from_config(config_path):
+    """``global.coordinateSystem`` del config de la corrida (vía matsimkit)."""
+    if not config_path or not os.path.isfile(config_path):
+        return None
+    try:
+        from matsimkit.io import load_file
+
+        doc = load_file(config_path)
+        if getattr(doc, "format", "") != "config":
+            return None
+        return _normalize_crs_authid(doc.param("global", "coordinateSystem"))
+    except Exception:  # noqa: BLE001 - un config roto no impide cargar capas
+        return None
+
+
+def _crs_from_export_json(output_dir):
+    """``crs`` del ``export.json`` que matsimkit deja al exportar el escenario."""
+    if not output_dir:
+        return None
+    try:
+        with open(os.path.join(output_dir, "export.json"),
+                  encoding="utf-8") as handle:
+            payload = json.load(handle)
+        return _normalize_crs_authid(payload.get("crs"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _resolve_data_crs(output_dir, network_path=None, config_path=None):
+    """``(authid, fuente)`` del CRS DECLARADO por los datos, o ``(None, None)``.
+
+    Prioridad: red de salida (root/``<attributes>``) → ``export.json`` del
+    escenario → ``global.coordinateSystem`` del config. Las tres son
+    declaraciones del DATO; el CRS del proyecto no participa aquí.
+    """
+    if output_dir and network_path is None:
+        from .run_logic import find_output_network
+
+        name = find_output_network(output_dir)
+        if name:
+            network_path = os.path.join(output_dir, name)
+    authid = _crs_from_network_file(network_path)
+    if authid:
+        return authid, "network"
+    authid = _crs_from_export_json(output_dir)
+    if authid:
+        return authid, "export.json"
+    if config_path is None and output_dir:
+        config_path = vc_logic.find_output_config(output_dir)
+    authid = _crs_from_config(config_path)
+    if authid:
+        return authid, "config"
+    return None, None
+
+
+def _simulation_crs(iface=None, output_dir=None):
+    """CRS de las capas de resultados: DATO → proyecto → canvas → EPSG:4326.
+
+    ``output_dir`` permite resolver el CRS que declara la propia salida
+    (red/``export.json``/config). El CRS del proyecto NO es una inferencia
+    válida del dato: solo es el último recurso, y
+    `apply_simulation_outputs` avisa en el log cuando se llega a él.
+    """
     from qgis.core import QgsCoordinateReferenceSystem, QgsProject
 
+    if output_dir:
+        authid, _source = _resolve_data_crs(output_dir)
+        if authid:
+            return QgsCoordinateReferenceSystem(authid)
     crs = QgsProject.instance().crs()
     if not crs.isValid() and iface is not None:
         canvas = iface.mapCanvas()
@@ -148,6 +287,39 @@ def _simulation_crs(iface=None):
     if not crs.isValid():
         crs = QgsCoordinateReferenceSystem("EPSG:4326")
     return crs
+
+
+def _file_key(path):
+    """Clave de comparación de rutas (absoluta, symlinks resueltos)."""
+    try:
+        return os.path.normcase(os.path.realpath(path))
+    except OSError:
+        return os.path.normcase(os.path.abspath(path))
+
+
+def _project_network_crs(prepared):
+    """CRS de la capa del proyecto que carga el MISMO ``network.xml``.
+
+    Respaldo cuando el archivo no declara CRS: la red ya cargada (p. ej.
+    «MATSim links») conserva el CRS real con el que se abrió. No se usa el
+    CRS del proyecto a secas, solo una capa cuyo ``source`` apunta al mismo
+    archivo de red de esta salida.
+    """
+    network = prepared.get("network") or {}
+    targets = {_file_key(path) for path in
+               (network.get("path"), network.get("source")) if path}
+    if not targets:
+        return None
+    for layer in QgsProject.instance().mapLayers().values():
+        if not isinstance(layer, QgsVectorLayer) or not layer.isValid():
+            continue
+        source = (layer.source() or "").split("|", 1)[0]
+        if not source or _file_key(source) not in targets:
+            continue
+        crs = layer.crs()
+        if crs.isValid():
+            return crs.authid()
+    return None
 
 
 def _trips_layer_from_rows(rows, layer_name, crs_authid):
@@ -185,6 +357,11 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
     temporales y cálculo puro. Ninguna capa se crea ni se registra en el
     proyecto; de eso se encarga `apply_simulation_outputs` en el hilo GUI.
 
+    ``crs_authid`` es el CRS de **último recurso** (proyecto/canvas): si la
+    red de salida, el ``export.json`` o el config declaran CRS, ese gana y
+    queda en ``prepared["crs_authid"]`` junto con ``prepared["crs_source"]``
+    (``"network"``/``"export.json"``/``"config"``/``"fallback"``).
+
     Returns:
         ``(prepared, avisos)``: dict con filas/tuplas y configuración de la
         corrida (lo consume `apply_simulation_outputs`) y los avisos de lectura.
@@ -215,6 +392,7 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
     prepared: dict = {
         "output_dir": output_dir,
         "crs_authid": crs_authid,
+        "crs_source": "fallback",
         "k_factor": k_factor,
         "flow_capacity_factor": flow_capacity_factor,
         "sample_scale": sample_scale,
@@ -254,6 +432,7 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
         return None, base
 
     # 1. Red de salida: filas planas (id + atributos + extremos), sin capa.
+    declared_network_crs = None
     network_file = find_output_network(output_dir)
     if network_file:
         original_network_file = network_file
@@ -264,6 +443,7 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
             try:
                 from matsimkit.io import load_file
                 doc = load_file(network_path)
+                declared_network_crs = _crs_from_network_root(doc.root)
                 if (getattr(doc, "format", "") == "network"
                         and doc.links and doc.nodes):
                     links_elem = doc.root.find("links")
@@ -303,6 +483,10 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
                         prepared["network"] = {
                             "name": original_network_file,
                             "file": network_file,
+                            "path": os.path.abspath(network_path),
+                            "source": os.path.abspath(
+                                os.path.join(output_dir,
+                                             original_network_file)),
                             "links": links,
                         }
                     else:
@@ -316,6 +500,22 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
             except Exception as e:
                 warnings.append(
                     f"No se pudo cargar la red: {network_file} ({e})")
+
+    # El CRS de las capas es el que declara el DATO: red → export.json →
+    # config. El `crs_authid` que llega de la GUI (proyecto/canvas) solo vale
+    # si ninguna de las tres fuentes lo declara; el aviso y el log se emiten
+    # en `apply_simulation_outputs`, donde se conoce el último respaldo
+    # (una capa del proyecto sobre la misma red).
+    data_crs, crs_source = declared_network_crs, "network"
+    if not data_crs:
+        data_crs = _crs_from_export_json(output_dir)
+        crs_source = "export.json" if data_crs else None
+    if not data_crs:
+        data_crs = _crs_from_config(config_path)
+        crs_source = "config" if data_crs else None
+    if data_crs:
+        prepared["crs_authid"] = data_crs
+        prepared["crs_source"] = crs_source
 
     # 2. Volúmenes de links: CSV/TSV + linkstats (si hay).
     links_file = find_output_links(output_dir)
@@ -420,6 +620,21 @@ def apply_simulation_outputs(prepared, iface=None) -> tuple[list[str], list[str]
     network_layer = None
     k_factor = prepared["k_factor"]
     crs_authid = prepared["crs_authid"]
+    if prepared.get("crs_source") == "fallback":
+        # Último respaldo antes del aviso: una capa del proyecto que ya carga
+        # ESTA misma red trae el CRS real con el que se abrió.
+        project_authid = _project_network_crs(prepared)
+        if project_authid:
+            crs_authid = project_authid
+        else:
+            from qgis.core import Qgis, QgsMessageLog
+
+            message = (
+                "CRS de los resultados no declarado por los datos "
+                "(red/config/export.json); se usa el CRS del proyecto "
+                f"{crs_authid}. No se infiere el CRS del dato.")
+            warnings.append(message)
+            QgsMessageLog.logMessage(message, "QGIS2MATSim", Qgis.Warning)
     flow_capacity_factor = prepared["flow_capacity_factor"]
     sample_scale = prepared["sample_scale"]
     capacity_period_s = prepared["capacity_period_s"]
@@ -590,6 +805,6 @@ def load_simulation_outputs(output_dir, iface=None, *, k_factor=None,
     if not output_dir or not os.path.isdir(output_dir):
         return [], ["Directorio de salida no existe o no es válido"]
     prepared, _warnings = prepare_simulation_outputs(
-        output_dir, _simulation_crs(iface).authid(),
+        output_dir, _simulation_crs(iface, output_dir).authid(),
         k_factor=k_factor, peak_hour=peak_hour)
     return apply_simulation_outputs(prepared, iface)

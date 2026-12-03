@@ -58,15 +58,30 @@ def _write_output_links_zst(path, rows):
     return path
 
 
-def _write_output_network_xml(path):
-    """Escribe un output_network.xml mínimo."""
-    content = '''<?xml version="1.0" encoding="UTF-8"?>
+def _write_output_network_xml(path, crs=None, coordinates=None):
+    """Escribe un output_network.xml mínimo.
+
+    ``crs`` se declara como lo hace MATSim/qgis2matsim, en
+    ``<attributes><attribute name="coordinateReferenceSystem">``.
+    ``coordinates`` permite usar coordenadas reales (p. ej. UTM 20S) para que
+    el CRS declarado sea coherente con la geometría del fixture.
+    """
+    if coordinates is None:
+        coordinates = ((0.0, 0.0), (1000.0, 0.0), (2000.0, 0.0))
+    attributes = ""
+    if crs:
+        attributes = f"""
+    <attributes>
+        <attribute name="coordinateReferenceSystem" class="java.lang.String">{crs}</attribute>
+    </attributes>"""
+    nodes = "\n".join(
+        f'        <node id="{index}" x="{x}" y="{y}" z="0.0"/>'
+        for index, (x, y) in enumerate(coordinates, start=1))
+    content = f'''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE network SYSTEM "http://www.matsim.org/files/dtd/network_v1.dtd">
-<network>
+<network>{attributes}
     <nodes>
-        <node id="1" x="0.0" y="0.0" z="0.0"/>
-        <node id="2" x="1000.0" y="0.0" z="0.0"/>
-        <node id="3" x="2000.0" y="0.0" z="0.0"/>
+{nodes}
     </nodes>
     <links>
         <link id="l1" from="1" to="2" length="1000.0" freespeed="50.0" capacity="1800" permlanes="1" oneway="true" modes="car"/>
@@ -931,6 +946,86 @@ def test_decompress_to_temp_is_registered_and_cleaned(qgis_app, tmp_path):
     removed = cleanup_temp_files([temp_path])
     assert removed == 1
     assert not os.path.exists(temp_path)
+
+
+#: Nodos reales en EPSG:32720 (UTM 20S, Montevideo) como los de la salida
+#: capturada: easting 702 516-726 207, northing 6 337 938-6 365 716.
+_UTM20S_NODES = ((702516.0, 6337938.0), (705000.0, 6340000.0),
+                 (726207.0, 6365716.0))
+
+
+def _write_trips_csv(path, nodes):
+    """Escribe un output_trips.csv mínimo con coordenadas de ``nodes``."""
+    (start_x, start_y), _mid, (end_x, end_y) = nodes
+    path.write_text(
+        "person;trip_number;trip_id;dep_time;trav_time;wait_time;"
+        "traveled_distance;euclidean_distance;main_mode;"
+        "longest_distance_mode;modes;start_activity_type;"
+        "end_activity_type;start_x;start_y;end_x;end_y\n"
+        f"1;1;1_1;06:00:00;00:10:00;00:00:00;38000;1000;car;walk;"
+        f"walk-car-walk;h;w;{start_x};{start_y};{end_x};{end_y}\n",
+        encoding="utf-8")
+    return path
+
+
+def test_results_layers_use_network_crs_not_project_crs(
+        project, qgis_app, tmp_path):
+    """La red declara EPSG:32720 (UTM 20S): red y trips usan 32720, no el proyecto."""
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_output_network_xml(output_dir / "output_network.xml",
+                              crs="EPSG:32720", coordinates=_UTM20S_NODES)
+    _write_trips_csv(output_dir / "output_trips.csv", _UTM20S_NODES)
+
+    loaded, warnings = load_simulation_outputs(str(output_dir), _Iface())
+
+    assert project.crs().authid() == "EPSG:25832"  # fixture: distinto del dato
+    network_layer = next(layer for layer in project.mapLayers().values()
+                         if "Resultados" in layer.name())
+    trips_layer = next(layer for layer in project.mapLayers().values()
+                       if layer.name().startswith("MATSim Output Trips"))
+    assert network_layer.crs().authid() == "EPSG:32720"
+    assert trips_layer.crs().authid() == "EPSG:32720"
+    first_point = next(network_layer.getFeatures()).geometry().asPolyline()[0]
+    assert first_point.x() == pytest.approx(702516.0)  # UTM 20S, no lon/lat
+    assert not [w for w in warnings
+                if "CRS de los resultados no declarado" in w]
+
+
+def test_results_layers_fallback_to_project_crs_with_warning(
+        project, qgis_app, tmp_path):
+    """Red sin CRS declarado: cae al CRS del proyecto y lo avisa."""
+    from qgis2matsim.layers import load_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_output_network_xml(output_dir / "output_network.xml")
+
+    _loaded, warnings = load_simulation_outputs(str(output_dir), _Iface())
+
+    network_layer = next(layer for layer in project.mapLayers().values()
+                         if "Resultados" in layer.name())
+    assert network_layer.crs().authid() == "EPSG:25832"
+    assert any("CRS de los resultados no declarado por los datos" in warning
+               for warning in warnings), warnings
+
+
+def test_prepare_transports_data_crs_from_network(qgis_app, tmp_path):
+    """El worker resuelve el CRS del DATO y lo transporta en ``prepared``."""
+    from qgis2matsim.results_layers import prepare_simulation_outputs
+
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    _write_output_network_xml(output_dir / "output_network.xml",
+                              crs="EPSG:32720", coordinates=_UTM20S_NODES)
+
+    prepared, _warnings = prepare_simulation_outputs(
+        str(output_dir), "EPSG:25832")
+
+    assert prepared["crs_authid"] == "EPSG:32720"
+    assert prepared["crs_source"] == "network"
 
 
 if __name__ == "__main__":
