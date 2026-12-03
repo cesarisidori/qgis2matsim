@@ -114,25 +114,60 @@ TRIPS_MODE_COLORS = {
     "freight": "#5d4037",
 }
 
+#: Ancho por ``traveled_distance`` (metros, lineal y recortado): los viajes
+#: cortos no se ven como agujas y los largos dominan el mapa sin espesarse
+#: infinito. ``≤ min`` → ancho mínimo; ``≥ max`` → ancho máximo.
+TRIPS_WIDTH_MIN_M = 500.0
+TRIPS_WIDTH_MAX_M = 15000.0
+TRIPS_WIDTH_MIN_MM = 0.15
+TRIPS_WIDTH_MAX_MM = 1.2
+
+
+def _trips_width_expression() -> str:
+    """Expresión del ancho de trazo (mm) por ``traveled_distance``.
+
+    NULL (campo ausente) hace que la propiedad data-defined caiga al ancho
+    estático del símbolo.
+    """
+    span = TRIPS_WIDTH_MAX_M - TRIPS_WIDTH_MIN_M
+    return (f'({TRIPS_WIDTH_MIN_MM:g} + {TRIPS_WIDTH_MAX_MM - TRIPS_WIDTH_MIN_MM:g} '
+            f'* clamp(0, ("traveled_distance" - {TRIPS_WIDTH_MIN_M:g}) '
+            f'/ {span:g}, 1))')
+
 
 def _apply_trips_symbology(layer):
-    """Rule-based por ``main_mode`` + ELSE gris (300k líneas OD: sin clasificar
-    se ven todas iguales y el mapa es un bloque opaco)."""
-    from qgis.core import QgsLineSymbol, QgsRuleBasedRenderer
+    """Rule-based por ``main_mode`` (color) con ancho por ``traveled_distance``.
 
-    if "main_mode" not in [f.name() for f in layer.fields()]:
+    300k líneas OD sin clasificar se ven como un bloque opaco; el color
+    distingue el modo y el ancho muestra la jerarquía de distancia.
+    """
+    from qgis.core import QgsLineSymbol, QgsProperty, QgsRuleBasedRenderer
+
+    field_names = [f.name() for f in layer.fields()]
+    if "main_mode" not in field_names:
         return False
+    width_expr = None
+    if "traveled_distance" in field_names:
+        width_expr = _trips_width_expression()
+
+    def _symbol(color: str, width: str) -> QgsLineSymbol:
+        symbol = QgsLineSymbol.createSimple(
+            {"color": color, "width": width, "line_style": "solid"})
+        if width_expr:
+            symbol.symbolLayer(0).setDataDefinedProperty(
+                symbol.symbolLayer(0).Property.StrokeWidth,
+                QgsProperty.fromExpression(width_expr))
+        return symbol
+
     root_rule = QgsRuleBasedRenderer.Rule(None)
     for mode, color in TRIPS_MODE_COLORS.items():
-        symbol = QgsLineSymbol.createSimple(
-            {"color": color, "width": "0.26", "line_style": "solid"})
+        symbol = _symbol(color, "0.26")
         symbol.setOpacity(0.4)
         rule = QgsRuleBasedRenderer.Rule(symbol)
         rule.setFilterExpression(f'"main_mode" = \'{mode}\'')
         rule.setLabel(mode)
         root_rule.appendChild(rule)
-    symbol_else = QgsLineSymbol.createSimple(
-        {"color": "#9e9e9e", "width": "0.22", "line_style": "solid"})
+    symbol_else = _symbol("#9e9e9e", "0.22")
     symbol_else.setOpacity(0.4)
     rule_else = QgsRuleBasedRenderer.Rule(symbol_else)
     rule_else.setFilterExpression("ELSE")
