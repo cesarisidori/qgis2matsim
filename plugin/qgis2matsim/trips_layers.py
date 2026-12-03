@@ -7,17 +7,7 @@ import xml.etree.ElementTree as ET
 from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsVectorLayer
 
 
-def _to_float(value) -> float | None:
-    """Float finito desde texto/número, o ``None``."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = float(str(value).replace(",", "."))
-    except (TypeError, ValueError):
-        return None
-    if number != number or number in (float("inf"), float("-inf")):
-        return None
-    return number
+from .text_values import _to_float  # noqa: F401 - nombre histórico re-exportado
 
 
 _TRIP_FIELDS = (

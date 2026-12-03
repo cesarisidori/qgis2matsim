@@ -11,7 +11,7 @@ import atexit
 import os
 import re
 
-from .trips_layers import _to_float
+from .text_values import _to_float
 
 
 def _read_csv_with_detection(csv_path: str) -> tuple[list[dict], list[str]]:
@@ -70,10 +70,17 @@ _FLOAT_TEXT = re.compile(
 _BOOL_TEXT = frozenset(("true", "false"))
 #: Filas no vacías que se escanean por campo al inferir el tipo.
 _TYPE_SAMPLE_ROWS = 100
+#: Rango del campo ``integer`` del proveedor de memoria de QGIS (int32). Un
+#: valor fuera de rango hace que ``addFeatures`` RECHACE el feature (devuelve
+#: False sin excepción) y la capa queda vacía: los node-ids de MATSim
+#: (11 dígitos) lo desbordan. En la URI del provider el 64-bit se llama
+#: ``long`` ( typeName ``int8``): ``longlong``/``bigint`` NO existen y el
+#: provider los acepta en silencio creando un STRING.
+_INT32_MIN, _INT32_MAX = -(2**31), 2**31 - 1
 
 
 def _sample_values(rows, field_name, limit=_TYPE_SAMPLE_ROWS):
-    """Primeros ``limit`` valores no vacíos de un campo."""
+    """Primeros ``limit`` valores no vacíos de un campo (``None`` = todos)."""
     values = []
     for row in rows:
         value = row.get(field_name)
@@ -82,9 +89,37 @@ def _sample_values(rows, field_name, limit=_TYPE_SAMPLE_ROWS):
         if isinstance(value, str) and not value.strip():
             continue
         values.append(value)
-        if len(values) >= limit:
+        if limit is not None and len(values) >= limit:
             break
     return values
+
+
+def _int32_overflow(values) -> bool:
+    """¿Alguno de los valores enteros-texto excede el rango de ``int32``?"""
+    for value in values:
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int):
+            if not (_INT32_MIN <= value <= _INT32_MAX):
+                return True
+            continue
+        text = str(value).strip()
+        if _INT_TEXT.fullmatch(text) \
+                and not (_INT32_MIN <= int(text) <= _INT32_MAX):
+            return True
+    return False
+
+
+def _int_like(values) -> bool:
+    """¿Todos los valores son enteros textuales (``_INT_TEXT`` o ``int``)?"""
+    for value in values:
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            continue
+        if not _INT_TEXT.fullmatch(str(value).strip()):
+            return False
+    return True
 
 
 def _infer_field_type(values) -> str:
@@ -117,7 +152,7 @@ def _infer_field_type(values) -> str:
     if kinds == {"bool"}:
         return "bool"
     if kinds == {"int"}:
-        return "integer"
+        return "long" if _int32_overflow(values) else "integer"
     if kinds <= {"int", "double"}:
         return "double"
     return "string"
@@ -140,7 +175,7 @@ def _coerce_field_value(value, field_type):
         if lowered in ("false", "0", "no"):
             return False
         return None
-    if field_type == "integer":
+    if field_type in ("integer", "long"):
         number = _to_float(value)
         return None if number is None else int(number)
     if field_type == "double":
@@ -155,7 +190,11 @@ def _create_memory_layer_from_csv(rows, fieldnames, layer_name):
     ``None?...`` (no ``LineString``), para que QGIS no invente features con
     geometría vacía y para que la tabla pueda vivir sola en el proyecto.
     Los tipos se infieren sobre una muestra de filas no vacías por campo
-    (ver `_infer_field_type`).
+    (ver `_infer_field_type`); los ``integer`` se re-verifican sobre TODAS
+    las filas porque la muestra de 100 filas puede no ver lo que rompe al
+    provider: un node-id fuera de int32 hace que ``addFeatures`` rechace el
+    feature (capa vacía, sin excepción) y ids compuestos ``49729_100731``
+    o prefijados ``s40152`` exigen ``string``, no ``integer``.
     """
     from qgis.core import QgsVectorLayer, QgsFeature
 
@@ -163,6 +202,12 @@ def _create_memory_layer_from_csv(rows, fieldnames, layer_name):
     field_defs = []
     for field_name in fieldnames:
         field_type = _infer_field_type(_sample_values(rows, field_name))
+        if field_type == "integer":
+            all_values = _sample_values(rows, field_name, limit=None)
+            if not _int_like(all_values):
+                field_type = "string"
+            elif _int32_overflow(all_values):
+                field_type = "long"
         field_types[field_name] = field_type
         field_defs.append(f"field={field_name}:{field_type}")
 

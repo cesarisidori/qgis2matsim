@@ -72,9 +72,11 @@ def find_nearest_link(layer, point: QgsPointXY, tolerance: float):
     if not candidate_ids:
         return None
 
-    # Encontrar el más cercano
+    # Encontrar el más cercano. Empate EXACTO (calle partida: el punto cae
+    # sobre el trazo común de varios links) → gana el fid MENOR, para que el
+    # resultado no dependa del orden arbitrario del set del índice.
     best_feature = None
-    best_distance = float('inf')
+    best_key = None
 
     for fid in candidate_ids:
         request = QgsFeatureRequest().setFilterFid(fid).setLimit(1)
@@ -82,11 +84,12 @@ def find_nearest_link(layer, point: QgsPointXY, tolerance: float):
             geom = feat.geometry()
             if geom and not geom.isNull():
                 dist = geom.distance(QgsGeometry.fromPointXY(point))
-                if dist < best_distance:
-                    best_distance = dist
+                key = (dist, fid)
+                if best_key is None or key < best_key:
+                    best_key = key
                     best_feature = feat
 
-    if best_feature and best_distance <= tolerance:
+    if best_feature and best_key[0] <= tolerance:
         return best_feature
     return None
 
