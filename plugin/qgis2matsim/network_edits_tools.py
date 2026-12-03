@@ -23,6 +23,7 @@ from .edit_logic import (LINK_DEFAULTS, attr_text, layer_gpkg_path,
                          next_numeric_id, session_table)
 from .network_edits import (apply_bidirectional_link, apply_node_move,
                             apply_reverse_link)
+from .quick_adjust_logic import _quoted
 from .session_layers import _nearest_node_id, _pythonize
 from .split_logic import (apply_split, count_referencing_facilities,
                           format_split_summary, nearest_link, split_plan)
@@ -64,10 +65,10 @@ def _node_coordinates(nodes_layer, node_id):
 
     Prefiere las columnas ``x``/``y`` (las que materializa el export); si no
     son numéricas cae a la geometría del punto. La expresión usa el campo
-    ``id`` (no recorre la capa entera) y escapa la comilla simple.
+    ``id`` (no recorre la capa entera) y el mismo escapado que
+    ``quick_adjust_logic._quoted`` (comilla, barra invertida y controles).
     """
-    text = str(node_id).replace("'", "''")
-    request = QgsFeatureRequest().setFilterExpression(f"\"id\" = '{text}'")
+    request = QgsFeatureRequest().setFilterExpression(f"\"id\" = {_quoted(node_id)}")
     for feature in nodes_layer.getFeatures(request):
         x, y = _pythonize(feature["x"]), _pythonize(feature["y"])
         try:
@@ -196,6 +197,12 @@ class NetworkEditsTools:
             try:
                 result = apply_split(gpkg, plan)
             except ValueError as exc:
+                # DECISIÓN: el tool queda ARMADO tras un ValueError (plan
+                # invalidado por un cambio de estado, p. ej. capas recargadas
+                # o el link ya no existe). El usuario puede elegir otro link
+                # o Esc; desactivarlo obligaría a relanzar la acción desde el
+                # menú. Los errores inesperados van al except externo, que
+                # tampoco desactiva para no romper un tool sano.
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim", f"No se aplicó el corte: {exc}")
                 return

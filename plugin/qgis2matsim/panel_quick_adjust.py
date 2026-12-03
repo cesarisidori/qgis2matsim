@@ -405,7 +405,9 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
                 # no materializó vol_<h>.
                 simulated_hour = self._linkstats_hourly.get(hour)
         else:
-            observed = self._observed_daily
+            # Diario: si la calibración no trae observado, cae al total de la
+            # capa «Conteos» (fila hora=0) antes de mostrar «sin conteo».
+            observed = self._daily_total()
             simulated_hour = None
 
         if observed is None:

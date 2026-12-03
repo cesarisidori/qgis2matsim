@@ -218,6 +218,23 @@ def test_validate_run_inputs_mensajes(paths):
         paths["java"], paths["jar"], "Main", 8, paths["config"], ".")
 
 
+def test_validate_run_inputs_rechaza_config_no_xml(paths, tmp_path):
+    """Apuntar el campo del dock a export.json (error real de la prueba
+    manual) se rechaza ANTES de lanzar, no con un traceback de MATSim."""
+    no_xml = tmp_path / "export.json"
+    no_xml.write_text('{"crs": 32720}', encoding="utf-8")
+    error = validate_run_inputs(paths["java"], paths["jar"], "Main", 8,
+                                str(no_xml), paths["output"])
+    assert "no parece XML" in error and str(no_xml) in error
+    # El sniff mira el CONTENIDO: un .xml que empieza por '<' pasa aunque
+    # la extensión no sea .xml; un .json renombrado a .xml no engaña.
+    renombrado = tmp_path / "config.xml"
+    renombrado.write_text('{"no": "xml"}', encoding="utf-8")
+    assert "no parece XML" in validate_run_inputs(
+        paths["java"], paths["jar"], "Main", 8, str(renombrado),
+        paths["output"])
+
+
 def test_validate_run_inputs_rechaza_rooted_sin_unidad():
     """Windows: `\\out` es `isabs` pero depende del cwd de QGIS; se rechaza."""
     if os.name != "nt":
@@ -901,7 +918,8 @@ def test_find_output_network_prefiere_el_nombre_exacto(tmp_path):
 
 
 def test_find_output_network_sufijos_soportados(tmp_path):
-    """`.xml.gz/.lz4/.zst/.xml` (los cuatro `CompressionType` de MATSim)."""
+    """`.xml.gz/.zst/.xml` legibles; el `.lz4` se EXCLUYE (nadie lo
+    descomprime) y lo detecta `find_output_lz4_network` para avisar."""
     assert run_logic.find_output_network(str(tmp_path)) == ""
     assert run_logic.find_output_network("") == ""
     (tmp_path / "output_network.xml.zst").write_bytes(b"")
@@ -910,21 +928,25 @@ def test_find_output_network_sufijos_soportados(tmp_path):
     (tmp_path / "otra_cosa.xml").write_bytes(b"")
     assert run_logic.find_output_network(str(tmp_path)) == (
         "output_network.xml.zst")
-    # El orden de preferencia es gz > lz4 > zst > xml: un comprimido gana al
-    # `.xml` plano (MATSim escribe una sola variante según `compressionType`).
+    # Un comprimido gana al `.xml` plano (MATSim escribe una sola variante
+    # según `compressionType`).
     (tmp_path / "output_network.xml").write_bytes(b"")
     assert run_logic.find_output_network(str(tmp_path)) == (
         "output_network.xml.zst")
     (tmp_path / "output_network.xml.lz4").write_bytes(b"")
     assert run_logic.find_output_network(str(tmp_path)) == (
-        "output_network.xml.lz4")
+        "output_network.xml.zst")
     (tmp_path / "output_network.xml.gz").write_bytes(b"")
     assert run_logic.find_output_network(str(tmp_path)) == (
         "output_network.xml.gz")
-    for name in ("output_network.xml.gz", "output_network.xml.lz4",
-                 "output_network.xml.zst"):
+    for name in ("output_network.xml.gz", "output_network.xml.zst"):
         (tmp_path / name).unlink()
     assert run_logic.find_output_network(str(tmp_path)) == "output_network.xml"
+    # Solo lz4: no hay red legible, pero sí hay aviso dedicado.
+    (tmp_path / "output_network.xml").unlink()
+    assert run_logic.find_output_network(str(tmp_path)) == ""
+    assert run_logic.find_output_lz4_network(str(tmp_path)) == (
+        "output_network.xml.lz4")
     assert run_logic.find_output_network(str(tmp_path / "no-existe")) == ""
 
 

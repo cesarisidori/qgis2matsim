@@ -154,6 +154,18 @@ def test_sufijos_prefieren_csv_y_descubren_runid(tmp_path):
     assert outputs.find_output_scorestats(root) == "run7.scorestats.csv"
 
 
+def test_red_lz4_no_se_sirve_como_red_legible(tmp_path):
+    """El plugin no descomprime lz4: la red .lz4 no es 'la red de salida'
+    legible, pero se detecta para avisar en vez de un «no hay red» genérico."""
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "output_network.xml.lz4").write_bytes(b"fake")
+    assert outputs.find_output_network(root) == ""
+    assert outputs.find_output_lz4_network(root) == "output_network.xml.lz4"
+    (root / "output_network.xml.gz").write_bytes(b"")
+    assert outputs.find_output_network(root) == "output_network.xml.gz"
+
+
 def test_dashboard_usa_el_csv_real_del_controler(tmp_path, yaml_module):
     root = tmp_path / "out"
     root.mkdir()

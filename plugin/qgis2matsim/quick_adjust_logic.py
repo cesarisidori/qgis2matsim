@@ -122,6 +122,10 @@ def calculate_geh(simulated: float | None,
         return None
     if simulated <= 0 and observed <= 0:
         return 0.0
+    if simulated <= 0 or observed <= 0:
+        # (5, -5) daría división por cero: GEH no está definido con un
+        # volumen no positivo (ni simulado ni observado puede ser negativo).
+        return None
     return math.sqrt(2.0 * (simulated - observed) ** 2 / (simulated + observed))
 
 
@@ -143,22 +147,29 @@ def normalize_modes(text) -> str:
     return ",".join(part for part in parts if part)
 
 
+def _positive_number_warnings(value, label: str, zero_risk: str) -> list[str]:
+    """Avisos de un campo numérico > 0 (None/strings no numéricos incluidos)."""
+    if value is None:
+        return [f"{label} vacío"]
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return [f"{label} no es un número válido: {value!r}"]
+    if number <= 0:
+        return [zero_risk]
+    return []
+
+
 def validate_capacity(value) -> list[str]:
     """Avisos de capacidad (no bloquea: solo describe el riesgo)."""
-    if value is None:
-        return ["capacidad vacía"]
-    if float(value) <= 0:
-        return ["capacidad ≤ 0: el link no admitirá flujo"]
-    return []
+    return _positive_number_warnings(
+        value, "capacidad", "capacidad ≤ 0: el link no admitirá flujo")
 
 
 def validate_permlanes(value) -> list[str]:
     """Avisos de permlanes (número de carriles)."""
-    if value is None:
-        return ["permlanes vacío"]
-    if float(value) <= 0:
-        return ["permlanes ≤ 0: sin carriles el link es inutilizable"]
-    return []
+    return _positive_number_warnings(
+        value, "permlanes", "permlanes ≤ 0: sin carriles el link es inutilizable")
 
 
 def validate_modes(text) -> list[str]:

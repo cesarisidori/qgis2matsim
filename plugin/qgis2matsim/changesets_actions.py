@@ -57,11 +57,40 @@ def replay_activated_changeset(gpkg: str) -> dict:
     scenario = Scenario.edit_session(gpkg)
     try:
         counts = {"links": int(scenario.sync_links_table()),
-                  "nodes": int(scenario.sync_nodes_table())}
+                  "nodes": int(scenario.sync_nodes_table()),
+                  # Entradas del journal que el replay NO pudo reaplicar:
+                  # activar una variante las silencia si nadie las mira.
+                  "ignored": list((scenario.journal_report or {})
+                                  .get("ignored") or [])}
         scenario.conn.commit()
         return counts
     finally:
         scenario.close()
+
+
+def editable_session_layers(gpkg: str) -> list[str]:
+    """Nombres de las capas del GPKG de sesión que están EN EDICIÓN.
+
+    Activar una variante reescribe ``mk_links``/``mk_nodes`` y recarga las
+    capas: un buffer sin confirmar se perdería en silencio. La UI debe
+    bloquear la activación mientras existan (hilo GUI).
+    """
+    from qgis.core import QgsProject
+
+    from .session_layers import _dataset_path, _normalized
+
+    key = _normalized(gpkg)
+    editable: list[str] = []
+    for layer in QgsProject.instance().mapLayers().values():
+        source = layer.source() or ""
+        if not source:
+            continue
+        if _normalized(_dataset_path(source)) != key:
+            continue
+        if getattr(layer, "isEditable", lambda: False)() \
+                and layer.editBuffer() is not None:
+            editable.append(layer.name())
+    return editable
 
 
 def reload_gpkg_layers(gpkg: str) -> int:
@@ -264,6 +293,12 @@ def create_changesets_dialog(iface, parent=None):
                 if not name:
                     raise ChangesetsError(
                         "selecciona una variante en la lista para activarla.")
+                editable = editable_session_layers(self.gpkg)
+                if editable:
+                    raise ChangesetsError(
+                        "capas de sesión en edición (" + ", ".join(editable)
+                        + "): confirma o descarta sus cambios antes de "
+                        "activar la variante, o se perderían sin aviso.")
                 answer = QMessageBox.question(
                     self, "Activar changeset",
                     f"Activar '{name}' reemplaza el journal actual y recarga "
@@ -281,6 +316,19 @@ def create_changesets_dialog(iface, parent=None):
                     f"({result['entries']} entrada(s)); tablas "
                     f"links={synced['links']}, nodes={synced['nodes']}; "
                     f"{reloaded} capa(s) recargada(s).")
+                ignored = synced.get("ignored") or []
+                if ignored and self.iface is not None:
+                    detail = "; ".join(
+                        f"{entry.get('entity_type')} "
+                        f"'{entry.get('entity_id')}': {entry.get('reason')}"
+                        for entry in ignored[:5])
+                    if len(ignored) > 5:
+                        detail += f" …y {len(ignored) - 5} más"
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"{len(ignored)} entrada(s) del journal no se "
+                        f"pudieron reaplicar ({detail}): el GPKG puede quedar "
+                        "desincronizado del journal.")
                 if self.iface is not None:
                     self.iface.messageBar().pushSuccess(
                         "QGIS2MATSim",

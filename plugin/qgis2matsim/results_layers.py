@@ -368,8 +368,8 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
         ``prepared["temp_files"]`` son los temporales de descompresión de ESTA
         lectura: `apply_simulation_outputs` borra solo esos.
     """
-    from .run_logic import (find_output_links, find_output_network,
-                            find_output_trips)
+    from .run_logic import (find_output_links, find_output_lz4_network,
+                            find_output_network, find_output_trips)
     from matsimkit.calibration import canonical_link_id
     from matsimkit.compress import is_zst_available
 
@@ -434,6 +434,13 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
     # 1. Red de salida: filas planas (id + atributos + extremos), sin capa.
     declared_network_crs = None
     network_file = find_output_network(output_dir)
+    if not network_file:
+        lz4_network = find_output_lz4_network(output_dir)
+        if lz4_network:
+            warnings.append(
+                f"La red de salida usa compresión lz4 ({lz4_network}): el "
+                "plugin solo descomprime .gz/.zst. Cambia compressionType a "
+                "gzip en el config o descomprímela a mano.")
     if network_file:
         original_network_file = network_file
         network_path = os.path.join(output_dir, network_file)

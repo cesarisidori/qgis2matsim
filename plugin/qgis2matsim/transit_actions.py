@@ -26,6 +26,7 @@ undoables). El dock avisa de que basta con exportar para verlas en el XML.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 
 TRANSIT_DOCK_OBJECT_NAME = "qgis2matsimTransitDock"
@@ -116,11 +117,54 @@ def _ensure_tables(conn) -> None:
             conn.execute(f"CREATE TABLE {name} {schema}")
 
 
+def _existing_transit_ids(gpkg: str):
+    """``(line_ids, route_ids)`` del transitSchedule ORIGINAL del escenario.
+
+    El export solo AÑADE ids ausentes: reutilizar el id de una línea o ruta
+    original guarda la versión nueva en el GPKG pero el XML exportado queda
+    con la original. Con esto el guardado puede avisar. Devuelve ``None`` si
+    no hay escenario conocido o no hay transitSchedule legible: entonces no
+    hay nada que advertir.
+    """
+    src = None
+    conn = sqlite3.connect(gpkg)
+    try:
+        if _table_exists(conn, "mk_scenario_meta"):
+            row = conn.execute(
+                "SELECT value FROM mk_scenario_meta WHERE key='scenario:src'"
+            ).fetchone()
+            src = row[0] if row else None
+    finally:
+        conn.close()
+    if not src or not os.path.isdir(src):
+        return None
+    try:
+        from matsimkit.io import discover_scenario, load_file
+
+        for path in discover_scenario(src):
+            doc = load_file(path)
+            if doc.format != "transitSchedule":
+                continue
+            line_ids = {str(entity.id) for entity in doc.lines}
+            route_ids = {
+                str(route_node.get("id") or "")
+                for entity in doc.lines
+                for route_node in entity.node.find_all("transitRoute")
+            } - {""}
+            return line_ids, route_ids
+    except Exception:  # noqa: BLE001 - solo es un aviso: no bloquear el guardado
+        return None
+    return None
+
+
 def write_transit_plan(gpkg: str, plan: dict) -> dict:
     """Escribe ``plan`` (salida de `TransitPanel.plan`) en las tablas mk_*.
 
     Reemplaza la línea/ruta indicadas y TODAS las salidas de esa ruta (la UI
-    guarda el estado completo del editor, no un delta). Devuelve conteos.
+    guarda el estado completo del editor, no un delta). Devuelve conteos y
+    ``warnings``: reutilizar el id de una línea/ruta ORIGINAL del
+    transitSchedule no la actualiza al exportar (el merge solo añade ids
+    ausentes), así que el guardado lo advierte.
     """
     if not gpkg:
         raise TransitWriteError("no hay GeoPackage de sesión.")
@@ -145,6 +189,22 @@ def write_transit_plan(gpkg: str, plan: dict) -> dict:
         for item in plan.get("departure_attributes") or []
         if isinstance(item, dict) and item.get("id") is not None
     }
+
+    warnings: list[str] = []
+    existing = _existing_transit_ids(gpkg)
+    if existing is not None:
+        original_lines, original_routes = existing
+        if line_id in original_lines:
+            warnings.append(
+                f"la TransitLine '{line_id}' ya existe en el transitSchedule "
+                "original: al exportar NO se actualiza (el merge solo añade "
+                "ids nuevos); usa otro id si quieres que la versión editada "
+                "aparezca en el XML.")
+        if route_id in original_routes:
+            warnings.append(
+                f"la transitRoute '{route_id}' ya existe en el "
+                "transitSchedule original: al exportar NO se actualiza (el "
+                "merge solo añade ids nuevos).")
 
     conn = sqlite3.connect(gpkg)
     try:
@@ -181,7 +241,8 @@ def write_transit_plan(gpkg: str, plan: dict) -> dict:
                      json.dumps(attrs, ensure_ascii=False, sort_keys=True)))
         return {"line_id": line_id, "route_id": route_id,
                 "links": len(plan.get("route_links") or []),
-                "departures": len(plan.get("departures") or [])}
+                "departures": len(plan.get("departures") or []),
+                "warnings": warnings}
     finally:
         conn.close()
 
@@ -398,6 +459,9 @@ def create_transit_dock(iface, parent=None):
                 self._set_status(message)
                 if self.iface is not None:
                     self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+                    for warning in summary.get("warnings") or []:
+                        self.iface.messageBar().pushWarning(
+                            "QGIS2MATSim", warning)
                     self.iface.messageBar().pushInfo(
                         "QGIS2MATSim",
                         "Las líneas/rutas/salidas NUEVAS ya están en el GPKG: "

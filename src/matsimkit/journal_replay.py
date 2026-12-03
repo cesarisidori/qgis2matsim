@@ -317,7 +317,11 @@ class JournalReplayMixin:
             try:
                 index = container.children.index(entity.node)
             except ValueError:
-                index = len(container.children)
+                # El nodo XML ya no cuelga del contenedor (replay parcial
+                # previo): el pop del dict ya eliminó la entidad; no hay nada
+                # que borrar ni que guardar para restaurarlo.
+                doc.info.edited = True
+                return None
             container.children.remove(entity.node)
             # guarda posición/attrs: una creación posterior con el mismo id
             # (mitad-1 del split o undo de un delete) restaura el XML exacto.

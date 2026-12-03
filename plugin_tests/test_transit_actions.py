@@ -65,7 +65,7 @@ def test_write_transit_plan_persiste_linea_ruta_y_salidas(gpkg):
 
     summary = transit_actions.write_transit_plan(gpkg, plan)
     assert summary == {"line_id": "L1", "route_id": "R1",
-                       "links": 3, "departures": 6}
+                       "links": 3, "departures": 6, "warnings": []}
 
     conn = sqlite3.connect(gpkg)
     try:
@@ -133,6 +133,54 @@ def test_write_transit_plan_rechaza_plan_sin_ids(gpkg):
             "transit_line": {"id": "", "name": ""},
             "transit_route": {"id": "R1"},
         })
+
+
+def test_write_transit_plan_avisa_al_reutilizar_id_original(tmp_path, gpkg):
+    """El merge del export solo añade ids nuevos: reutilizar el id de una
+    línea/ruta del transitSchedule ORIGINAL guarda la versión nueva en el
+    GPKG pero el XML exportado queda con la original; el guardado avisa."""
+    scenario = tmp_path / "escenario"
+    scenario.mkdir()
+    (scenario / "transit_schedule.xml").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<transitSchedule>\n'
+        '  <transitStops/>\n'
+        '  <transitLine id="L1" name="original">\n'
+        '    <transitRoute id="R1"/>\n'
+        '  </transitLine>\n'
+        '</transitSchedule>\n', encoding="utf-8")
+    conn = sqlite3.connect(gpkg)
+    try:
+        storage.set_meta(conn, "scenario:src", str(scenario))
+        conn.commit()
+    finally:
+        conn.close()
+
+    links, stops = transit_actions.read_transit_inputs(gpkg)
+    panel = transit_panel.TransitPanel(links, stops)
+    panel.set_stops(["s1", "s2"])
+    summary = transit_actions.write_transit_plan(
+        gpkg, panel.plan("L1", "R1"))
+
+    joined = " | ".join(summary["warnings"])
+    assert "TransitLine 'L1'" in joined and "NO se actualiza" in joined
+    assert "transitRoute 'R1'" in joined
+
+    # Con ids nuevos no hay avisos.
+    summary_new = transit_actions.write_transit_plan(
+        gpkg, panel.plan("L9", "R9"))
+    assert summary_new["warnings"] == []
+
+
+def test_aviso_reutilizado_requiere_escenario_con_transit(tmp_path, gpkg):
+    """GPKG sin ``scenario:src`` apuntando a un transitSchedule legible:
+    no hay aviso posible y el guardado sigue funcionando."""
+    links, stops = transit_actions.read_transit_inputs(gpkg)
+    panel = transit_panel.TransitPanel(links, stops)
+    panel.set_stops(["s1", "s2"])
+    summary = transit_actions.write_transit_plan(
+        gpkg, panel.plan("L1", "R1"))
+    assert summary["warnings"] == []
 
 
 def test_plan_guardado_llega_al_xml_exportado(tmp_path):

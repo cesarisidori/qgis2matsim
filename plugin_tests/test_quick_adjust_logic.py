@@ -61,6 +61,11 @@ def test_avisos_de_capacity_permlanes_y_modes():
         "capacidad ≤ 0: el link no admitirá flujo"]
     assert logic.validate_permlanes(-1) == [
         "permlanes ≤ 0: sin carriles el link es inutilizable"]
+    # Texto no numérico: aviso descriptivo, no ValueError.
+    assert logic.validate_capacity("no-num") == [
+        "capacidad no es un número válido: 'no-num'"]
+    assert logic.validate_permlanes("dos") == [
+        "permlanes no es un número válido: 'dos'"]
     assert logic.validate_modes("") == [
         "modes vacío: el link quedará sin modos asignados"]
     assert logic.validate_modes("car truck") == [
@@ -76,6 +81,9 @@ def test_geh_y_formato_del_tipo():
         (2.0 * 100.0 / 210.0) ** 0.5)
     assert logic.calculate_geh(0.0, 0.0) == 0.0
     assert logic.calculate_geh(None, 10.0) is None
+    # Signo opuesto: sin el guard, (5, -5) da división por cero.
+    assert logic.calculate_geh(5.0, -5.0) is None
+    assert logic.calculate_geh(0.0, 10.0) is None
     assert logic.format_link_type(None) == "—"
     assert logic.format_link_type("primary") == "primary"
 

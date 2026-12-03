@@ -199,6 +199,22 @@ def _is_within(path, parent) -> bool:
     return path.startswith(parent.rstrip(os.sep) + os.sep)
 
 
+def _looks_like_xml(path) -> bool:
+    """True si el archivo empieza por ``<`` (tras BOM/espacios): es XML.
+
+    El campo del dock apunta al config.xml del escenario; apuntarlo por error
+    a ``export.json`` (o cualquier no-XML) hace que MATSim muera con un
+    traceback poco accionable. Se mira el CONTENIDO, no la extensión: un
+    ``config.xml`` es un XML raíz ``<config ...>``; no se exige ``<?xml``.
+    """
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    return head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<")
+
+
 def validate_run_inputs(java, jar, mainclass, mem_gb, config, output,
                         clean_output=False) -> str:
     """Valida la ejecución F3.1/F3.2 (motor + config.xml + salida ABSOLUTA).
@@ -219,6 +235,10 @@ def validate_run_inputs(java, jar, mainclass, mem_gb, config, output,
         return "Selecciona el config.xml del escenario."
     if not os.path.isfile(config):
         return f"El config.xml no existe: {config}"
+    if not _looks_like_xml(config):
+        return (f"El config debe ser un XML de MATSim (config.xml del "
+                f"escenario); {config} no parece XML (¿apuntaste a "
+                "export.json?).")
     error = output_error(output)
     if error:
         return error

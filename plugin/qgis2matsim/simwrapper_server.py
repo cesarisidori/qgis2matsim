@@ -213,9 +213,15 @@ class _SimWrapperRequestHandler(BaseHTTPRequestHandler):
             return None
         root = self.server.root
         target = os.path.realpath(os.path.join(root, rel))
-        if os.path.commonpath([os.path.normcase(root),
-                               os.path.normcase(target)]) != os.path.normcase(
-                                   root):
+        try:
+            inside = os.path.commonpath(
+                [os.path.normcase(root),
+                 os.path.normcase(target)]) == os.path.normcase(root)
+        except ValueError:
+            # Windows: commonpath lanza si root y target quedan en unidades
+            # distintas (p. ej. un junction `D:\salida` dentro de `C:\`).
+            inside = False
+        if not inside:
             return None
         return target
 
@@ -308,14 +314,16 @@ class _SimWrapperRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = self._directory_html(target, parsed.path).encode("utf-8")
-        self._send_bytes(200, body, "text/html; charset=utf-8")
-
-    def _directory_html(self, target, url_path):
         try:
             names = sorted(os.listdir(target), key=str.casefold)
         except OSError:
-            return self._error_page(404, "Directorio no legible.")
+            # Error real, no una página de error con código 200.
+            self._send_text(404, "Directorio no legible.\n")
+            return
+        body = self._directory_html(names, target, parsed.path).encode("utf-8")
+        self._send_bytes(200, body, "text/html; charset=utf-8")
+
+    def _directory_html(self, names, target, url_path):
         dirs, files = [], []
         for name in names:
             try:

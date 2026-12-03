@@ -188,8 +188,12 @@ def find_output_trips(output_dir) -> str:
 #: preferencia. `CompressionType` de `ControllerConfigGroup` es
 #: ``none(""), gzip(".gz"), lz4(".lz4"), zst(".zst")``; con `runId` vacío el
 #: archivo es exactamente `output_network.xml.<compresión>`.
-NETWORK_OUTPUT_SUFFIXES = ("output_network.xml.gz", "output_network.xml.lz4",
-                           "output_network.xml.zst", "output_network.xml")
+#: El ``.lz4`` se EXCLUYE: matsimkit solo descomprime .gz/.bz2/.zst y nadie
+#: lee lz4; `find_output_lz4_network` lo detecta para avisar en su lugar.
+NETWORK_OUTPUT_SUFFIXES = ("output_network.xml.gz", "output_network.xml.zst",
+                           "output_network.xml")
+
+NETWORK_LZ4_SUFFIXES = ("output_network.xml.lz4",)
 
 
 def find_output_network(output_dir) -> str:
@@ -204,6 +208,16 @@ def find_output_network(output_dir) -> str:
     los archivos en subcarpetas (p.ej. output/ITERS/it.0/).
     """
     return _find_output_name(output_dir, NETWORK_OUTPUT_SUFFIXES)
+
+
+def find_output_lz4_network(output_dir) -> str:
+    """Nombre de una red de salida comprimida en ``.lz4``, o ``""``.
+
+    `find_output_network` excluye el ``.lz4`` porque el plugin no sabe
+    descomprimirlo; este detección sirve para avisar al usuario en vez de
+    reportar un genérico «no hay red de salida».
+    """
+    return _find_output_name(output_dir, NETWORK_LZ4_SUFFIXES)
 
 
 def find_output_modestats(output_dir) -> str:

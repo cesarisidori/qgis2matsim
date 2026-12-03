@@ -1,12 +1,12 @@
 """Herramientas de edición avanzada de red (Hito 3.2, Oleada 3).
 
-`NetworkEdits` (network_edits.py) ya implementa los handlers journalizados
-«mover nodo», «crear vía bidireccional» e «invertir sentido». Este módulo SOLO
-cablea la UI que faltaba:
+Los handlers journalizados («mover nodo», «crear vía bidireccional»,
+«invertir sentido» y la recarga de capas) viven en `NetworkEditsTools`
+(network_edits_tools.py). Este módulo SOLO cablea la UI que faltaba:
 
 - «Mover nodo»: `MoveNodeTool` captura un clic, lo reproyecta a la capa
   «MATSim nodes», busca el nodo más cercano dentro de la tolerancia en píxeles
-  del canvas y delega en `MatsimPlugin._move_network_node(node_id, x, y)`.
+  del canvas y delega en `NetworkEditsTools._move_network_node(node_id, x, y)`.
   Esc restaura el map tool anterior; el tool queda activo para mover varios
   nodos seguidos.
 - «Crear vía bidireccional» e «Invertir sentido del link» se conectan

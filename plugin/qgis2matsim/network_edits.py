@@ -350,7 +350,7 @@ class NetworkEdits:
             sibling_rejected: list[dict] = []
             sibling_ids: dict = {}
             if table == "mk_links":
-                from .layers import _pythonize, _sibling_session_layer
+                from .session_layers import _pythonize, _sibling_session_layer
                 sibling = _sibling_session_layer(layer, "mk_nodes")
                 if sibling is not None and sibling.isEditable():
                     sbuffer = sibling.editBuffer()
@@ -525,7 +525,7 @@ class NetworkEdits:
                     f"{detail}. NADA quedó registrado y la capa sigue sin "
                     "confirmar: corrige y reintenta.")
                 return
-            from .layers import set_journal_commit
+            from .session_layers import set_journal_commit
             # M2: la marca es global — si un commit lanza, debe quedar
             # SIEMPRE apagada o silenciaría avisos de guardado directo de
             # cualquier capa por el resto de la sesión.
@@ -540,6 +540,10 @@ class NetworkEdits:
             if committed and node_moves:
                 # El UPDATE de mk_nodes por id no refresca el cache de la
                 # capa (solo la tabla): recargar deja x/y/geometría a la vista.
+                # Contrato de composición: `_reload_network_layers` lo aporta
+                # NetworkEditsTools (network_edits_tools.py); mainPlugin
+                # compone ambos mixins y MatsimPlugin nunca usa NetworkEdits
+                # sin NetworkEditsTools.
                 try:
                     self._reload_network_layers(layer)
                 except Exception as exc:  # noqa: BLE001 - la recarga no es fatal
@@ -681,7 +685,7 @@ class NetworkEdits:
                 sc.close()
             layer.reload()
             layer.triggerRepaint()
-            from .layers import _sibling_session_layer
+            from .session_layers import _sibling_session_layer
 
             nodes = _sibling_session_layer(layer, "mk_nodes")
             if nodes is not None:
