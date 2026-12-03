@@ -988,6 +988,10 @@ def test_results_layers_use_network_crs_not_project_crs(
                        if layer.name().startswith("MATSim Output Trips"))
     assert network_layer.crs().authid() == "EPSG:32720"
     assert trips_layer.crs().authid() == "EPSG:32720"
+    # Simbología por main_mode: rule-based con ELSE «otros modos».
+    renderer = trips_layer.renderer()
+    labels = [rule.label() for rule in renderer.rootRule().children()]
+    assert "car" in labels and "pt" in labels and "otros modos" in labels
     first_point = next(network_layer.getFeatures()).geometry().asPolyline()[0]
     assert first_point.x() == pytest.approx(702516.0)  # UTM 20S, no lon/lat
     assert not [w for w in warnings

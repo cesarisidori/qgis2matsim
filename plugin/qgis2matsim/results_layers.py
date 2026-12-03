@@ -329,7 +329,8 @@ def _trips_layer_from_rows(rows, layer_name, crs_authid):
     solo puede leer en el hilo que llama) pero sobre las filas que preparó el
     worker: acota el pico de memoria de una salida de trips grande.
     """
-    from .trips_layers import _new_trips_layer, _trip_feature
+    from .trips_layers import (_apply_trips_symbology, _new_trips_layer,
+                               _trip_feature)
 
     layer = _new_trips_layer(layer_name, crs_authid)
     if layer is None:
@@ -345,6 +346,7 @@ def _trips_layer_from_rows(rows, layer_name, crs_authid):
     if batch:
         provider.addFeatures(batch)
     layer.updateExtents()
+    _apply_trips_symbology(layer)
     return layer
 
 

@@ -103,6 +103,45 @@ def _trip_feature(fields, row):
     return feat
 
 
+#: Color por ``main_mode`` para las líneas OD (opacidad baja para no tapar
+#: la red debajo); todo modo no listado cae en la regla ELSE (gris).
+TRIPS_MODE_COLORS = {
+    "car": "#1976d2",
+    "ride": "#ef6c00",
+    "pt": "#7b1fa2",
+    "walk": "#2e7d32",
+    "bike": "#f9a825",
+    "freight": "#5d4037",
+}
+
+
+def _apply_trips_symbology(layer):
+    """Rule-based por ``main_mode`` + ELSE gris (300k líneas OD: sin clasificar
+    se ven todas iguales y el mapa es un bloque opaco)."""
+    from qgis.core import QgsLineSymbol, QgsRuleBasedRenderer
+
+    if "main_mode" not in [f.name() for f in layer.fields()]:
+        return False
+    root_rule = QgsRuleBasedRenderer.Rule(None)
+    for mode, color in TRIPS_MODE_COLORS.items():
+        symbol = QgsLineSymbol.createSimple(
+            {"color": color, "width": "0.26", "line_style": "solid"})
+        symbol.setOpacity(0.4)
+        rule = QgsRuleBasedRenderer.Rule(symbol)
+        rule.setFilterExpression(f'"main_mode" = \'{mode}\'')
+        rule.setLabel(mode)
+        root_rule.appendChild(rule)
+    symbol_else = QgsLineSymbol.createSimple(
+        {"color": "#9e9e9e", "width": "0.22", "line_style": "solid"})
+    symbol_else.setOpacity(0.4)
+    rule_else = QgsRuleBasedRenderer.Rule(symbol_else)
+    rule_else.setFilterExpression("ELSE")
+    rule_else.setLabel("otros modos")
+    root_rule.appendChild(rule_else)
+    layer.setRenderer(QgsRuleBasedRenderer(root_rule))
+    return True
+
+
 def _create_trips_layer_from_rows(rows, layer_name, crs_authid):
     """Trips de un CSV/TSV (``output_trips.csv*``) como líneas OD."""
     layer = _new_trips_layer(layer_name, crs_authid)
@@ -113,6 +152,7 @@ def _create_trips_layer_from_rows(rows, layer_name, crs_authid):
     if features:
         layer.dataProvider().addFeatures(features)
         layer.updateExtents()
+    _apply_trips_symbology(layer)
     return layer
 
 
@@ -207,6 +247,7 @@ def _create_trips_layer_from_xml(path, layer_name, crs_authid):
     if batch:
         provider.addFeatures(batch)
     layer.updateExtents()
+    _apply_trips_symbology(layer)
     return layer
 
 
