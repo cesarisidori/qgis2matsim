@@ -280,7 +280,14 @@ def test_warmup_avisa_de_pyproj_que_mezcla_versiones(monkeypatch):
 
     from qgis2matsim.import_logic import warmup_pyproj
 
+    # El aviso compara ambos lados del desalineo. pyproj 3.6.1 (Debian) no
+    # expone `__proj_compiled_version__`, así que falsear solo la instalada
+    # deja la comparación vacía y el aviso nunca aparece; el lado compilado
+    # solo se fija si falta, para no depender del build de pyproj.
     monkeypatch.setattr(pyproj, "__proj_version__", "9.6.2-incompatible")
+    if not getattr(pyproj, "__proj_compiled_version__", ""):
+        monkeypatch.setattr(pyproj, "__proj_compiled_version__",
+                            "9.6.1-compatible", raising=False)
     mensaje = warmup_pyproj()
     assert mensaje is not None
     assert "mezcla versiones de PROJ" in mensaje

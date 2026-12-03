@@ -519,19 +519,41 @@ def test_metodos_de_escritura_son_405(served_root, method):
     assert "OPTIONS" in headers["allow"]
 
 
-@pytest.mark.parametrize("path", [
+TRAVERSAL_PATHS = [
     "/../secret.txt",
     "/%2e%2e/secret.txt",
     "/..%2fsecret.txt",
     "/..%5csecret.txt",
-    "/C:/Windows/win.ini",
-])
+]
+if sys.platform == "win32":
+    # Escape drive-absolute: `os.path.splitdrive` solo lo detecta en Windows.
+    TRAVERSAL_PATHS.append("/C:/Windows/win.ini")
+
+
+@pytest.mark.parametrize("path", TRAVERSAL_PATHS)
 def test_path_traversal_rechazado(served_root, path):
     _server, port, _root, _tmp = served_root
     status, headers, body = _request(port, "GET", path)
     assert status == 403
     assert headers["access-control-allow-origin"] == "*"
     assert b"NO DEBE SALIR" not in body
+
+
+@pytest.mark.skipif(sys.platform == "win32",
+                    reason="en Windows el escape absoluto lo cubre el caso "
+                           "drive-absolute de test_path_traversal_rechazado")
+def test_ruta_absoluta_del_sistema_no_escapa_del_root(served_root):
+    """En POSIX el `/` inicial es el root servido: nunca se lee el sistema.
+
+    ``/etc/passwd`` se resuelve como ``root/etc/passwd`` (inexistente) y da
+    404; el fichero real del sistema no se sirve. En Windows, en cambio,
+    ``C:`` es una unidad y el servidor la rechaza con 403.
+    """
+    _server, port, _root, _tmp = served_root
+    status, headers, body = _request(port, "GET", "/etc/passwd")
+    assert status == 404
+    assert headers["access-control-allow-origin"] == "*"
+    assert b"root:" not in body
 
 
 def test_symlink_fuera_del_root_rechazado(served_root):
