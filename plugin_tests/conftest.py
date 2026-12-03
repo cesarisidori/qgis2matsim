@@ -18,6 +18,27 @@ for _path in (REPO / "src", REPO / "plugin"):
         sys.path.insert(0, str(_path))
 
 
+def _add_qgis_plugins_dir() -> None:
+    """Hace importable `processing` fuera de la GUI de QGIS.
+
+    `processing` vive en ``apps/<qgis>/python/plugins`` (junto al paquete
+    `qgis`) y QGIS lo carga al arrancar; con la GUI cerrada y
+    `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` nadie lo registra. En Windows además
+    ``python-qgis.bat`` resetea PYTHONPATH, así que derivamos la ruta de
+    ``qgis.__file__`` (``…/python/qgis`` → ``…/python/plugins``).
+    """
+    try:
+        import qgis
+    except ImportError:
+        return
+    plugins = Path(qgis.__file__).resolve().parents[1] / "plugins"
+    if plugins.is_dir() and str(plugins) not in sys.path:
+        sys.path.append(str(plugins))
+
+
+_add_qgis_plugins_dir()
+
+
 def _qgis_prefix():
     """Prefijo de instalación de QGIS para `QgsApplication.setPrefixPath`."""
     prefix = os.environ.get("QGIS_PREFIX_PATH", "")
