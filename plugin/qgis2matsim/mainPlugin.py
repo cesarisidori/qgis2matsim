@@ -13,7 +13,8 @@ import/export y los hooks del proyecto. Los dominios viven en módulos con
 dueño único y se componen como mixins de `MatsimPlugin`:
 
 * `calibration_actions.py` — conteos, calibración, reporte y simbología GEH.
-* `network_edits.py` — journal de ediciones, deshacer/rehacer y corte de link.
+* `network_edits.py` — journal y deshacer/rehacer; `network_edits_tools.py` —
+  corte de link, mover nodo, vía bidireccional e inversión de sentido.
 * `network_tools_actions.py` — herramientas «Mover nodo» / vía / sentido (3.2).
 * `simwrapper_actions.py` — abrir la salida en SimWrapper y cerrar su servidor.
 * `transit_actions.py` — editor de transporte público (dock + GPKG) (3.3).
@@ -39,6 +40,7 @@ from .counts_layers import layers_with_stale_geh_style
 from .dialogs import ExportDialog, ImportDialog
 from .import_logic import warmup_pyproj
 from .network_edits import NetworkEdits
+from .network_edits_tools import NetworkEditsTools
 from .network_tools_actions import NetworkToolsActions
 from .panel import ValidationPanel
 from .panel_quick_adjust import QuickAdjustmentPanel
@@ -93,7 +95,7 @@ MENU_GROUPS = (
 
 class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                    TransitActions, ChangesetsActions, ResultsActions,
-                   NetworkEdits, CalibrationActions):
+                   NetworkEdits, NetworkEditsTools, CalibrationActions):
     """Ciclo de vida del plugin: alta de GUI en initGui y limpieza en unload.
 
     `TaskHost` aporta `_submit_task`/`_run_background`; los demás mixins, los
