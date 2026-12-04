@@ -8,6 +8,7 @@ traffic`` únicamente registra el modo).
 """
 
 import gzip
+import sys
 
 import pytest
 
@@ -15,6 +16,7 @@ from matsimkit.calibration import (CalibrationError, LinkVolumes, calibrate,
                                    canonical_link_id, geh, geh_class,
                                    read_link_volumes, summary,
                                    volumes_from_events)
+from matsimkit.compress import CompressUnavailable
 from matsimkit.counts import CountsData, CountStation, read_counts
 
 OUTPUT_LINKS = (
@@ -644,11 +646,22 @@ def test_csv_volumenes_multiframe_zst(tmp_path):
 
 
 def test_zst_corrupto_da_error_claro(tmp_path):
+    zstandard = pytest.importorskip("zstandard")
     path = tmp_path / "output_links.csv.zst"
     path.write_bytes(b"\x28\xb5\x2f\xfdno-es-zstd")
     with pytest.raises(CalibrationError) as info:
         read_link_volumes(str(path))
     assert "No se pudo descomprimir" in str(info.value)
+
+
+def test_zst_sin_backend_da_mensaje_claro(tmp_path, monkeypatch):
+    """Sin `zstandard`, read_link_volumes falla con la instrucción de instalación."""
+    path = tmp_path / "output_links.csv.zst"
+    path.write_bytes(b"no importa el contenido")
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    with pytest.raises(CompressUnavailable) as info:
+        read_link_volumes(str(path))
+    assert "zstandard" in str(info.value)
 
 
 def test_csv_volumenes_utf16_da_error_claro(tmp_path):
