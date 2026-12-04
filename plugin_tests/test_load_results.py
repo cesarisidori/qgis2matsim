@@ -998,7 +998,7 @@ def test_results_layers_use_network_crs_not_project_crs(
     from qgis.core import QgsSymbolLayer
     dd = car_rule.symbol().symbolLayer(0).dataDefinedProperties()
     width_property = dd.property(QgsSymbolLayer.Property.StrokeWidth)
-    assert width_property.expressionString().startswith("(0.15 + 1.05")
+    assert width_property.expressionString().startswith("(0.1 + 2.1")
     first_point = next(network_layer.getFeatures()).geometry().asPolyline()[0]
     assert first_point.x() == pytest.approx(702516.0)  # UTM 20S, no lon/lat
     assert not [w for w in warnings

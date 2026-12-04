@@ -116,11 +116,13 @@ TRIPS_MODE_COLORS = {
 
 #: Ancho por ``traveled_distance`` (metros, lineal y recortado): los viajes
 #: cortos no se ven como agujas y los largos dominan el mapa sin espesarse
-#: infinito. ``≤ min`` → ancho mínimo; ``≥ max`` → ancho máximo.
+#: infinito. ``≤ min`` → ancho mínimo; ``≥ max`` → ancho máximo. Rango
+#: `[VERIFICADO]` con la corrida de Rosario (p95 = 7.8 km): la mitad de la
+#: escala quedaba desperdiciada con 15 km de tope.
 TRIPS_WIDTH_MIN_M = 500.0
-TRIPS_WIDTH_MAX_M = 15000.0
-TRIPS_WIDTH_MIN_MM = 0.15
-TRIPS_WIDTH_MAX_MM = 1.2
+TRIPS_WIDTH_MAX_M = 7800.0
+TRIPS_WIDTH_MIN_MM = 0.10
+TRIPS_WIDTH_MAX_MM = 2.2
 
 
 def _trips_width_expression() -> str:
