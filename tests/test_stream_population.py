@@ -313,7 +313,7 @@ def test_journal_solo_network_no_desactiva_streaming(tmp_path):
 
 def test_auto_activa_streaming_segun_umbral(tmp_path, monkeypatch):
     """`stream_population=None` decide por tamaño y esa decisión llega a load."""
-    import matsimkit.session as session_mod
+    import matsimkit.session_gpkg as session_mod
 
     src = tmp_path / "src"
     src.mkdir()
