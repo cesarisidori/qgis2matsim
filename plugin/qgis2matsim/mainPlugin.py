@@ -108,6 +108,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.actions = []
         self.slots = {}
         self.menu_groups = []
+        self.matsim_menu = None
         self.provider = None
         self.import_dialog = None
         self.export_dialog = None
@@ -131,10 +132,13 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.move_node_nodes_layer = None
 
     def _clear_matsim_menu(self):
-        """Limpia entradas duplicadas del menú MATSim en Co&mplementos.
+        """Limpia entradas duplicadas del menú MATSim.
 
-        Sin ventana principal (tests headless, `iface` mínimo) no hay menú que
-        limpiar: la función es un no-op seguro en vez de desreferenciar None.
+        Quita un menú MATSim de primer nivel huérfano (quedó tras un reload
+        sin unload) y las entradas históricas en Co&mplementos (instalaciones
+        anteriores a la migración a menú propio). Sin ventana principal (tests
+        headless, `iface` mínimo) no hay menú que limpiar: la función es un
+        no-op seguro en vez de desreferenciar None.
         """
         window = self.iface.mainWindow()
         if window is None:
@@ -143,6 +147,11 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         if menu_bar is None:
             return
         for action in menu_bar.actions():
+            if 'matsim' in action.text().lower():
+                menu_bar.removeAction(action)
+                action.deleteLater()
+                print(f"Eliminado menú MATSim de primer nivel: {action.text()}")
+                continue
             if 'complementos' in action.text().lower() or 'plugins' in action.text().lower():
                 plugins_menu = action.menu()
                 if plugins_menu:
@@ -306,12 +315,25 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             ),
         ]
         by_name = {action.objectName(): action for action in self.actions}
+        # Menú propio de primer nivel en la barra; en tests headless
+        # (`mainWindow()` es None) los submenús quedan sin padre.
+        window = self.iface.mainWindow()
+        menu_bar = window.menuBar() if window is not None else None
+        self.matsim_menu = QMenu(MENU_NAME, window) if menu_bar is not None else None
         for title, names in MENU_GROUPS:
-            submenu = QMenu(title, self.iface.mainWindow())
+            submenu = QMenu(title, self.matsim_menu)
             for name in names:
                 submenu.addAction(by_name[name])
-            self.iface.addPluginToMenu(MENU_NAME, submenu.menuAction())
+            if self.matsim_menu is not None:
+                self.matsim_menu.addMenu(submenu)
             self.menu_groups.append(submenu)
+        if self.matsim_menu is not None:
+            bar_actions = menu_bar.actions()
+            anchor = bar_actions[-1] if bar_actions else None
+            if anchor is not None and 'yuda' in anchor.text().lower():
+                menu_bar.insertMenu(anchor, self.matsim_menu)
+            else:
+                menu_bar.addMenu(self.matsim_menu)
         # Toolbar limpia: UN solo icono, el del panel de control.
         self.iface.addToolBarIcon(by_name[PANEL_ACTION])
         self._register_processing_provider()
@@ -349,8 +371,14 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 panel = action
             action.deleteLater()
         self.actions = []
+        menu = self.matsim_menu
+        self.matsim_menu = None
+        if menu is not None:
+            window = self.iface.mainWindow()
+            if window is not None and window.menuBar() is not None:
+                window.menuBar().removeAction(menu.menuAction())
+            menu.deleteLater()
         for submenu in self.menu_groups:
-            self.iface.removePluginMenu(MENU_NAME, submenu.menuAction())
             submenu.deleteLater()
         self.menu_groups = []
         if panel is not None:
