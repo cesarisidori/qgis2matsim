@@ -74,6 +74,7 @@ class _Iface:
 def test_menu_cablea_las_acciones_de_la_oleada(qgis_app):
     from qgis2matsim import mainPlugin
 
+    assert mainPlugin.MENU_NAME == "&QGIS2MATSim"
     plugin = mainPlugin.MatsimPlugin(_Iface())
     plugin.initGui()
     try:

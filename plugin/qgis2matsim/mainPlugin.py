@@ -1,7 +1,7 @@
 """Orquestador del plugin QGIS2MATSim: ciclo de vida, menús y docks.
 
 La toolbar tiene UN solo icono, «Panel de Control MATSim», que alterna el
-dock de ejecución (retitulado «Panel de Control MATSim»). El menú `&MATSim`
+dock de ejecución (retitulado «Panel de Control MATSim»). El menú `&QGIS2MATSim`
 agrupa las acciones en cuatro submenús: «Datos» (importar, exportar),
 «Análisis» (validación, conteos, calibración, reporte), «Simulación»
 (ejecución) y «Edición» (ediciones de red y simbología). Además registra el
@@ -50,7 +50,7 @@ from .run_panel import RunPanel, cancel_active_run
 from .simwrapper_actions import SimWrapperActions
 from .transit_actions import TransitActions
 
-MENU_NAME = "&MATSim"
+MENU_NAME = "&QGIS2MATSim"
 
 DOCK_OBJECT_NAME = "qgis2matsimValidationDock"
 IMPORT_ACTION = "qgis2matsimImport"
@@ -78,7 +78,7 @@ REVERSE_LINK_ACTION = "qgis2matsimReverseLink"
 TRANSIT_ACTION = "qgis2matsimTransitEditor"
 CHANGESETS_ACTION = "qgis2matsimChangesets"
 
-#: Agrupación del menú `&MATSim`: (título del submenú, objectNames de las
+#: Agrupación del menú `&QGIS2MATSim`: (título del submenú, objectNames de las
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
@@ -132,9 +132,9 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.move_node_nodes_layer = None
 
     def _clear_matsim_menu(self):
-        """Limpia entradas duplicadas del menú MATSim.
+        """Limpia entradas duplicadas del menú QGIS2MATSim.
 
-        Quita un menú MATSim de primer nivel huérfano (quedó tras un reload
+        Quita un menú QGIS2MATSim de primer nivel huérfano (quedó tras un reload
         sin unload) y las entradas históricas en Co&mplementos (instalaciones
         anteriores a la migración a menú propio). Sin ventana principal (tests
         headless, `iface` mínimo) no hay menú que limpiar: la función es un
@@ -150,16 +150,16 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             if 'matsim' in action.text().lower():
                 menu_bar.removeAction(action)
                 action.deleteLater()
-                print(f"Eliminado menú MATSim de primer nivel: {action.text()}")
+                print(f"Eliminado menú QGIS2MATSim de primer nivel: {action.text()}")
                 continue
             if 'complementos' in action.text().lower() or 'plugins' in action.text().lower():
                 plugins_menu = action.menu()
                 if plugins_menu:
                     for sub_action in list(plugins_menu.actions()):
-                        if 'MATSim' in sub_action.text() or '&MATSim' in sub_action.text():
+                        if 'matsim' in sub_action.text().lower():
                             plugins_menu.removeAction(sub_action)
                             sub_action.deleteLater()
-                            print(f"Eliminado menú MATSim duplicado: {sub_action.text()}")
+                            print(f"Eliminado menú QGIS2MATSim duplicado: {sub_action.text()}")
 
 
     def initGui(self):
@@ -172,7 +172,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         warning = warmup_pyproj()
         if warning:
             QgsMessageLog.logMessage(warning, "QGIS2MATSim", Qgis.Warning)
-        # Limpiar menú MATSim existente para evitar duplicados al recargar
+        # Limpiar menú QGIS2MATSim existente para evitar duplicados al recargar
         self._clear_matsim_menu()
         self._connect_about_to_quit()
         self._connect_project_read()
