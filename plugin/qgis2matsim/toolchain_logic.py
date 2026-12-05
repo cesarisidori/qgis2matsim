@@ -26,6 +26,7 @@ import importlib.util
 import os
 import sys
 import zipfile
+from dataclasses import dataclass
 
 from .run_logic import RunConfig
 
@@ -44,6 +45,21 @@ MATSIM_JAR_INSTRUCTIONS = (
 #: asistente: ambos leen y escriben el MISMO JAR y el MISMO Java de pt2matsim.
 KEY_OSM_JAR = "QGIS2MATSim/osm/pt2matsim_jar"
 KEY_OSM_JAVA = "QGIS2MATSim/osm/java"
+
+#: Claves del dominio Eqasim. El plugin NO sabe generar población: solo lanza
+#: el comando que configure el usuario en la carpeta de su repositorio y carga
+#: el `config.xml`/`.jar` que su pipeline deje en la carpeta de salida.
+KEY_EQASIM_DIR = "QGIS2MATSim/eqasim/dir"
+KEY_EQASIM_COMMAND = "QGIS2MATSim/eqasim/command"
+
+#: Comando por defecto (EDITABLE): el pipeline de synpp habitual. El plugin lo
+#: ejecuta tal cual, con `cwd` = carpeta de Eqasim; no inyecta nada.
+DEFAULT_EQASIM_COMMAND = "uv run -m synpp config.yml"
+
+#: Aclaración OBLIGATORIA de la sección: el plugin es un lanzador genérico.
+EQASIM_NOTE = (
+    "El plugin lanza el comando tal cual; no genera población ni toca tu "
+    "pipeline.")
 
 #: Patrón de archivos para los selectores de JAR (Qt no interviene: es texto).
 JAR_FILTER = "Java archive (*.jar);;Todos los archivos (*)"
@@ -279,6 +295,276 @@ def toolchain_summary(config: RunConfig) -> str:
     ))
 
 
+# ---------------------------------------------------------------- Eqasim
+
+
+@dataclass(frozen=True)
+class EqasimOutputs:
+    """Resultado que el pipeline de Eqasim dejó en la carpeta de salida.
+
+    ``config_xml`` y ``jar`` son rutas completas (``""`` si faltan). ``jars``
+    conserva TODOS los .jar de primer nivel; con varios, ``jar`` es la
+    preferencia (nombre con ``run``) y ``jar_ambiguous`` queda a ``True`` para
+    que la UI avise con la lista. ``mainclass`` es el ``Main-Class`` del
+    manifiesto del jar elegido (``""`` si no lo declara).
+    """
+
+    out_dir: str
+    config_xml: str = ""
+    jars: tuple[str, ...] = ()
+    jar: str = ""
+    mainclass: str = ""
+    jar_ambiguous: bool = False
+
+    @property
+    def has_config(self) -> bool:
+        return bool(self.config_xml)
+
+    @property
+    def has_jar(self) -> bool:
+        return bool(self.jar)
+
+
+def _scan_command(command, posix=None) -> tuple[list[str], str]:
+    """Parte el comando en tokens y devuelve ``(argv, comilla_sin_cerrar)``.
+
+    Las comillas son *toggles* también a mitad de token — ``--project="C:\\Mi
+    Repo"`` es UN argumento — y no quedan en el token resultante. En Windows
+    la barra invertida es literal (rutas ``C:\\ruta``); en POSIX se admite el
+    escape básico de la propia comilla y de ``\\`` fuera de comillas simples
+    (``posix`` se puede forzar para probar ambos modos en cualquier sistema).
+    """
+    text = str(command) if command is not None else ""
+    use_posix = os.name != "nt" if posix is None else bool(posix)
+    argv = []
+    token = []
+    started = False
+    quote = ""
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if quote:
+            if (use_posix and quote == '"' and char == "\\"
+                    and index + 1 < length and text[index + 1] in '"\\'):
+                token.append(text[index + 1])
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            else:
+                token.append(char)
+            index += 1
+            continue
+        if char in "\"'":
+            quote = char
+            started = True
+        elif char.isspace():
+            if started:
+                argv.append("".join(token))
+                token = []
+                started = False
+        elif (use_posix and char == "\\" and index + 1 < length
+              and text[index + 1] in "\"'\\"):
+            token.append(text[index + 1])
+            started = True
+            index += 1
+        else:
+            token.append(char)
+            started = True
+        index += 1
+    if quote:
+        return [], quote
+    if started:
+        argv.append("".join(token))
+    return [item for item in argv if item.strip()], ""
+
+
+def split_command(command, posix=None) -> list[str]:
+    """argv de un comando libre, respetando comillas a mitad de token.
+
+    ``shlex`` (POSIX) se come las barras de ``C:\\ruta`` y (no POSIX) deja las
+    comillas puestas y no agrupa ``--project="C:\\Mi Repo"``: por eso el
+    comando se parte con `_scan_command`. Devuelve ``[]`` si hay una comilla
+    sin cerrar (`unclosed_quote` da la causa exacta).
+    """
+    return _scan_command(command, posix)[0]
+
+
+def unclosed_quote(command, posix=None) -> str:
+    """Comilla (``"`` o ``'``) que quedó abierta (``""`` si está bien).
+
+    Permite que la validación distinga «no tiene programa» de «comillas sin
+    cerrar», que hoy acabarían en el mismo error genérico.
+    """
+    return _scan_command(command, posix)[1]
+
+
+def validate_eqasim_inputs(directory, command, out_dir) -> str:
+    """Primer error accionable de la configuración del lanzador (``""`` = ok).
+
+    El plugin es agnóstico: no exige ``config.yml`` ni un nombre de comando
+    concreto. La carpeta de salida puede no existir todavía (el pipeline
+    puede crearla), pero si existe debe ser una carpeta.
+    """
+    text = str(directory) if directory is not None else ""
+    if not text.strip():
+        return ("Elige la carpeta del repositorio de Eqasim (donde está "
+                "config.yml).")
+    path = norm_path(text)
+    if not os.path.exists(path):
+        return f"La carpeta de Eqasim no existe: {path}"
+    if not os.path.isdir(path):
+        return f"La ruta de Eqasim no es una carpeta: {path}"
+    if not str(command).strip():
+        return ("Escribe el comando de Eqasim (p. ej. "
+                f"`{DEFAULT_EQASIM_COMMAND}`).")
+    quote = unclosed_quote(command)
+    if quote:
+        return (f"El comando de Eqasim tiene una comilla sin cerrar ({quote}): "
+                "ciérrala (p. ej. --project=\"C:\\Mi Repo\").")
+    if not split_command(command):
+        return "El comando de Eqasim no es válido: no tiene programa."
+    out_text = str(out_dir) if out_dir is not None else ""
+    if not out_text.strip():
+        return ("Elige la carpeta de salida donde tu pipeline dejará "
+                "config.xml y el .jar.")
+    out_path = norm_path(out_text)
+    if os.path.exists(out_path) and not os.path.isdir(out_path):
+        return f"La carpeta de salida no es una carpeta: {out_path}"
+    return ""
+
+
+def stored_eqasim_dir(settings) -> str:
+    """Carpeta del repositorio de Eqasim guardada (``""`` si falta)."""
+    value = settings.value(KEY_EQASIM_DIR, "", type=str)
+    return str(value).strip() if value else ""
+
+
+def stored_eqasim_command(settings) -> str:
+    """Comando de Eqasim guardado, o `DEFAULT_EQASIM_COMMAND` si está vacío."""
+    value = settings.value(KEY_EQASIM_COMMAND, "", type=str)
+    text = str(value).strip() if value else ""
+    return text or DEFAULT_EQASIM_COMMAND
+
+
+def save_eqasim_settings(settings, directory, command) -> tuple[str, str]:
+    """Persiste carpeta y comando de Eqasim; devuelve ``(dir, comando)``.
+
+    La carpeta se normaliza como el resto de rutas del plugin; el comando se
+    guarda tal cual lo escribió el usuario (vacío = el default al releer).
+    """
+    text = str(directory) if directory is not None else ""
+    saved_dir = norm_path(text.strip()) if text.strip() else ""
+    saved_command = str(command).strip() if command is not None else ""
+    settings.setValue(KEY_EQASIM_DIR, saved_dir)
+    settings.setValue(KEY_EQASIM_COMMAND, saved_command)
+    return saved_dir, saved_command
+
+
+def _manifest_attributes(text) -> dict[str, str]:
+    """Atributos del manifiesto JAR (nombre en minúsculas; une continuaciones).
+
+    El formato Java permite líneas de continuación que empiezan por un espacio;
+    ``Main-Class`` puede venir partido. La primera sección (atributos
+    principales) es la que interesa: tras una línea en blanco se ignora.
+    """
+    attributes = {}
+    current = None
+    for line in str(text or "").splitlines():
+        if line.startswith(" "):
+            if current is not None:
+                attributes[current] += line[1:]
+            continue
+        if not line.strip():
+            current = None
+            continue
+        name, separator, value = line.partition(":")
+        if not separator:
+            continue
+        current = name.strip().lower()
+        attributes[current] = value.strip()
+    return attributes
+
+
+def jar_main_class(jar_path) -> str:
+    """``Main-Class`` declarada en el manifiesto del JAR (``""`` si no hay).
+
+    Los .jar que genera synpp/eqasim suelen declarar su runner; el plugin la
+    usa para `KEY_MAIN_CLASS`. Un JAR ilegible o sin manifiesto no es un error
+    aquí: la UI avisa de que la clase runner puede necesitar ajuste.
+    """
+    text = str(jar_path) if jar_path is not None else ""
+    if not text.strip():
+        return ""
+    try:
+        with zipfile.ZipFile(norm_path(text)) as archive:
+            raw = archive.read("META-INF/MANIFEST.MF")
+    except (OSError, KeyError, EOFError, RuntimeError, NotImplementedError,
+            ValueError, zipfile.BadZipFile, zipfile.LargeZipFile):
+        # RuntimeError: ZIP cifrado (pide contraseña); NotImplementedError:
+        # compresión no soportada por la stdlib; LargeZipFile: ZIP64. Un jar
+        # ilegible no es fatal aquí: la UI avisa de la clase runner.
+        return ""
+    try:
+        decoded = raw.decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - manifiesto corrupto no es fatal
+        return ""
+    return _manifest_attributes(decoded).get("main-class", "").strip()
+
+
+def _choose_jar(jars) -> tuple[str, bool]:
+    """Elige el .jar del escenario: ``(ruta, ¿ambiguo?)``.
+
+    Con varios, la preferencia es un nombre que contenga ``run`` (los
+    ``*_run.jar`` de synpp); si ninguno lo contiene, el primero ordenado.
+    """
+    ordered = tuple(sorted(jars, key=lambda path: os.path.basename(path).lower()))
+    if not ordered:
+        return "", False
+    if len(ordered) == 1:
+        return ordered[0], False
+    preferred = [path for path in ordered
+                 if "run" in os.path.basename(path).lower()]
+    return (preferred[0] if preferred else ordered[0]), True
+
+
+def detect_eqasim_outputs(folder) -> EqasimOutputs:
+    """Detecta ``config.xml`` y los ``.jar`` de primer nivel de ``folder``.
+
+    Es agnóstico al pipeline: solo busca esos dos artefactos donde el usuario
+    dijo que su comando los deja. No toca Qt ni QgsProject (se puede probar
+    con pytest estándar).
+    """
+    text = str(folder) if folder is not None else ""
+    base = norm_path(text) if text.strip() else ""
+    if not base or not os.path.isdir(base):
+        return EqasimOutputs(out_dir=base)
+    config = os.path.join(base, "config.xml")
+    config_xml = config if os.path.isfile(config) else ""
+    jars = tuple(
+        os.path.join(base, name) for name in os.listdir(base)
+        if name.lower().endswith(".jar")
+        and os.path.isfile(os.path.join(base, name)))
+    jar, ambiguous = _choose_jar(jars)
+    return EqasimOutputs(
+        out_dir=base,
+        config_xml=config_xml,
+        jars=tuple(sorted(jars, key=lambda path: os.path.basename(path).lower())),
+        jar=jar,
+        mainclass=jar_main_class(jar) if jar else "",
+        jar_ambiguous=ambiguous)
+
+
+def missing_eqasim_config_message(outputs: EqasimOutputs) -> str:
+    """Fallo previsto cuando el comando terminó pero no hay ``config.xml``."""
+    return (
+        f"El comando terminó, pero no se encontró 'config.xml' en "
+        f"'{outputs.out_dir}'. El plugin solo busca el resultado en esa "
+        "carpeta: revisa el log y haz que tu pipeline deje allí config.xml "
+        "(y el .jar del escenario).")
+
+
 def stored_pt2matsim_jar(settings) -> str:
     """JAR de pt2matsim guardado en el perfil (o ``""``)."""
     value = settings.value(KEY_OSM_JAR, "", type=str)
@@ -410,13 +696,18 @@ def interpret_pip_result(exit_code, output,
 
 
 __all__ = [
+    "DEFAULT_EQASIM_COMMAND",
+    "EQASIM_NOTE",
     "EXIT_CRASH",
     "EXIT_NORMAL",
     "EXIT_TIMEOUT",
+    "EqasimOutputs",
     "JAR_FILTER",
     "MATSIM_EXAMPLE_JAR_NAME",
     "MATSIM_EXAMPLE_REPO",
     "MATSIM_JAR_INSTRUCTIONS",
+    "KEY_EQASIM_COMMAND",
+    "KEY_EQASIM_DIR",
     "KEY_OSM_JAR",
     "KEY_OSM_JAVA",
     "SIMWRAPPER_EXTERNAL_NOTE",
@@ -424,20 +715,29 @@ __all__ = [
     "SIMWRAPPER_PACKAGE",
     "UNSET",
     "check_jar_static",
+    "detect_eqasim_outputs",
     "entries_contain",
     "file_storage_mode",
     "interpret_jar_check",
     "interpret_pip_result",
     "jar_check_command",
+    "jar_main_class",
+    "missing_eqasim_config_message",
     "norm_path",
     "pip_install_command",
     "qgis_python_interpreter",
     "runner_class_entry",
+    "save_eqasim_settings",
     "save_pt2matsim_jar",
     "simwrapper_available",
     "simwrapper_state",
     "simwrapper_version",
+    "split_command",
+    "stored_eqasim_command",
+    "stored_eqasim_dir",
     "stored_pt2matsim_jar",
     "stored_pt2matsim_java",
     "toolchain_summary",
+    "unclosed_quote",
+    "validate_eqasim_inputs",
 ]

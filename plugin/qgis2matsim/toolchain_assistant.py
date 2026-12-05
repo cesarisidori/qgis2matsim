@@ -8,6 +8,10 @@ Una sola superficie para las dependencias externas del plugin:
 - **pt2matsim**: JAR bajo `KEY_OSM_JAR` (el MISMO ajuste que usa
   `osm_dialog.py`), instrucciones oficiales del proyecto y verificación con
   `matsimkit.osm_import.check_pt2matsim`, que ya valida java, existencia y ZIP.
+- **Eqasim**: lanzador genérico. AQUÍ solo se guardan la carpeta del
+  repositorio y el comando editable (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`);
+  «Generar Escenario con Eqasim…» los usa tal cual. El plugin no genera
+  población ni toca el pipeline del usuario.
 - **SimWrapper**: estado del paquete pip `simwrapper` e instalación asíncrona
   con el pip del Python de QGIS (`QProcess` + log en vivo + timeout). El
   paquete es para uso externo: «Abrir salida en SimWrapper» NO lo usa, sino el
@@ -24,7 +28,7 @@ from qgis.core import Qgis, QgsMessageLog, QgsSettings
 from qgis.gui import QgsFileWidget
 from qgis.PyQt.QtCore import QProcess, Qt, QTimer
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
-                                 QGroupBox, QHBoxLayout, QLabel,
+                                 QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                  QPlainTextEdit, QPushButton, QVBoxLayout)
 
 from matsimkit.osm_import import (PT2MATSIM_BUILD_INSTRUCTIONS,
@@ -32,13 +36,15 @@ from matsimkit.osm_import import (PT2MATSIM_BUILD_INSTRUCTIONS,
 
 from .qt_compat import FAILED_TO_START, MERGED_CHANNELS, NOT_RUNNING, as_int
 from .run_logic import load_toolchain
-from .toolchain_logic import (EXIT_TIMEOUT, JAR_FILTER,
+from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
+                              EXIT_TIMEOUT, JAR_FILTER,
                               SIMWRAPPER_EXTERNAL_NOTE, file_storage_mode,
                               interpret_pip_result, pip_install_command,
-                              save_pt2matsim_jar, simwrapper_available,
-                              simwrapper_state, simwrapper_version,
-                              stored_pt2matsim_jar, stored_pt2matsim_java,
-                              toolchain_summary)
+                              save_eqasim_settings, save_pt2matsim_jar,
+                              simwrapper_available, simwrapper_state,
+                              simwrapper_version, stored_eqasim_command,
+                              stored_eqasim_dir, stored_pt2matsim_jar,
+                              stored_pt2matsim_java, toolchain_summary)
 
 LOG_TAG = "QGIS2MATSim"
 ERROR_COLOR = "#8a4b00"
@@ -58,7 +64,7 @@ def _warn_pip_survivor(process, pid):
 
 
 class ToolchainAssistantDialog(QDialog):
-    """Motor MATSim + pt2matsim + SimWrapper en un diálogo."""
+    """Motor MATSim + pt2matsim + Eqasim + SimWrapper en un diálogo."""
 
     #: pip puede tardar en una red lenta; 5 min sin bloquear la GUI.
     PIP_TIMEOUT_MS = 300000
@@ -88,6 +94,10 @@ class ToolchainAssistantDialog(QDialog):
         initial = str(jar or "").strip() or stored_pt2matsim_jar(self._settings)
         if initial:
             self.jarWidget.setFilePath(initial)
+        eqasim_dir = stored_eqasim_dir(self._settings)
+        if eqasim_dir:
+            self.eqasimDirWidget.setFilePath(eqasim_dir)
+        self.eqasimCommandEdit.setText(stored_eqasim_command(self._settings))
         self._refresh_engine()
         self._show_result("")
         self._refresh_simwrapper()
@@ -151,6 +161,37 @@ class ToolchainAssistantDialog(QDialog):
         pt_layout.addLayout(row)
         layout.addWidget(pt)
 
+        eqasim = QGroupBox("Eqasim")
+        eqasim_layout = QVBoxLayout(eqasim)
+        eqasim_form = QFormLayout()
+        self.eqasimDirWidget = QgsFileWidget()
+        self.eqasimDirWidget.setObjectName("eqasimDirWidget")
+        self.eqasimDirWidget.setStorageMode(
+            file_storage_mode(QgsFileWidget, "GetDirectory"))
+        self.eqasimDirWidget.setToolTip(
+            "Carpeta del repositorio de Eqasim clonado (donde está "
+            "config.yml). El pipeline y sus datos son responsabilidad del "
+            "usuario; el plugin solo lo lanza y carga el resultado.")
+        eqasim_form.addRow("Carpeta de Eqasim", self.eqasimDirWidget)
+
+        self.eqasimCommandEdit = QLineEdit()
+        self.eqasimCommandEdit.setObjectName("eqasimCommandEdit")
+        self.eqasimCommandEdit.setPlaceholderText(DEFAULT_EQASIM_COMMAND)
+        self.eqasimCommandEdit.setToolTip(
+            "Comando que «Generar Escenario con Eqasim…» ejecutará tal cual "
+            "en la carpeta de Eqasim. Editable: uv run -m synpp config.yml, "
+            "conda run -n eqasim python -m synpp config.yml, etc. El plugin "
+            "no inyecta la carpeta de salida: si quieres que tu pipeline "
+            "escriba allí, indícalo en el comando o en tu configuración.")
+        eqasim_form.addRow("Comando", self.eqasimCommandEdit)
+        eqasim_layout.addLayout(eqasim_form)
+
+        self.eqasimNoteLabel = QLabel(EQASIM_NOTE)
+        self.eqasimNoteLabel.setObjectName("eqasimNoteLabel")
+        self.eqasimNoteLabel.setWordWrap(True)
+        eqasim_layout.addWidget(self.eqasimNoteLabel)
+        layout.addWidget(eqasim)
+
         simwrapper = QGroupBox("SimWrapper")
         simwrapper_layout = QVBoxLayout(simwrapper)
         self.simwrapperLabel = QLabel()
@@ -196,6 +237,17 @@ class ToolchainAssistantDialog(QDialog):
         """Guarda el JAR en `KEY_OSM_JAR` y recuerda lo escrito."""
         self.saved_jar = save_pt2matsim_jar(self._settings, jar)
         return self.saved_jar
+
+    def _eqasim_dir(self) -> str:
+        return self.eqasimDirWidget.filePath().strip()
+
+    def _eqasim_command(self) -> str:
+        return self.eqasimCommandEdit.text().strip()
+
+    def _persist_eqasim(self):
+        """Guarda carpeta y comando de Eqasim (mismas claves que el lanzador)."""
+        return save_eqasim_settings(
+            self._settings, self._eqasim_dir(), self._eqasim_command())
 
     def _refresh_engine(self):
         """Repinta el resumen del motor desde el perfil de QGIS."""
@@ -493,6 +545,7 @@ class ToolchainAssistantDialog(QDialog):
                 "asistente.")
             self._safe_release_pip()
         self._persist(self._jar_path())
+        self._persist_eqasim()
         super().done(result)
 
 

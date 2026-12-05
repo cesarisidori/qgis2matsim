@@ -38,6 +38,9 @@ from .calibration_actions import CalibrationActions, export_counts
 from .changesets_actions import ChangesetsActions
 from .counts_layers import layers_with_stale_geh_style
 from .dialogs import ExportDialog, ImportDialog
+from .eqasim_actions import (DIALOG_ATTRS as EQASIM_DIALOG_ATTRS,
+                             EQASIM_ACTION, EqasimActions,
+                             action_specs as eqasim_action_specs)
 from .import_logic import warmup_pyproj
 from .network_edits import NetworkEdits
 from .network_edits_tools import NetworkEditsTools
@@ -91,7 +94,7 @@ TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
     ("Datos", (NEW_PROJECT_ACTION, IMPORT_ACTION, IMPORT_OSM_ACTION,
-               EXPORT_ACTION)),
+               EQASIM_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION,
                   SIMWRAPPER_ACTION)),
@@ -103,7 +106,7 @@ MENU_GROUPS = (
 )
 
 class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
-                   ProjectSetupActions, OsmImportActions,
+                   ProjectSetupActions, OsmImportActions, EqasimActions,
                    TransitActions, ChangesetsActions, ResultsActions,
                    NetworkEdits, NetworkEditsTools, CalibrationActions):
     """Ciclo de vida del plugin: alta de GUI en initGui y limpieza en unload.
@@ -124,6 +127,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.export_dialog = None
         self.new_project_dialog = None
         self.osm_import_dialog = None
+        self.eqasim_dialog = None
         self.toolchain_assistant_dialog = None
         self.validation_dock = None
         self.run_dock = None
@@ -333,8 +337,9 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 icon_path,
             ),
         ]
-        # Hito 6.1/6.2: acciones de «Datos» definidas en sus propios módulos.
-        for spec in project_action_specs(self) + osm_action_specs(self):
+        # Hito 6.1/6.2/11: acciones de «Datos» definidas en sus propios módulos.
+        for spec in (project_action_specs(self) + osm_action_specs(self)
+                     + eqasim_action_specs(self)):
             self.actions.append(self._create_action(
                 spec["title"], spec["object_name"], spec["slot"], icon_path,
                 spec.get("checkable", False)))
@@ -413,7 +418,8 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             QgsApplication.processingRegistry().removeProvider(provider)
         for attr in (("import_dialog", "export_dialog",
                       "toolchain_assistant_dialog")
-                     + PROJECT_DIALOG_ATTRS + OSM_DIALOG_ATTRS):
+                     + PROJECT_DIALOG_ATTRS + OSM_DIALOG_ATTRS
+                     + EQASIM_DIALOG_ATTRS):
             dialog = getattr(self, attr)
             if dialog is not None:
                 # Una tarea en curso sigue en el task manager (no se mata el
@@ -548,6 +554,15 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
     def _on_about_to_quit(self):
         """Cierre de QGIS: cancela el dock y cualquier ejecución registrada."""
         self._stop_simwrapper_server()
+        # Hito 11: el synpp de Eqasim puede llevar horas; sin este hook un
+        # cierre de sesión del SO dejaría el proceso hijo vivo (mismo motivo
+        # que el hook del JVM de MATSim).
+        eqasim = self.eqasim_dialog
+        if eqasim is not None:
+            try:
+                eqasim.shutdown()
+            except Exception as exc:  # noqa: BLE001 - nunca fallar al cerrar
+                QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
         dock = self.run_dock
         if dock is not None:
             try:
