@@ -248,3 +248,178 @@ def test_mensaje_pt2matsim_incluye_mvn_y_releases():
 
 def test_mensaje_pt2matsim_alias_jar_es_el_mismo():
     assert oi.tool_missing_message("jar") == oi.tool_missing_message("pt2matsim")
+
+
+# ------------------------------------------------- SimWrapper (Hito 8)
+
+
+def test_pip_install_command_usa_un_interprete_python_real():
+    command = tl.pip_install_command()
+    assert len(command) == 5
+    assert os.path.basename(command[0]).lower().startswith("python")
+    assert command[0] == tl.qgis_python_interpreter()
+    assert command[1:] == ["-m", "pip", "install", "simwrapper"]
+
+
+def test_qgis_python_interpreter_windows_resuelve_el_python_de_prefix(
+        monkeypatch, tmp_path):
+    prefix = tmp_path / "apps" / "Python312"
+    prefix.mkdir(parents=True)
+    python = prefix / "python.exe"
+    python.write_text("", encoding="utf-8")
+    launcher = tmp_path / "bin" / "qgis-ltr-bin.exe"
+
+    monkeypatch.setattr(tl.os, "name", "nt")
+    monkeypatch.setattr(tl.sys, "prefix", str(prefix))
+    monkeypatch.setattr(tl.sys, "executable", str(launcher))
+
+    assert tl.qgis_python_interpreter() == str(python)
+
+
+def test_qgis_python_interpreter_windows_sin_python_cae_al_ejecutable(
+        monkeypatch, tmp_path):
+    launcher = tmp_path / "bin" / "qgis-ltr-bin.exe"
+
+    monkeypatch.setattr(tl.os, "name", "nt")
+    monkeypatch.setattr(tl.sys, "prefix", str(tmp_path / "vacio"))
+    monkeypatch.setattr(tl.sys, "executable", str(launcher))
+
+    assert tl.qgis_python_interpreter() == str(launcher)
+
+
+def test_qgis_python_interpreter_posix_usa_el_ejecutable(monkeypatch):
+    monkeypatch.setattr(tl.os, "name", "posix")
+    monkeypatch.setattr(tl.sys, "executable", "/usr/bin/python3")
+    assert tl.qgis_python_interpreter() == "/usr/bin/python3"
+
+
+def test_simwrapper_available_invalida_caches_antes_de_find_spec(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tl.importlib, "invalidate_caches",
+                        lambda: calls.append("invalidate_caches"))
+    monkeypatch.setattr(tl.importlib.util, "find_spec",
+                        lambda name: calls.append(name) or object())
+
+    assert tl.simwrapper_available() is True
+    assert calls == ["invalidate_caches", "simwrapper"]
+
+
+def test_simwrapper_available_falso_sin_modulo(monkeypatch):
+    monkeypatch.setattr(tl.importlib.util, "find_spec", lambda name: None)
+    assert tl.simwrapper_available() is False
+
+
+def test_simwrapper_available_tolera_find_spec_que_falla(monkeypatch):
+    def _boom(name):
+        raise ImportError("padre roto")
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", _boom)
+    assert tl.simwrapper_available() is False
+
+
+def test_simwrapper_version_lee_los_metadatos(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tl.importlib.metadata, "version",
+                        lambda name: seen.append(name) or "0.7.2")
+
+    assert tl.simwrapper_version() == "0.7.2"
+    assert seen == ["simwrapper"]
+
+
+def test_simwrapper_version_vacia_sin_metadatos(monkeypatch):
+    def _missing(name):
+        raise tl.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", _missing)
+    assert tl.simwrapper_version() == ""
+
+
+def test_simwrapper_version_vacia_con_metadatos_corruptos(monkeypatch):
+    def _corrupt(name):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "METADATA corrupto")
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", _corrupt)
+    assert tl.simwrapper_version() == ""
+
+    def _denied(name):
+        raise OSError("METADATA ilegible")
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", _denied)
+    assert tl.simwrapper_version() == ""
+
+
+def test_simwrapper_instalado_a_medias_no_reporta_version(monkeypatch):
+    """find_spec lo ve, pero los metadatos faltan: «Instalado» y ya está."""
+    monkeypatch.setattr(tl.importlib.util, "find_spec", lambda name: object())
+
+    def _missing(name):
+        raise tl.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", _missing)
+    assert tl.simwrapper_available() is True
+    assert tl.simwrapper_state(True, tl.simwrapper_version()) == "Instalado"
+
+
+def test_simwrapper_state_instalado_y_ausente():
+    assert tl.simwrapper_state(False) == tl.SIMWRAPPER_NOT_INSTALLED
+    assert tl.simwrapper_state(True) == "Instalado"
+    assert tl.simwrapper_state(True, "0.7.2") == "Instalado (versión 0.7.2)"
+
+
+def test_nota_simwrapper_aclara_que_es_para_uso_externo():
+    assert "uso externo" in tl.SIMWRAPPER_EXTERNAL_NOTE
+    assert "servidor HTTP" in tl.SIMWRAPPER_EXTERNAL_NOTE
+
+
+def test_interpret_pip_result_exito():
+    ok, message = tl.interpret_pip_result(
+        0, "Successfully installed simwrapper-0.7.2", 0)
+    assert ok is True
+    assert "correctamente" in message
+
+
+def test_interpret_pip_result_exit_no_cero_sin_pista():
+    ok, message = tl.interpret_pip_result(1, "ERROR: algo inesperado", 0)
+    assert ok is False
+    assert "falló" in message.lower()
+    assert "--user" not in message
+
+
+def test_interpret_pip_result_sin_red():
+    ok, message = tl.interpret_pip_result(
+        1,
+        "ERROR: Could not find a version that satisfies the requirement "
+        "simwrapper\nERROR: No matching distribution found for simwrapper", 0)
+    assert ok is False
+    assert "PyPI" in message
+    assert "--user" not in message
+
+
+def test_interpret_pip_result_permisos_sugiere_user():
+    ok, message = tl.interpret_pip_result(
+        1,
+        "ERROR: Could not install packages due to an EnvironmentError: "
+        "[Errno 13] Permission denied: 'C:/QGIS/python/site-packages'", 0)
+    assert ok is False
+    assert "--user" in message
+
+
+def test_interpret_pip_result_crash_es_invalido():
+    ok, message = tl.interpret_pip_result(0, "Traceback…", tl.EXIT_CRASH)
+    assert ok is False
+    assert "crash" in message
+
+
+def test_interpret_pip_result_timeout_no_es_un_fallo_real():
+    ok, message = tl.interpret_pip_result(
+        tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT)
+    assert ok is False
+    assert "Tiempo de espera agotado" in message
+    assert "No es un fallo" in message
+
+
+def test_interpret_pip_result_exito_pese_a_salida_ruidosa():
+    ok, message = tl.interpret_pip_result(
+        0, "Collecting simwrapper\nSuccessfully installed simwrapper", 0)
+    assert ok is True
+    assert "código 0" in message

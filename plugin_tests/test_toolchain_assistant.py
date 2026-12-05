@@ -46,6 +46,10 @@ class _Signal:
     def connect(self, slot):
         self.slots.append(slot)
 
+    def emit(self, *args):
+        for slot in list(self.slots):
+            slot(*args)
+
 
 def _install_fake_qprocess(monkeypatch, module):
     """Sustituye `module.QProcess` por un doble observable."""
@@ -55,6 +59,8 @@ def _install_fake_qprocess(monkeypatch, module):
         NotRunning = 0
         Running = 2
         MergedChannels = 0
+        NormalExit = 0
+        CrashExit = 1
 
         class ProcessError:
             FailedToStart = 1
@@ -62,6 +68,7 @@ def _install_fake_qprocess(monkeypatch, module):
         def __init__(self, parent=None):
             self.parent = parent
             self.readyRead = _Signal()
+            self.readyReadStandardOutput = _Signal()
             self.finished = _Signal()
             self.errorOccurred = _Signal()
             self._state = FakeProcess.NotRunning
@@ -84,6 +91,18 @@ def _install_fake_qprocess(monkeypatch, module):
             data, self.chunks = self.chunks, b""
             return data
 
+        def readAllStandardOutput(self):
+            data, self.chunks = self.chunks, b""
+            return data
+
+        def emit_output(self, text):
+            self.chunks += text.encode("utf-8")
+            self.readyReadStandardOutput.emit()
+
+        def finish(self, exit_code=0, exit_status=0):
+            self._state = FakeProcess.NotRunning
+            self.finished.emit(exit_code, exit_status)
+
         def state(self):
             return self._state
 
@@ -94,7 +113,8 @@ def _install_fake_qprocess(monkeypatch, module):
             self.killed = True
             self._state = FakeProcess.NotRunning
 
-        def deleteLater(self):
+        def deleteLater(self, *args):
+            # PyQt descarta los argumentos extra de `finished(int, status)`.
             self.deleted = True
 
         def errorString(self):
@@ -598,4 +618,268 @@ def test_osm_dialog_abre_asistente_y_sincroniza_el_jar(qgis_app, monkeypatch):
             dialog.toolCombo.findData("netconvert"))
         assert dialog.assistantButton.isEnabled() is False
     finally:
+        dialog.deleteLater()
+
+
+# ------------------------------------------------- SimWrapper (Hito 8)
+
+
+def _fake_simwrapper(monkeypatch, installed=False, version="0.9.9"):
+    """Sustituye `find_spec`/`metadata.version` del paquete, sin pip real."""
+    from qgis2matsim import toolchain_logic as tl
+
+    state = {"installed": installed}
+
+    def find_spec(name):
+        if name != tl.SIMWRAPPER_PACKAGE:
+            return None
+        return object() if state["installed"] else None
+
+    def meta_version(name):
+        if name == tl.SIMWRAPPER_PACKAGE and state["installed"]:
+            return version
+        raise tl.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(tl.importlib.metadata, "version", meta_version)
+    return state
+
+
+def _assistant(monkeypatch, iface=None, installed=False, version="0.9.9"):
+    """Diálogo con un QProcess falso y el estado del paquete controlado."""
+    from qgis2matsim import toolchain_assistant as ta
+
+    state = _fake_simwrapper(monkeypatch, installed=installed, version=version)
+    fake = _install_fake_qprocess(monkeypatch, ta)
+    dialog = ta.ToolchainAssistantDialog(iface, settings=FakeSettings())
+    return ta, dialog, fake, state
+
+
+def test_asistente_seccion_simwrapper_visible_con_nota(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert dialog.simwrapperNoteLabel.text() == tl.SIMWRAPPER_EXTERNAL_NOTE
+        assert "uso externo" in dialog.simwrapperNoteLabel.text()
+        assert "servidor HTTP" in dialog.simwrapperNoteLabel.text()
+        assert tl.SIMWRAPPER_NOT_INSTALLED in dialog.simwrapperLabel.text()
+        assert dialog.simwrapperInstallButton.text() == "Instalar SimWrapper"
+        assert dialog.simwrapperInstallButton.isEnabled() is True
+        assert dialog.simwrapperLog.isReadOnly() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_simwrapper_instalado_muestra_version(qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(monkeypatch, installed=True)
+    try:
+        assert dialog.simwrapperLabel.text() == "Instalado (versión 0.9.9)"
+        assert dialog.simwrapperInstallButton.isEnabled() is False
+
+        dialog._install_simwrapper()  # no lanza un pip innecesario
+        assert fake.instances == []
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instala_simwrapper_con_el_pip_de_qgis(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.simwrapperInstallButton.click()
+        assert len(fake.instances) == 1
+        process = fake.instances[0]
+        assert Path(process.program).name.lower().startswith("python")
+        assert process.program == tl.qgis_python_interpreter()
+        assert process.args == ["-m", "pip", "install", "simwrapper"]
+        assert dialog.simwrapperInstallButton.isEnabled() is False
+        assert "Ejecutando: " in dialog.simwrapperLog.toPlainText()
+
+        dialog._install_simwrapper()  # doble disparo: no arranca otro pip
+        assert len(fake.instances) == 1
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instalacion_muestra_log_y_actualiza_estado(
+        qgis_app, monkeypatch):
+    _ta, dialog, fake, state = _assistant(monkeypatch)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Collecting simwrapper\n")
+        process.emit_output("Successfully installed simwrapper-0.9.9\n")
+
+        log = dialog.simwrapperLog.toPlainText()
+        assert "Collecting simwrapper" in log
+        assert "Successfully installed simwrapper-0.9.9" in log
+
+        state["installed"] = True
+        process.finish(0, fake.NormalExit)
+
+        assert dialog.simwrapperLabel.text() == "Instalado (versión 0.9.9)"
+        assert dialog.simwrapperInstallButton.isEnabled() is False
+        assert "pip terminó correctamente" in (
+            dialog.simwrapperLog.toPlainText())
+        assert dialog._pip_process is None
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_log_no_trocea_lineas_partidas(qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Collecting sim")
+
+        assert "Collecting sim" not in dialog.simwrapperLog.toPlainText()
+
+        process.emit_output("wrapper\n")
+        log = dialog.simwrapperLog.toPlainText()
+        assert "Collecting simwrapper" in log
+        assert "Collecting sim\n" not in log
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_pip_sin_importacion_avisa(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Successfully installed simwrapper-0.9.9\n")
+        # find_spec sigue sin verlo: pip dice 0 pero QGIS no puede importarlo.
+        process.finish(0, fake.NormalExit)
+
+        log = dialog.simwrapperLog.toPlainText()
+        assert "pip terminó con éxito pero el paquete no se pudo importar" in log
+        assert "Salida de pip (cola):" in log
+        assert "Successfully installed simwrapper-0.9.9" in log
+        kinds = [kind for kind, _message in iface.bar.calls]
+        assert "success" not in kinds
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "no se pudo importar" in warnings[-1]
+        assert tl.SIMWRAPPER_NOT_INSTALLED in dialog.simwrapperLabel.text()
+        assert dialog._pip_process is None
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_pip_no_arranca_avisa(qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        process.errorOccurred.emit(fake.ProcessError.FailedToStart)
+
+        log = dialog.simwrapperLog.toPlainText()
+        assert "No se pudo arrancar pip" in log
+        assert dialog._pip_process is None
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "No se pudo arrancar pip" in warnings[-1]
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instalacion_fallida_avisa_sin_traceback(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output(
+            "ERROR: Could not find a version that satisfies the requirement "
+            "simwrapper\nERROR: No matching distribution found for "
+            "simwrapper\n")
+        process.finish(1, fake.NormalExit)
+
+        log = dialog.simwrapperLog.toPlainText()
+        assert "PyPI no es accesible" in log
+        assert "Traceback" not in log
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "PyPI" in warnings[-1]
+        assert tl.SIMWRAPPER_NOT_INSTALLED in dialog.simwrapperLabel.text()
+        assert dialog.simwrapperInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_timeout_cancela_y_avisa(qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.simwrapperInstallButton.click()
+        process = fake.instances[0]
+        dialog._on_pip_timeout()
+
+        assert process.killed is True
+        assert dialog._pip_process is None
+        assert dialog._pip_timer.isActive() is False
+        log = dialog.simwrapperLog.toPlainText()
+        assert "Tiempo de espera agotado" in log
+        assert "No es un fallo" in log
+        assert any(kind == "warning" for kind, _ in iface.bar.calls)
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_cierre_mata_la_instalacion_en_curso(qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    dialog.simwrapperInstallButton.click()
+    process = fake.instances[0]
+    try:
+        dialog.done(0)
+
+        assert process.killed is True
+        assert dialog._pip_process is None
+        assert "cancelada al cerrar" in dialog.simwrapperLog.toPlainText()
+        assert any(kind == "warning" for kind, _ in iface.bar.calls)
+
+        # `deleteLater` se difiere al `finished` real del proceso.
+        assert process.deleted is False
+        process.finish(0, fake.NormalExit)
+        assert process.deleted is True
+    finally:
+        dialog.deleteLater()
+
+
+def test_asistente_instalacion_no_propaga_excepciones(qgis_app, monkeypatch):
+    ta, dialog, fake, _state = _assistant(monkeypatch)
+
+    def _boom():
+        raise RuntimeError("sin pip")
+
+    monkeypatch.setattr(ta, "pip_install_command", _boom)
+    try:
+        dialog.simwrapperInstallButton.click()
+
+        assert "sin pip" in dialog.simwrapperLog.toPlainText()
+        assert dialog._pip_process is None
+        assert fake.instances == []
+        assert dialog.simwrapperInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
         dialog.deleteLater()

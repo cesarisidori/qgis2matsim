@@ -1,6 +1,6 @@
-"""Asistente «Configurar herramientas…» (Hito 7).
+"""Asistente «Configurar herramientas…» (Hitos 7 y 8).
 
-Una sola superficie para las dos dependencias externas del plugin:
+Una sola superficie para las dependencias externas del plugin:
 
 - **Motor MATSim**: no duplica campos. Muestra el estado guardado
   (`run_logic.load_toolchain`) y delega la edición en `ConfigDialog`, que sigue
@@ -8,35 +8,62 @@ Una sola superficie para las dos dependencias externas del plugin:
 - **pt2matsim**: JAR bajo `KEY_OSM_JAR` (el MISMO ajuste que usa
   `osm_dialog.py`), instrucciones oficiales del proyecto y verificación con
   `matsimkit.osm_import.check_pt2matsim`, que ya valida java, existencia y ZIP.
+- **SimWrapper**: estado del paquete pip `simwrapper` e instalación asíncrona
+  con el pip del Python de QGIS (`QProcess` + log en vivo + timeout). El
+  paquete es para uso externo: «Abrir salida en SimWrapper» NO lo usa, sino el
+  servidor HTTP propio del plugin.
 
-La lógica pura (verificación estática del JAR, resumen, persistencia) vive en
-`toolchain_logic.py`; este módulo solo compone la GUI y no lanza procesos.
+La lógica pura (verificación del JAR, resumen, persistencia, detección e
+interpretación de pip) vive en `toolchain_logic.py`; este módulo compone la GUI
+y ejecuta pip sin bloquear el hilo de Qt.
 """
 
 from __future__ import annotations
 
 from qgis.core import Qgis, QgsMessageLog, QgsSettings
 from qgis.gui import QgsFileWidget
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import QProcess, Qt, QTimer
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
-                                 QGroupBox, QHBoxLayout, QLabel, QPushButton,
-                                 QVBoxLayout)
+                                 QGroupBox, QHBoxLayout, QLabel,
+                                 QPlainTextEdit, QPushButton, QVBoxLayout)
 
 from matsimkit.osm_import import (PT2MATSIM_BUILD_INSTRUCTIONS,
                                   PT2MATSIM_RELEASE_HINT, check_pt2matsim)
 
 from .run_logic import load_toolchain
-from .toolchain_logic import (JAR_FILTER, file_storage_mode,
-                              save_pt2matsim_jar, stored_pt2matsim_jar,
-                              stored_pt2matsim_java, toolchain_summary)
+from .toolchain_logic import (EXIT_TIMEOUT, JAR_FILTER,
+                              SIMWRAPPER_EXTERNAL_NOTE, file_storage_mode,
+                              interpret_pip_result, pip_install_command,
+                              save_pt2matsim_jar, simwrapper_available,
+                              simwrapper_state, simwrapper_version,
+                              stored_pt2matsim_jar, stored_pt2matsim_java,
+                              toolchain_summary)
 
 LOG_TAG = "QGIS2MATSim"
 ERROR_COLOR = "#8a4b00"
 OK_COLOR = "#1b5e20"
 
 
+def _warn_pip_survivor(process, pid):
+    """Avisa si el pip en vuelo no murió tras `kill()` (QTimer, hilo GUI)."""
+    try:
+        alive = process.state() != QProcess.NotRunning
+    except RuntimeError:  # el QProcess ya se destruyó
+        return
+    if alive:
+        QgsMessageLog.logMessage(
+            f"El proceso de pip (pid {pid}) sigue vivo tras kill(); "
+            "termínalo manualmente si persiste.", LOG_TAG, Qgis.Warning)
+
+
 class ToolchainAssistantDialog(QDialog):
-    """Motor MATSim (vía `ConfigDialog`) + JAR de pt2matsim en un diálogo."""
+    """Motor MATSim + pt2matsim + SimWrapper en un diálogo."""
+
+    #: pip puede tardar en una red lenta; 5 min sin bloquear la GUI.
+    PIP_TIMEOUT_MS = 300000
+
+    #: Margen para comprobar si pip sobrevivió a `kill()` (patrón de dialogs).
+    PIP_KILL_GRACE_MS = 1000
 
     def __init__(self, iface, parent=None, jar="", java="", settings=None):
         super().__init__(parent)
@@ -48,19 +75,28 @@ class ToolchainAssistantDialog(QDialog):
         self._engine_dialog = None
         #: Última ruta persistida por el asistente (`None` = aún no se guardó).
         self.saved_jar = None
+        #: Una sola instalación de SimWrapper en vuelo a la vez.
+        self._pip_process = None
+        self._pip_output = ""
+        self._pip_line_buffer = ""
+        self._simwrapper_installed = False
+        self._pip_timer = QTimer(self)
+        self._pip_timer.setSingleShot(True)
+        self._pip_timer.timeout.connect(self._on_pip_timeout)
         self._build_ui()
         initial = str(jar or "").strip() or stored_pt2matsim_jar(self._settings)
         if initial:
             self.jarWidget.setFilePath(initial)
         self._refresh_engine()
         self._show_result("")
+        self._refresh_simwrapper()
 
     # ------------------------------------------------------------- UI
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
         intro = QLabel(
-            "Configura las dos herramientas externas del plugin. El motor "
+            "Configura las herramientas externas del plugin. El motor "
             "MATSim se guarda en el perfil de QGIS y lo reutiliza «Ejecutar "
             "simulación MATSim»; el JAR de pt2matsim lo comparten la "
             "importación OSM y este asistente.")
@@ -113,6 +149,37 @@ class ToolchainAssistantDialog(QDialog):
         row.addWidget(self.resultLabel, 1)
         pt_layout.addLayout(row)
         layout.addWidget(pt)
+
+        simwrapper = QGroupBox("SimWrapper")
+        simwrapper_layout = QVBoxLayout(simwrapper)
+        self.simwrapperLabel = QLabel()
+        self.simwrapperLabel.setObjectName("simwrapperLabel")
+        self.simwrapperLabel.setWordWrap(True)
+        simwrapper_layout.addWidget(self.simwrapperLabel)
+
+        self.simwrapperNoteLabel = QLabel(SIMWRAPPER_EXTERNAL_NOTE)
+        self.simwrapperNoteLabel.setObjectName("simwrapperNoteLabel")
+        self.simwrapperNoteLabel.setWordWrap(True)
+        simwrapper_layout.addWidget(self.simwrapperNoteLabel)
+
+        self.simwrapperInstallButton = QPushButton("Instalar SimWrapper")
+        self.simwrapperInstallButton.setObjectName("simwrapperInstallButton")
+        self.simwrapperInstallButton.setToolTip(
+            "Instala el paquete `simwrapper` con el pip del Python de QGIS. "
+            "Es para uso externo (consola/scripts): «Abrir salida en "
+            "SimWrapper» usa el servidor HTTP del plugin.")
+        self.simwrapperInstallButton.clicked.connect(self._install_simwrapper)
+        simwrapper_layout.addWidget(self.simwrapperInstallButton)
+
+        self.simwrapperLog = QPlainTextEdit()
+        self.simwrapperLog.setObjectName("simwrapperLog")
+        self.simwrapperLog.setReadOnly(True)
+        self.simwrapperLog.setMaximumBlockCount(2000)
+        self.simwrapperLog.setMinimumHeight(90)
+        self.simwrapperLog.setPlaceholderText(
+            "La salida de pip aparecerá aquí.")
+        simwrapper_layout.addWidget(self.simwrapperLog)
+        layout.addWidget(simwrapper)
 
         self.buttonBox = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Close)
@@ -191,10 +258,238 @@ class ToolchainAssistantDialog(QDialog):
             self._show_result(
                 f"No se pudo verificar pt2matsim: {exc}", ok=False)
 
+    # -------------------------------------------------------- SimWrapper
+
+    def _refresh_simwrapper(self):
+        """Relee el estado real del paquete; nunca deja escapar una excepción."""
+        try:
+            available = simwrapper_available()
+            version = simwrapper_version() if available else ""
+        except Exception as exc:  # noqa: BLE001 - nunca desde __init__/slot
+            QgsMessageLog.logMessage(
+                f"No se pudo leer el estado de SimWrapper: {exc}",
+                LOG_TAG, Qgis.Warning)
+            available, version = False, ""
+        self._simwrapper_installed = available
+        self.simwrapperLabel.setText(simwrapper_state(available, version))
+        self._update_simwrapper_button()
+        return available
+
+    def _update_simwrapper_button(self):
+        """Instalar solo si falta y no hay ya una instalación en vuelo."""
+        self.simwrapperInstallButton.setEnabled(
+            not self._simwrapper_installed and self._pip_process is None)
+
+    def _install_simwrapper(self):
+        """Slot del botón: nunca deja escapar una excepción a Qt."""
+        try:
+            self._start_pip_install()
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"No se pudo instalar SimWrapper: {exc}",
+                LOG_TAG, Qgis.Critical)
+            self._log_message(f"No se pudo iniciar pip: {exc}")
+            self._safe_release_pip()
+
+    def _start_pip_install(self):
+        """Lanza ``pip install simwrapper`` con QProcess (no bloquea)."""
+        if self._pip_process is not None:
+            return
+        if self._simwrapper_installed:
+            self._log_message(
+                "SimWrapper ya está instalado: no hay nada que instalar.")
+            return
+        argv = pip_install_command()
+        process = QProcess(self)
+        process.setProcessChannelMode(QProcess.MergedChannels)
+        self._pip_process = process
+        self._pip_output = ""
+        self._pip_line_buffer = ""
+        process.readyReadStandardOutput.connect(self._collect_pip_output)
+        process.finished.connect(self._on_pip_finished)
+        process.errorOccurred.connect(self._on_pip_error)
+        self._update_simwrapper_button()
+        self._log_message("Ejecutando: " + " ".join(argv))
+        process.start(argv[0], argv[1:])
+        self._pip_timer.start(self.PIP_TIMEOUT_MS)
+
+    def _append_pip_log(self, text):
+        """Acumula la salida cruda de pip y vuelca solo líneas completas.
+
+        pip no garantiza un ``\\n`` por lectura: sin buffer, una línea partida
+        aparecería troceada en el log.
+        """
+        self._pip_line_buffer += str(text or "")
+        while "\n" in self._pip_line_buffer:
+            line, self._pip_line_buffer = self._pip_line_buffer.split("\n", 1)
+            self._append_log_line(line)
+
+    def _flush_pip_log(self):
+        """Vuelca la última línea incompleta (al terminar o cancelar pip)."""
+        line, self._pip_line_buffer = self._pip_line_buffer, ""
+        self._append_log_line(line)
+
+    def _append_log_line(self, line):
+        clean = str(line or "").rstrip("\r")
+        if clean.strip():
+            self.simwrapperLog.appendPlainText(clean)
+
+    def _log_message(self, text):
+        """Añade un mensaje propio (no salida cruda de pip) al log."""
+        self._append_log_line(text)
+
+    def _append_output_tail(self, limit=2000):
+        """Copia en el log la cola de la salida de pip (depuración)."""
+        text = self._pip_output.strip()
+        if not text:
+            return
+        if len(text) > limit:
+            text = "…" + text[-limit:]
+        self._append_log_line("Salida de pip (cola):\n" + text)
+
+    def _collect_pip_output(self):
+        try:
+            process = self._pip_process
+            if process is None:
+                return
+            data = bytes(process.readAllStandardOutput())
+            if not data:
+                return
+            text = data.decode("utf-8", "replace")
+            self._pip_output += text
+            self._append_pip_log(text)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"No se pudo leer la salida de pip: {exc}",
+                LOG_TAG, Qgis.Critical)
+
+    def _on_pip_finished(self, exit_code, exit_status):
+        try:
+            process = self._pip_process
+            if process is None:
+                return
+            self._collect_pip_output()
+            self._flush_pip_log()
+            ok, message = interpret_pip_result(
+                exit_code, self._pip_output, exit_status)
+            self._safe_release_pip()
+            self._log_message(message)
+            if ok:
+                available = self._refresh_simwrapper()
+                self._log_message("Estado: " + self.simwrapperLabel.text())
+                if available:
+                    self._push_message("pushSuccess", "SimWrapper instalado.")
+                else:
+                    warning = (
+                        "pip terminó con éxito pero el paquete no se pudo "
+                        "importar: QGIS sigue sin ver «simwrapper». Cierra y "
+                        "vuelve a abrir QGIS; si persiste, revisa la "
+                        "instalación a mano en el registro.")
+                    self._log_message(warning)
+                    self._append_output_tail()
+                    self._push_message("pushWarning", warning)
+            else:
+                self._push_message("pushWarning", message)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"Error al procesar el fin de pip: {exc}",
+                LOG_TAG, Qgis.Critical)
+            self._safe_release_pip()
+
+    def _on_pip_error(self, error):
+        try:
+            process = self._pip_process
+            if process is None:
+                return
+            if error != QProcess.ProcessError.FailedToStart:
+                return
+            message = f"No se pudo arrancar pip: {process.errorString()}"
+            self._safe_release_pip()
+            self._log_message(message)
+            self._push_message("pushWarning", message)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"Error al arrancar pip: {exc}",
+                LOG_TAG, Qgis.Critical)
+            self._safe_release_pip()
+
+    def _on_pip_timeout(self):
+        try:
+            process = self._pip_process
+            if process is None:
+                return
+            self._collect_pip_output()
+            self._flush_pip_log()
+            _ok, message = interpret_pip_result(
+                EXIT_TIMEOUT, self._pip_output, EXIT_TIMEOUT)
+            self._safe_release_pip()
+            seconds = self.PIP_TIMEOUT_MS // 1000
+            self._log_message(
+                f"{message} Instalación cancelada tras {seconds} s.")
+            self._push_message("pushWarning", message)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"Error al cancelar pip: {exc}",
+                LOG_TAG, Qgis.Critical)
+            self._safe_release_pip()
+
+    def _safe_release_pip(self):
+        """Libera pip sin que un fallo de limpieza escape a Qt."""
+        try:
+            self._release_pip()
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"No se pudo liberar el proceso de pip: {exc}",
+                LOG_TAG, Qgis.Critical)
+
+    def _release_pip(self):
+        """Mata (sin bloquear) el pip en vuelo y libera el QProcess.
+
+        Mismo patrón que `dialogs._release_check`: `kill()` es asíncrono, así
+        que se comprueba el estado tras un margen y, si el proceso sobrevive,
+        se avisa con el pid sin congelar la GUI.
+        """
+        process, self._pip_process = self._pip_process, None
+        self._pip_timer.stop()
+        self._update_simwrapper_button()
+        if process is None:
+            return
+        if process.state() == QProcess.NotRunning:
+            process.deleteLater()
+            return
+        pid = int(process.processId() or 0)
+        process.kill()
+        process.finished.connect(process.deleteLater)
+        QTimer.singleShot(
+            self.PIP_KILL_GRACE_MS,
+            lambda p=process, child_pid=pid: _warn_pip_survivor(p, child_pid))
+
+    def _push_message(self, method, text):
+        """Aviso en la barra de QGIS si el diálogo tiene `iface`."""
+        iface = self.iface
+        message_bar = getattr(iface, "messageBar", None) if iface else None
+        if message_bar is None:
+            return
+        try:
+            getattr(message_bar(), method)("QGIS2MATSim", text)
+        except Exception as exc:  # noqa: BLE001 - la barra nunca aborta el slot
+            QgsMessageLog.logMessage(
+                f"No se pudo mostrar el aviso de SimWrapper: {exc}",
+                LOG_TAG, Qgis.Warning)
+
     # ---------------------------------------------------------- cierre
 
     def done(self, result):
-        """Cualquier cierre (X, Esc o Cerrar) guarda el JAR escrito."""
+        """Cualquier cierre (X, Esc o Cerrar) libera pip y guarda el JAR."""
+        if self._pip_process is not None:
+            self._flush_pip_log()
+            self._log_message(
+                "Instalación de SimWrapper cancelada al cerrar el asistente.")
+            self._push_message(
+                "pushWarning",
+                "Se canceló la instalación de SimWrapper al cerrar el "
+                "asistente.")
+            self._safe_release_pip()
         self._persist(self._jar_path())
         super().done(result)
 
