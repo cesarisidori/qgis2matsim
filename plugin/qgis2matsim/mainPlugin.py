@@ -54,6 +54,7 @@ from .project_actions import (DIALOG_ATTRS as PROJECT_DIALOG_ATTRS,
 from .results_actions import ResultsActions
 from .run_panel import RunPanel, cancel_active_run
 from .simwrapper_actions import SimWrapperActions
+from .toolchain_assistant import ToolchainAssistantDialog
 from .transit_actions import TransitActions
 
 MENU_NAME = "&QGIS2MATSim"
@@ -83,6 +84,7 @@ BIDIRECTIONAL_ACTION = "qgis2matsimBidirectionalLink"
 REVERSE_LINK_ACTION = "qgis2matsimReverseLink"
 TRANSIT_ACTION = "qgis2matsimTransitEditor"
 CHANGESETS_ACTION = "qgis2matsimChangesets"
+TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
 
 #: Agrupación del menú `&QGIS2MATSim`: (título del submenú, objectNames de las
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
@@ -93,7 +95,7 @@ MENU_GROUPS = (
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION,
                   SIMWRAPPER_ACTION)),
-    ("Simulación", (RUN_ACTION,)),
+    ("Simulación", (RUN_ACTION, TOOLCHAIN_ASSISTANT_ACTION)),
     ("Edición", (EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
                  BIDIRECTIONAL_ACTION, REVERSE_LINK_ACTION,
                  QUICK_ADJUST_ACTION, TRANSIT_ACTION, CHANGESETS_ACTION,
@@ -122,6 +124,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.export_dialog = None
         self.new_project_dialog = None
         self.osm_import_dialog = None
+        self.toolchain_assistant_dialog = None
         self.validation_dock = None
         self.run_dock = None
         self.about_to_quit_connected = False
@@ -213,6 +216,12 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 self._toggle_run_panel,
                 icon_path,
                 checkable=True,
+            ),
+            self._create_action(
+                "Configurar herramientas…",
+                TOOLCHAIN_ASSISTANT_ACTION,
+                self._open_toolchain_assistant,
+                icon_path,
             ),
             self._create_action(
                 "Cargar Conteos",
@@ -402,7 +411,8 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             provider = self.provider
             self.provider = None
             QgsApplication.processingRegistry().removeProvider(provider)
-        for attr in (("import_dialog", "export_dialog")
+        for attr in (("import_dialog", "export_dialog",
+                      "toolchain_assistant_dialog")
                      + PROJECT_DIALOG_ATTRS + OSM_DIALOG_ATTRS):
             dialog = getattr(self, attr)
             if dialog is not None:
@@ -714,6 +724,30 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             if self.export_dialog is not None:
                 self.export_dialog.deleteLater()
                 self.export_dialog = None
+
+    def _open_toolchain_assistant(self, _checked=False):
+        """Abre el asistente de herramientas (motor MATSim + pt2matsim).
+
+        Reutiliza `ConfigDialog` para el motor y `KEY_OSM_JAR` para pt2matsim:
+        aquí no se duplica ningún campo ni ajuste.
+        """
+        if self.toolchain_assistant_dialog is not None:
+            return
+        dialog = None
+        try:
+            dialog = ToolchainAssistantDialog(self.iface,
+                                              self.iface.mainWindow())
+            self.toolchain_assistant_dialog = dialog
+            dialog.exec()
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim",
+                f"No se pudo abrir la configuración de herramientas: {exc}")
+        finally:
+            self.toolchain_assistant_dialog = None
+            if dialog is not None:
+                dialog.deleteLater()
 
     # ------------------------------------------------------- conteos F4
 

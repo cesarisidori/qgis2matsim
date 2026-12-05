@@ -24,6 +24,9 @@ from .run_logic import (DEFAULT_MAIN_CLASS, KEY_EXPORT_OUT_DIR, RunConfig,
                         java_version_summary, load_toolchain, save_toolchain,
                         validate_toolchain)
 from .tasks import ExportScenarioTask, ImportScenarioTask
+from .toolchain_logic import (MATSIM_JAR_INSTRUCTIONS, check_jar_static,
+                              interpret_jar_check, jar_check_command,
+                              norm_path)
 
 LOG_TAG = "QGIS2MATSim"
 
@@ -657,15 +660,20 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
     """Configuración del motor MATSim (F3.0): Java, JAR, runner y memoria.
 
     Modal y ligero: no lanza tareas de larga duración. «Comprobar» ejecuta
-    `java -version` con un `QProcess` asíncrono (señales + `QTimer` de 5 s), así
-    que la GUI nunca se congela; la salida de la versión se muestra al llegar.
+    `java -version` con un `QProcess` asíncrono (señales + `QTimer`), así que
+    la GUI nunca se congela. «Verificar JAR» valida el ZIP y luego lanza
+    `java -cp <jar> <clase runner> --help` (el mismo contrato que la
+    ejecución): la JVM debe cargar la clase runner, no el `Main-Class`.
 
     Persistencia en `QGIS2MATSim/matsim/*` (java, jar, mainclass, memory).
     La validación de rutas/memoria ocurre al aceptar con un error inline: el
-    diálogo no se cierra si el motor no es utilizable.
+    diálogo no se cierra si el motor no es utilizable. Las rutas se normalizan
+    (``~`` incluido) al guardar para que comprobación y ejecución coincidan.
     """
 
     CHECK_TIMEOUT_MS = 5000
+    #: El arranque de una JVM con el JAR del motor tarda más que `-version`.
+    JAR_CHECK_TIMEOUT_MS = 15000
     CHECK_KILL_GRACE_MS = 1000
 
     def __init__(self, iface, parent=None):
@@ -675,14 +683,20 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         self._settings = QgsSettings()
         self._check_process = None
         self._check_output = ""
+        self._check_kind = "java"
         self._check_timer = QTimer(self)
         self._check_timer.setSingleShot(True)
         self._check_timer.timeout.connect(self._on_check_timeout)
         self._restore_settings()
         self.javaWidget.fileChanged.connect(self._on_java_changed)
+        self.jarWidget.fileChanged.connect(self._on_toolchain_changed)
+        self.mainClassEdit.textChanged.connect(self._on_toolchain_changed)
         self.checkButton.clicked.connect(self._start_check)
+        self.jarCheckButton.clicked.connect(self._start_jar_check)
         self.buttonBox.accepted.connect(self.accept)
         self.buttonBox.rejected.connect(self.reject)
+        # Una sola fuente del texto de instalación: el .ui no lo duplica.
+        self.jarHelpLabel.setText(MATSIM_JAR_INSTRUCTIONS)
         self._show_error("")
         self._on_java_changed()
 
@@ -699,9 +713,11 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         self.memorySpin.setValue(int(config.memory_gb))
 
     def _snapshot(self):
+        java = self.javaWidget.filePath().strip()
+        jar = self.jarWidget.filePath().strip()
         return RunConfig(
-            java=self.javaWidget.filePath().strip(),
-            jar=self.jarWidget.filePath().strip(),
+            java=norm_path(java) if java else "",
+            jar=norm_path(jar) if jar else "",
             mainclass=self.mainClassEdit.text().strip(),
             memory_gb=self.memorySpin.value(),
         )
@@ -716,32 +732,98 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         self.checkLabel.setText(text)
         self.checkLabel.setVisible(bool(text))
 
+    def _show_jar_check(self, text, ok=None):
+        """Mensaje de «Verificar JAR» (verde válido, ámbar error)."""
+        self.jarCheckLabel.setText(text)
+        self.jarCheckLabel.setVisible(bool(text))
+        if not text:
+            self.jarCheckLabel.setStyleSheet("")
+        elif ok is True:
+            self.jarCheckLabel.setStyleSheet("color: #1b5e20;")
+        else:
+            self.jarCheckLabel.setStyleSheet("color: #8a4b00;")
+
     def _on_java_changed(self, *_args):
-        path = self.javaWidget.filePath().strip()
-        self.checkButton.setEnabled(bool(path) and self._check_process is None)
+        self._update_check_buttons()
         self._show_check("")
+
+    def _on_toolchain_changed(self, *_args):
+        # Un resultado en vuelo describiría el snapshot anterior: si cambian el
+        # JAR o la clase runner, se cancela la comprobación en curso.
+        if self._check_process is not None and self._check_kind == "jar":
+            self._release_check()
+            self._show_jar_check(
+                "Comprobación cancelada: cambiaste el JAR o la clase runner.",
+                ok=False)
+            self._update_check_buttons()
+            return
+        self._update_check_buttons()
+        self._show_jar_check("")
+
+    def _update_check_buttons(self):
+        running = self._check_process is not None
+        self.checkButton.setEnabled(
+            bool(self.javaWidget.filePath().strip()) and not running)
+        self.jarCheckButton.setEnabled(
+            bool(self.jarWidget.filePath().strip()) and not running)
 
     # ------------------------------------------------------ comprobar java
 
     def _start_check(self):
         """Lanza `java -version` sin bloquear el hilo GUI."""
         java = self.javaWidget.filePath().strip()
+        java = norm_path(java) if java else ""
         if not os.path.isfile(java):
             self._show_check(f"El ejecutable de Java no existe: {java}"
                              if java else "Selecciona el ejecutable de Java.")
             return
+        self._start_check_process(
+            java, ["-version"], "java", "Ejecutando java -version…")
+
+    def _start_jar_check(self):
+        """Verifica el JAR: primero estático (sin proceso), luego la JVM.
+
+        Si la comprobación estática falla (ruta, ZIP o clase runner) NO se
+        lanza la JVM: el error ya es accionable y determinista. En vivo usa el
+        mismo contrato que la ejecución (``java -cp <jar> <clase> --help``).
+        """
+        config = self._snapshot()
+        error = check_jar_static(config.jar, config.mainclass)
+        if error:
+            self._show_jar_check(error, ok=False)
+            return
+        java = config.java
+        if not os.path.isfile(java):
+            self._show_jar_check(
+                f"El ejecutable de Java no existe: {java}" if java
+                else "Selecciona el ejecutable de Java para verificar el JAR.",
+                ok=False)
+            return
+        argv = jar_check_command(java, config.jar, config.mainclass)
+        self._start_check_process(
+            argv[0], argv[1:], "jar",
+            "Ejecutando java -cp <jar> <clase runner> --help…")
+
+    def _start_check_process(self, program, args, kind, pending_text):
+        """Arranca un `QProcess` de comprobación (java o jar) y arma el timeout."""
         self._release_check()
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.MergedChannels)
         self._check_process = process
         self._check_output = ""
+        self._check_kind = kind
         process.readyRead.connect(self._collect_check_output)
         process.finished.connect(self._on_check_finished)
         process.errorOccurred.connect(self._on_check_error)
-        self.checkButton.setEnabled(False)
-        self._show_check("Ejecutando java -version…")
-        process.start(java, ["-version"])
-        self._check_timer.start(self.CHECK_TIMEOUT_MS)
+        self._update_check_buttons()
+        if kind == "jar":
+            self._show_jar_check(pending_text)
+        else:
+            self._show_check(pending_text)
+        process.start(program, args)
+        timeout_ms = (self.JAR_CHECK_TIMEOUT_MS if kind == "jar"
+                      else self.CHECK_TIMEOUT_MS)
+        self._check_timer.start(timeout_ms)
 
     def _collect_check_output(self):
         process = self._check_process
@@ -751,17 +833,22 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         if data:
             self._check_output += data.decode("utf-8", "replace")
 
-    def _on_check_finished(self, exit_code, _exit_status):
+    def _on_check_finished(self, exit_code, exit_status):
         process = self._check_process
         if process is None:
             return
         self._collect_check_output()
-        summary = java_version_summary(self._check_output)
-        if exit_code == 0:
-            self._show_check(f"Java OK: {summary}")
+        if self._check_kind == "jar":
+            ok, message = interpret_jar_check(
+                exit_code, self._check_output, exit_status)
+            self._show_jar_check(message, ok=ok)
         else:
-            self._show_check(f"java -version falló (exit code {exit_code}): "
-                             f"{summary}")
+            summary = java_version_summary(self._check_output)
+            if exit_code == 0:
+                self._show_check(f"Java OK: {summary}")
+            else:
+                self._show_check(f"java -version falló (exit code {exit_code}): "
+                                 f"{summary}")
         self._release_check()
 
     def _on_check_error(self, error):
@@ -769,8 +856,11 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         if process is None:
             return
         if error == QProcess.ProcessError.FailedToStart:
-            self._show_check(
-                f"No se pudo arrancar Java: {process.errorString()}")
+            text = f"No se pudo arrancar Java: {process.errorString()}"
+            if self._check_kind == "jar":
+                self._show_jar_check(text, ok=False)
+            else:
+                self._show_check(text)
             self._release_check()
 
     def _on_check_timeout(self):
@@ -779,9 +869,18 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
             return
         self._collect_check_output()
         pid = int(process.processId() or 0)
-        self._show_check(
-            f"Tiempo de espera agotado ({self.CHECK_TIMEOUT_MS // 1000} s) "
-            f"ejecutando java -version (pid {pid}); se cancela el proceso.")
+        if self._check_kind == "jar":
+            seconds = self.JAR_CHECK_TIMEOUT_MS // 1000
+            self._show_jar_check(
+                f"La JVM tardó demasiado ({seconds} s) en responder a la "
+                f"verificación (pid {pid}); se cancela el proceso. Prueba de "
+                "nuevo o verifica a mano con: "
+                "java -cp <jar> <clase runner> --help", ok=False)
+            self._release_check()
+            return
+        text = (f"Tiempo de espera agotado ({self.CHECK_TIMEOUT_MS // 1000} s) "
+                f"ejecutando java -version (pid {pid}); se cancela el proceso.")
+        self._show_check(text)
         self._release_check()
 
     def _release_check(self):
@@ -793,7 +892,7 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         """
         process, self._check_process = self._check_process, None
         self._check_timer.stop()
-        self.checkButton.setEnabled(bool(self.javaWidget.filePath().strip()))
+        self._update_check_buttons()
         if process is None:
             return
         if process.state() == QProcess.NotRunning:
@@ -814,6 +913,8 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         error = validate_toolchain(
             config.java, config.jar, config.mainclass, config.memory_gb)
         if error:
+            # Las instrucciones de instalación viven SOLO en `jarHelpLabel`
+            # (una fuente): el error no las repite.
             self._show_error(error)
             return
         self._show_error("")

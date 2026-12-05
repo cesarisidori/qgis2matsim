@@ -297,6 +297,17 @@ def find_netconvert(netconvert_exe: str | None = None,
     return None
 
 
+#: Cómo obtener el JAR de pt2matsim desde el código (Hito 7). Lo comparten el
+#: mensaje de dependencias y el asistente de herramientas: una sola fuente.
+PT2MATSIM_BUILD_INSTRUCTIONS = (
+    "Clona https://github.com/matsim-org/pt2matsim.git y ejecuta "
+    "`mvn clean package`. El .jar está en target/.")
+#: Alternativa oficial (JAR ya compilado) que se conserva en el mensaje.
+PT2MATSIM_RELEASE_HINT = (
+    "Alternativa: descarga el -shaded.jar de sus releases "
+    "(https://github.com/matsim-org/pt2matsim/releases).")
+
+
 def tool_missing_message(tool: str) -> str:
     """Instrucciones de instalación para una dependencia ausente."""
     key = str(tool or "").strip().lower()
@@ -308,11 +319,11 @@ def tool_missing_message(tool: str) -> str:
             "la instalación con: java -version")
     if key in ("pt2matsim", "pt2matsim.jar", "jar"):
         return (
-            "Falta el .jar de pt2matsim. Descarga el -shaded.jar de sus "
-            "releases (https://github.com/matsim-org/pt2matsim o "
-            "https://repo.matsim.org/service/rest/repository/browse/matsim/"
-            "org/matsim/pt2matsim/) y configura su ruta en «Importar red "
-            "desde OSM…».")
+            "Falta el .jar de pt2matsim. "
+            + PT2MATSIM_BUILD_INSTRUCTIONS + " "
+            + PT2MATSIM_RELEASE_HINT
+            + " Configura su ruta en el asistente de herramientas "
+              "(«Configurar herramientas…») o en «Importar red desde OSM…».")
     if key in ("netconvert", "sumo"):
         return (
             "No se encontró netconvert. Instala SUMO "
@@ -346,7 +357,7 @@ def check_pt2matsim(jar_path, java_exe=None,
     elif not zipfile.is_zipfile(_norm_path(jar)):
         problems.append(
             f"'{_norm_path(jar)}' no parece un .jar válido (no es un ZIP). "
-            "Descarga el -shaded.jar oficial de pt2matsim.")
+            + PT2MATSIM_RELEASE_HINT)
     return "\n".join(problems) if problems else None
 
 

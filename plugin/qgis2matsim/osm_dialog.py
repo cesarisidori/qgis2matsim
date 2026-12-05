@@ -20,10 +20,12 @@ from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem,
 from qgis.gui import QgsFileWidget, QgsProjectionSelectionWidget
 from qgis.PyQt.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                                  QFormLayout, QLabel, QPlainTextEdit,
-                                 QProgressBar, QVBoxLayout)
+                                 QProgressBar, QPushButton, QVBoxLayout)
 
 from .osm_actions import LOG_TAG, OsmConvertTask
 from .run_logic import load_toolchain
+from .toolchain_logic import (JAR_FILTER, KEY_OSM_JAR, KEY_OSM_JAVA,
+                              file_storage_mode, save_pt2matsim_jar)
 
 #: Claves QgsSettings del dominio OSM (mismo patrón que `runner.py`).
 KEY_OSM_TOOL = "QGIS2MATSim/osm/tool"
@@ -31,26 +33,17 @@ KEY_OSM_FILE = "QGIS2MATSim/osm/osm_file"
 KEY_OSM_OUT_DIR = "QGIS2MATSim/osm/out_dir"
 KEY_OSM_GTFS = "QGIS2MATSim/osm/gtfs"
 KEY_OSM_CRS = "QGIS2MATSim/osm/crs"
-KEY_OSM_JAR = "QGIS2MATSim/osm/pt2matsim_jar"
-KEY_OSM_JAVA = "QGIS2MATSim/osm/java"
 KEY_OSM_NETCONVERT = "QGIS2MATSim/osm/netconvert"
 
 _OSM_FILTER = ("OpenStreetMap (*.osm *.osm.xml *.xml *.osm.gz *.pbf);;"
                "Todos los archivos (*)")
 _GTFS_FILTER = ("GTFS (*.zip);;Carpeta GTFS (*);;Todos los archivos (*)")
 _EXE_FILTER = "Todos los archivos (*)"
-_JAR_FILTER = "Java archive (*.jar);;Todos los archivos (*)"
-
-
-def _storage_mode(name):
-    """Enum `QgsFileWidget` compatible con PyQt5 (plano) y PyQt6 (scoped)."""
-    holder = getattr(QgsFileWidget, "StorageMode", None)
-    return getattr(holder, name) if holder is not None else getattr(QgsFileWidget, name)
 
 
 def _file_widget(mode, filter_text):
     widget = QgsFileWidget()
-    widget.setStorageMode(_storage_mode(mode))
+    widget.setStorageMode(file_storage_mode(QgsFileWidget, mode))
     widget.setFilter(filter_text)
     return widget
 
@@ -126,10 +119,17 @@ class OsmImportDialog(QDialog):
             "Ejecutable de java para pt2matsim. Vacío = PATH/JAVA_HOME.")
         form.addRow("Java (pt2matsim)", self.javaWidget)
 
-        self.jarWidget = _file_widget("GetFile", _JAR_FILTER)
+        self.jarWidget = _file_widget("GetFile", JAR_FILTER)
         self.jarWidget.setToolTip(
             "Ruta al -shaded.jar de pt2matsim (releases de matsim-org).")
         form.addRow("Jar de pt2matsim", self.jarWidget)
+
+        self.assistantButton = QPushButton(
+            "Abrir asistente de configuración…")
+        self.assistantButton.setToolTip(
+            "Configura el motor MATSim y el JAR de pt2matsim en un solo "
+            "sitio; al volver se revalidan las dependencias de este diálogo.")
+        form.addRow("", self.assistantButton)
 
         self.netconvertWidget = _file_widget("GetFile", _EXE_FILTER)
         self.netconvertWidget.setToolTip(
@@ -173,6 +173,7 @@ class OsmImportDialog(QDialog):
         self.crsWidget.crsChanged.connect(self._refresh)
         self.javaWidget.fileChanged.connect(self._refresh)
         self.jarWidget.fileChanged.connect(self._refresh)
+        self.assistantButton.clicked.connect(self._open_toolchain_assistant)
         self.netconvertWidget.fileChanged.connect(self._refresh)
 
     # ------------------------------------------------------- settings
@@ -225,8 +226,7 @@ class OsmImportDialog(QDialog):
         crs = self.crsWidget.crs()
         self._settings.setValue(KEY_OSM_CRS,
                                 crs.authid() if crs.isValid() else "")
-        self._settings.setValue(KEY_OSM_JAR,
-                                self.jarWidget.filePath().strip())
+        save_pt2matsim_jar(self._settings, self.jarWidget.filePath().strip())
         self._settings.setValue(KEY_OSM_JAVA,
                                 self.javaWidget.filePath().strip())
         self._settings.setValue(KEY_OSM_NETCONVERT,
@@ -266,6 +266,38 @@ class OsmImportDialog(QDialog):
                                  "osm2matsim"))
         self._refresh()
 
+    def _open_toolchain_assistant(self):
+        """Abre el asistente compartido y sincroniza el JAR al volver (Hito 7).
+
+        El campo se precarga con lo que el usuario escribió aquí; el asistente
+        persiste en `KEY_OSM_JAR` (mismo ajuste) y, al cerrar, se revalidan las
+        dependencias con `_refresh()`.
+        """
+        from .toolchain_assistant import ToolchainAssistantDialog
+
+        dialog = None
+        try:
+            dialog = ToolchainAssistantDialog(
+                self.iface, self,
+                jar=self.jarWidget.filePath().strip(),
+                java=self.javaWidget.filePath().strip(),
+                settings=self._settings)
+            dialog.exec()
+            if dialog.saved_jar is not None:
+                self.jarWidget.setFilePath(dialog.saved_jar)
+            if not self.javaWidget.filePath().strip():
+                java = load_toolchain(self._settings).java
+                if java:
+                    self.javaWidget.setFilePath(java)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"No se pudo abrir el asistente de herramientas: {exc}",
+                LOG_TAG, Qgis.Critical)
+        finally:
+            if dialog is not None:
+                dialog.deleteLater()
+            self._refresh()
+
     def _refresh(self):
         """Habilita según herramienta y muestra errores de dependencias."""
         from matsimkit.osm_import import (OsmImportError, check_gtfs_input,
@@ -277,7 +309,8 @@ class OsmImportDialog(QDialog):
         for widget in (self.osmWidget, self.toolCombo, self.outWidget,
                        self.crsWidget):
             widget.setEnabled(not running)
-        for widget in (self.gtfsWidget, self.javaWidget, self.jarWidget):
+        for widget in (self.gtfsWidget, self.javaWidget, self.jarWidget,
+                       self.assistantButton):
             widget.setEnabled(not running and pt)
         self.netconvertWidget.setEnabled(not running and not pt)
 
