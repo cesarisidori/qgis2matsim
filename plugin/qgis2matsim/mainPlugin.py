@@ -42,9 +42,15 @@ from .import_logic import warmup_pyproj
 from .network_edits import NetworkEdits
 from .network_edits_tools import NetworkEditsTools
 from .network_tools_actions import NetworkToolsActions
+from .osm_actions import (DIALOG_ATTRS as OSM_DIALOG_ATTRS,
+                          IMPORT_OSM_ACTION, OsmImportActions,
+                          action_specs as osm_action_specs)
 from .panel import ValidationPanel
 from .panel_quick_adjust import QuickAdjustmentPanel
 from .plugin_tasks import TaskHost
+from .project_actions import (DIALOG_ATTRS as PROJECT_DIALOG_ATTRS,
+                              NEW_PROJECT_ACTION, ProjectSetupActions,
+                              action_specs as project_action_specs)
 from .results_actions import ResultsActions
 from .run_panel import RunPanel, cancel_active_run
 from .simwrapper_actions import SimWrapperActions
@@ -82,7 +88,8 @@ CHANGESETS_ACTION = "qgis2matsimChangesets"
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
-    ("Datos", (IMPORT_ACTION, EXPORT_ACTION)),
+    ("Datos", (NEW_PROJECT_ACTION, IMPORT_ACTION, IMPORT_OSM_ACTION,
+               EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION,
                   SIMWRAPPER_ACTION)),
@@ -94,6 +101,7 @@ MENU_GROUPS = (
 )
 
 class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
+                   ProjectSetupActions, OsmImportActions,
                    TransitActions, ChangesetsActions, ResultsActions,
                    NetworkEdits, NetworkEditsTools, CalibrationActions):
     """Ciclo de vida del plugin: alta de GUI en initGui y limpieza en unload.
@@ -112,6 +120,8 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self.provider = None
         self.import_dialog = None
         self.export_dialog = None
+        self.new_project_dialog = None
+        self.osm_import_dialog = None
         self.validation_dock = None
         self.run_dock = None
         self.about_to_quit_connected = False
@@ -314,6 +324,11 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 icon_path,
             ),
         ]
+        # Hito 6.1/6.2: acciones de «Datos» definidas en sus propios módulos.
+        for spec in project_action_specs(self) + osm_action_specs(self):
+            self.actions.append(self._create_action(
+                spec["title"], spec["object_name"], spec["slot"], icon_path,
+                spec.get("checkable", False)))
         by_name = {action.objectName(): action for action in self.actions}
         # Menú propio de primer nivel en la barra; en tests headless
         # (`mainWindow()` es None) los submenús quedan sin padre.
@@ -387,12 +402,15 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             provider = self.provider
             self.provider = None
             QgsApplication.processingRegistry().removeProvider(provider)
-        for attr in ("import_dialog", "export_dialog"):
+        for attr in (("import_dialog", "export_dialog")
+                     + PROJECT_DIALOG_ATTRS + OSM_DIALOG_ATTRS):
             dialog = getattr(self, attr)
             if dialog is not None:
                 # Una tarea en curso sigue en el task manager (no se mata el
                 # hilo): se sueltan sus señales y lo que escriba queda en disco.
-                dialog.shutdown()
+                shutdown = getattr(dialog, "shutdown", None)
+                if shutdown is not None:
+                    shutdown()
                 dialog.deleteLater()
                 setattr(self, attr, None)
         if self.validation_dock is not None:
