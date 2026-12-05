@@ -9,8 +9,9 @@ lo que se puede probar y reutilizar sin QGIS:
   que el resto del plugin);
 - construir el ``routeProfile`` con los offsets acumulados de la ruta (o
   aceptar offsets explícitos del usuario);
-- generar ``departures`` por franja/headway con
-  `transit_logic.make_departures`, sin re-parsear horas;
+- generar ``departures`` por franjas/headway con
+  `transit_logic.make_departures_bands` (varias bandas consecutivas), sin
+  re-parsear horas;
 - devolver DATOS PLANOS en el formato de `matsimkit.io.readers.transit_rows`
   (``transit_line``/``transit_route``/``departures``) más ``route_links`` y
   ``route_profile``, para que la escritura al GPKG/XML sea un volcado directo
@@ -39,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .transit_logic import (TransitLogicError, _index_links,
-                            format_departure_time, make_departures,
+                            format_departure_time, make_departures_bands,
                             parse_departure_time, route_between_stops)
 
 #: Claves con las que un stop declara el link donde está (XML y GPKG).
@@ -178,6 +179,17 @@ class TransitPanel:
         self.route_profile = profile
         return list(route_links)
 
+    def clear_route(self) -> None:
+        """Olvida la ruta calculada (la lista de paradas quedó vacía/inválida).
+
+        Las salidas ya generadas se conservan: el editor las muestra hasta que
+        el usuario las borre, pero `plan()` seguirá rechazando la exportación
+        mientras no haya una ruta válida.
+        """
+        self.stop_ids = []
+        self.route_links = []
+        self.route_profile = []
+
     def _combine(self, stop_links: list[str]) -> list[str]:
         """Une los tramos consecutivos sin duplicar el link de empalme."""
         combined: list[str] = []
@@ -248,12 +260,23 @@ class TransitPanel:
                        until_hour: Any, *, id_prefix: str | None = None,
                        first_id: int | None = None,
                        vehicle_ref: str | None = None) -> list[dict[str, str]]:
-        """Añade una franja de salidas a headway fijo (``make_departures``).
+        """Añade UNA franja (compatibilidad): caso de una banda de `add_departures_bands`."""
+        return self.add_departures_bands(
+            [(first_departure, until_hour, headway_min)],
+            id_prefix=id_prefix, first_id=first_id,
+            vehicle_id_scheme=vehicle_ref)
 
-        La franja es semiabierta (``[inicio, fin)``) y debe empezar DESPUÉS de
-        la última salida ya añadida: mantener el orden cronológico es lo que
-        espera el XML y evita ids/tiempos duplicados silenciosos. Devuelve las
-        salidas nuevas (atributos XML) o ``[]`` si la franja es vacía.
+    def add_departures_bands(
+            self, bands: Any, *, id_prefix: str | None = None,
+            first_id: int | None = None,
+            vehicle_id_scheme: str | None = None) -> list[dict[str, str]]:
+        """Añade las salidas de VARIAS franjas con `make_departures_bands`.
+
+        Cada franja es ``(inicio, hasta, headway_min)``, semiabierta y en
+        orden. La primera salida nueva debe seguir DESPUÉS de la última ya
+        añadida (orden cronológico e ids únicos): así el XML queda válido y un
+        solape no genera tiempos duplicados silenciosos. Devuelve las salidas
+        nuevas (atributos XML) o ``[]`` si las franjas no generan ninguna.
         """
         if not self.route_links:
             raise TransitPanelError(
@@ -262,9 +285,9 @@ class TransitPanel:
         prefix = self._id_prefix if id_prefix is None else str(id_prefix)
         start_id = (self._departure_counter + 1
                     if first_id is None else first_id)
-        departures = make_departures(
-            first_departure, headway_min, until_hour, id_prefix=prefix,
-            first_id=start_id, vehicle_ref=vehicle_ref)
+        departures = make_departures_bands(
+            bands, id_prefix=prefix, first_id=start_id,
+            vehicle_id_scheme=vehicle_id_scheme)
         if not departures:
             return []
         first_time = parse_departure_time(departures[0]["departureTime"])
@@ -288,6 +311,27 @@ class TransitPanel:
             self._departure_counter, start_id + len(departures) - 1)
         return [dict(departure) for departure in departures]
 
+    def replace_departures_bands(
+            self, bands: Any, *, id_prefix: str | None = None,
+            vehicle_id_scheme: str | None = None) -> list[dict[str, str]]:
+        """Recalcula TODAS las salidas de una vez (reemplazo atómico).
+
+        Genera con `make_departures_bands` (mismas franjas ordenadas y sin
+        solapes) en local y solo al éxito sustituye las salidas: una franja
+        inválida conserva las que ya había, el editor no pierde trabajo.
+        """
+        if not self.route_links:
+            raise TransitPanelError(
+                "fija primero las paradas de la ruta antes de generar "
+                "salidas: sin recorrido no hay servicio que programar.")
+        prefix = self._id_prefix if id_prefix is None else str(id_prefix)
+        departures = make_departures_bands(
+            bands, id_prefix=prefix, first_id=1,
+            vehicle_id_scheme=vehicle_id_scheme)
+        self._departures = departures
+        self._departure_counter = len(departures)
+        return [dict(departure) for departure in departures]
+
     # ---------------------------------------------------------------- plan
 
     def plan(self, line_id: str, route_id: str, *, line_name: str = "",
@@ -307,7 +351,7 @@ class TransitPanel:
           ``<routeProfile>`` que la escritura debe volcar como nodos XML
           (``<link refId=.../>`` / ``<stop refId=... departureOffset=.../>``);
         - ``departure_attributes``: las salidas tal cual las emite
-          `make_departures` (``id``/``departureTime``/``vehicleRefId``).
+          `make_departures_bands` (``id``/``departureTime``/``vehicleRefId``).
         """
         line_id = str(line_id).strip()
         route_id = str(route_id).strip()

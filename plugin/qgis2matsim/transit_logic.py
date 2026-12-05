@@ -1,7 +1,7 @@
-"""Lógica pura del editor de transporte público (Hito 3.3), sin Qt ni QGIS.
+"""Lógica pura del editor de transporte público (Hito 3.3 / F5.3), sin Qt ni QGIS.
 
-Cubre las dos piezas que el editor necesita para construir una
-``<transitRoute>`` de MATSim:
+Cubre las piezas que el editor necesita para construir una ``<transitRoute>``
+de MATSim:
 
 - `route_between_stops`: secuencia MÍNIMA de links entre dos paradas
   consecutivas. Los datos de red entran planos (filas del GPKG o el modelo
@@ -15,6 +15,12 @@ Cubre las dos piezas que el editor necesita para construir una
   formato de atributos de ``<departure>`` (``id``, ``departureTime`` y
   ``vehicleRefId`` opcional), listo para que la capa de UI lo convierta en
   nodos XML sin re-parsear nada.
+- `make_departures_bands`: varias franjas consecutivas con ids secuenciales
+  y sin tiempos repetidos (el caso de una sola franja es `make_departures`).
+- `total_route_length`: longitud total del ``<route>`` para el feedback del
+  editor, con error accionable si un link no aporta ``length``.
+- `route_polyline`: vértices de la ruta desde las coordenadas de los nodos
+  para el `QgsRubberBand`; sin geometría devuelve ``[]`` (solo texto).
 
 Convenciones de tiempo: MATSim usa ``HH:MM:SS`` y admite horas > 23
 (``24:30:00`` = día siguiente); aquí el reloj interno son SEGUNDOS enteros,
@@ -217,6 +223,108 @@ def route_between_stops(links_data: Any, from_stop_link: str,
     return [from_id, *middle, to_id]
 
 
+def _lengths_by_id(links_data: Any) -> dict[str, Any]:
+    """``{link_id: length}`` crudo con las mismas formas que `_index_links`."""
+    lengths: dict[str, Any] = {}
+    if isinstance(links_data, Mapping):
+        for key, record in links_data.items():
+            if isinstance(record, Mapping):
+                lid = _first(record, _ID_KEYS)
+                lengths[str(key if lid is None else lid)] = record.get("length")
+            elif isinstance(record, (tuple, list)):
+                # (from, to, length, freespeed[, cost]) o (from, to[, cost])
+                lengths[str(key)] = record[2] if len(record) >= 4 else None
+        return lengths
+    for record in links_data:
+        if isinstance(record, Mapping):
+            lid = _first(record, _ID_KEYS)
+            if lid is not None:
+                lengths[str(lid)] = record.get("length")
+        elif isinstance(record, (tuple, list)) and record:
+            # La fila plana lleva el id delante: (id, from, to, length, ...).
+            values = list(record)[1:]
+            lengths[str(record[0])] = values[2] if len(values) >= 4 else None
+    return lengths
+
+
+def total_route_length(links_data: Any, route_links: Iterable[str], *,
+                       index: Mapping | None = None,
+                       lengths: Mapping | None = None) -> float:
+    """Longitud total (metros) del ``<route>``: suma de ``length`` de sus links.
+
+    ``route_links`` es la secuencia de ids que devuelve `route_between_stops`
+    / ``TransitPanel.route_links``. Un id que no está en ``links_data`` o un
+    link sin ``length`` finito no negativo es error accionable: devolver 0 o
+    ignorar el link daría una longitud que no corresponde con la ruta que se
+    va a exportar. ``index``/``lengths`` permiten reusar el índice ya
+    construido por la UI (mismo formato que `_index_links`/`_lengths_by_id`).
+    """
+    links = index if index is not None else _index_links(links_data)
+    raw_lengths = lengths if lengths is not None else _lengths_by_id(links_data)
+    total = 0.0
+    for link_id in route_links:
+        lid = str(link_id)
+        if lid not in links:
+            raise TransitLogicError(
+                f"el link '{lid}' de la ruta no existe en la red: no se puede "
+                "calcular la longitud total de la línea.")
+        length = _finite_number(raw_lengths.get(lid))
+        if length is None or length < 0:
+            raise TransitLogicError(
+                f"el link '{lid}' no declara un length válido (número >= 0): "
+                "corrige la red antes de calcular la longitud total.")
+        total += length
+    return total
+
+
+def _node_xy(nodes: Any, node_id: str) -> tuple[float, float] | None:
+    """Coordenadas de un nodo como ``(x, y)``, o ``None`` si faltan."""
+    if not isinstance(nodes, Mapping):
+        return None
+    entry = nodes.get(str(node_id))
+    if entry is None:
+        return None
+    if isinstance(entry, Mapping):
+        x, y = entry.get("x"), entry.get("y")
+    elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+        x, y = entry[0], entry[1]
+    else:
+        return None
+    x_value = _finite_number(x)
+    y_value = _finite_number(y)
+    if x_value is None or y_value is None:
+        return None
+    return x_value, y_value
+
+
+def route_polyline(links_data: Any, route_links: Iterable[str],
+                   nodes: Any, *,
+                   index: Mapping | None = None) -> list[tuple[float, float]]:
+    """Vértices ``(x, y)`` de la ruta para pintarla en el mapa.
+
+    ``nodes`` es ``{node_id: (x, y)}`` o ``{node_id: {"x": ..., "y": ...}}``
+    (las filas de ``mk_nodes``). Se recorre cada link del perfil en orden y se
+    encadenan sus extremos ``from`` → ``to`` sin repetir el vértice de unión.
+    Si falta un link o la geometría de algún nodo devuelve ``[]``: el editor
+    degrada a feedback de solo texto en vez de dibujar una ruta inventada.
+    ``index`` permite reusar el índice de `_index_links` ya construido.
+    """
+    links = index if index is not None else _index_links(links_data)
+    points: list[tuple[float, float]] = []
+    for link_id in route_links:
+        entry = links.get(str(link_id))
+        if entry is None:
+            return []
+        start = _node_xy(nodes, entry[0])
+        end = _node_xy(nodes, entry[1])
+        if start is None or end is None:
+            return []
+        if not points or points[-1] != start:
+            points.append(start)
+        points.append(end)
+    return points
+
+
 # ------------------------------------------------------------------ horarios
 
 #: ``HH:MM`` o ``HH:MM:SS``; horas 0-999 (MATSim admite > 24) y minutos/
@@ -298,34 +406,135 @@ def make_departures(first_departure: Any, headway_min: Any, until_hour: Any,
     ``vehicleRefId``), listo para que la UI lo vuelque en un ``MNode``.
     ``id_prefix`` + ``first_id`` controlan los ids (``d1``, ``d2``…); la UI
     puede prefijarlos con línea/ruta para que sean únicos en el schedule.
+
+    Es un wrapper fino de `make_departures_bands` (una banda). DIVERGENCIA
+    intencional documentada en el contrato: una franja vacía aquí devuelve
+    ``[]`` mientras que la variante por bandas la rechaza, porque un editor
+    que pinta varias franjas no puede fusionar una vacía sin cambiar las
+    demás.
     """
-    start = parse_departure_time(first_departure)
-    headway = _finite_number(headway_min)
-    if headway is None or headway <= 0:
+    if parse_departure_time(first_departure) >= _until_seconds(until_hour):
+        return []
+    scheme = None if vehicle_ref is None else str(vehicle_ref)
+    return make_departures_bands(
+        [(first_departure, until_hour, headway_min)],
+        id_prefix=id_prefix, first_id=first_id, vehicle_id_scheme=scheme)
+
+
+def make_departures_bands(
+        bands: Any, *, id_prefix: str = "d", first_id: int = 1,
+        vehicle_id_scheme: str | None = None) -> list[dict[str, str]]:
+    """Salidas de VARIAS franjas, consecutivas y sin huecos artificiales.
+
+    ``bands`` es una secuencia de ``(inicio, hasta, headway_min)`` en orden
+    cronológico, p. ej. ``[("06:00", "10:00", 10), ("10:00", "24:00", 15)]``.
+    Cada franja es semiabierta ``[inicio, hasta)`` con la misma semántica que
+    `make_departures`: la última salida es la mayor ESTRICTAMENTE anterior al
+    fin. La primera salida de cada franja es su ``inicio`` (o la primera del
+    grid que quede después de la última salida previa, si las franjas son
+    contiguas): nunca se repite ni retrocede un tiempo. Los ids son
+    secuenciales de ``first_id`` en adelante en TODAS las franjas.
+
+    ``vehicle_id_scheme``:
+      - ``None``: no se emite ``vehicleRefId``;
+      - un str fijo: se emite ese mismo id en cada salida (compatibilidad con
+        `make_departures`/``vehicle_ref``);
+      - ``"auto"``: un id por salida ``veh_<id de la salida>``. Como los ids
+        de salida usan ``id_prefix``, la UI obtiene ``veh_<linea>_<ruta>_<n>``
+        pasando ``id_prefix=f"{linea}_{ruta}_"`` (los ids únicos por salida
+        que MATSim espera cuando no se reutiliza un vehículo).
+
+    Validación y decisión de solapes: las franjas deben ir en orden y NO
+    pueden solaparse (``inicio`` de una franja debe ser >= ``hasta`` de la
+    anterior; tocarse es válido). Un solape/retroceso es error accionable en
+    lugar de una fusión silenciosa: fusionar cambiaría el headway efectivo
+    que el modelador vio en la tabla. Una franja vacía (``inicio >= hasta``)
+    también es error; una lista vacía devuelve ``[]``.
+    """
+    if isinstance(first_id, bool) or not isinstance(first_id, int) or first_id < 0:
+        raise TransitLogicError(f"first_id '{first_id}' inválido: entero >= 0.")
+    if bands is None:
         raise TransitLogicError(
-            f"headway_min '{headway_min}' inválido: debe ser un número de "
-            "minutos > 0.")
-    step = int(round(headway * 60))
-    if step <= 0:
+            "bands no puede ser None: pasa una lista de (inicio, hasta, "
+            "headway_min).")
+    try:
+        band_list = list(bands)
+    except TypeError:
         raise TransitLogicError(
-            f"headway_min '{headway_min}' es menor que 1 segundo.")
-    if not isinstance(first_id, int) or isinstance(first_id, bool) or first_id < 0:
-        raise TransitLogicError(
-            f"first_id '{first_id}' inválido: entero >= 0.")
-    end = _until_seconds(until_hour)
-    if start >= end:
+            "bands debe ser una secuencia de (inicio, hasta, headway_min)."
+        ) from None
+    if not band_list:
         return []
 
     prefix = str(id_prefix)
-    vehicle = None if vehicle_ref is None else str(vehicle_ref)
-    count = (end - start + step - 1) // step
+    fixed_vehicle = None
+    auto_vehicle = False
+    if vehicle_id_scheme is not None:
+        if not isinstance(vehicle_id_scheme, str):
+            raise TransitLogicError(
+                f"vehicle_id_scheme '{vehicle_id_scheme!r}' inválido: None, "
+                "'auto' o un id fijo de texto.")
+        if vehicle_id_scheme == "auto":
+            auto_vehicle = True
+        elif not vehicle_id_scheme.strip():
+            # `""` produciría `vehicleRefId=""`, que MATSim lee como un id
+            # inexistente: None es la forma de NO emitir vehicleRefId.
+            raise TransitLogicError(
+                "vehicle_id_scheme '' inválido: usa None para no emitir "
+                "vehicleRefId, 'auto' o un id fijo no vacío.")
+        else:
+            fixed_vehicle = vehicle_id_scheme.strip()
+
     departures: list[dict[str, str]] = []
-    for index in range(count):
-        departure = {
-            "id": f"{prefix}{first_id + index}",
-            "departureTime": format_departure_time(start + index * step),
-        }
-        if vehicle is not None:
-            departure["vehicleRefId"] = vehicle
-        departures.append(departure)
+    next_id = first_id
+    previous_end: int | None = None
+    previous_number = 0
+    for number, band in enumerate(band_list, 1):
+        if (not isinstance(band, (tuple, list)) or len(band) != 3):
+            raise TransitLogicError(
+                f"la franja {number} debe ser (inicio, hasta, headway_min); "
+                f"recibido {band!r}.")
+        start_raw, until_raw, headway_min = band
+        start = parse_departure_time(start_raw)
+        headway = _finite_number(headway_min)
+        if headway is None or headway <= 0:
+            raise TransitLogicError(
+                f"headway_min '{headway_min}' inválido en la franja {number}: "
+                "debe ser un número de minutos > 0.")
+        step = int(round(headway * 60))
+        if step <= 0:
+            raise TransitLogicError(
+                f"headway_min '{headway_min}' es menor que 1 segundo "
+                f"(franja {number}).")
+        end = _until_seconds(until_raw)
+        if start >= end:
+            raise TransitLogicError(
+                f"la franja {number} no tiene duración: 'hasta' "
+                f"({format_departure_time(end)}) debe ser posterior a 'inicio' "
+                f"({format_departure_time(start)}).")
+        if previous_end is not None and start < previous_end:
+            raise TransitLogicError(
+                f"la franja {number} empieza a las "
+                f"{format_departure_time(start)}, antes de que termine la "
+                f"franja {previous_number} "
+                f"({format_departure_time(previous_end)}): ordena las franjas "
+                "y evita solapes.")
+        time_seconds = start
+        # La franja anterior terminó en `previous_end` y `start >= previous_end`
+        # (validado arriba), así que nunca hace falta avanzar por encima de la
+        # última salida: la primera de esta franja ya va después.
+        while time_seconds < end:
+            departure = {
+                "id": f"{prefix}{next_id}",
+                "departureTime": format_departure_time(time_seconds),
+            }
+            if auto_vehicle:
+                departure["vehicleRefId"] = f"veh_{departure['id']}"
+            elif fixed_vehicle is not None:
+                departure["vehicleRefId"] = fixed_vehicle
+            departures.append(departure)
+            next_id += 1
+            time_seconds += step
+        previous_end = end
+        previous_number = number
     return departures

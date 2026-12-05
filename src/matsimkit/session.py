@@ -395,7 +395,9 @@ class Scenario(_ScenarioGpkgMixin, JournalMixin):
                         f"{info.name}: población cargada en streaming sin árbol; "
                         "no se puede re-serializar un documento editado")
                 data = serialize_doc(doc.tree)
-                if _same_document(data, _original_bytes(info.path)):
+                original = (_original_bytes(info.path)
+                            if os.path.exists(info.path) else None)
+                if original is not None and _same_document(data, original):
                     # el contenido final coincide con el original: passthrough R0
                     shutil.copyfile(info.path, out_path)
                     entries.append({"file": os.path.basename(info.path),
@@ -438,26 +440,42 @@ class Scenario(_ScenarioGpkgMixin, JournalMixin):
     # ---------------------------------------------------------------- helpers
 
     def _merge_session_transit(self, conn: sqlite3.Connection | None) -> bool:
-        """Vuelca al árbol las líneas/rutas/salidas NUEVAS del GPKG de sesión.
+        """Vuelca al árbol las paradas/líneas/rutas/salidas del GPKG de sesión.
 
         La fuente es ``conn`` (el GPKG que pasa el CLI/plugin) o, en su defecto,
         ``self.conn`` (``load(..., out_gpkg=...)``). Sin conexión no hay tablas
-        que leer. Solo se añade lo que el árbol NO tiene por id: la línea/ruta/
-        salida original se conserva intacta y un segundo export no duplica nada
-        (idempotente). Si el escenario no trae ``transitSchedule`` no se crea un
-        documento nuevo: el editor necesita las paradas del schedule original
-        (`mk_stops` sale de él) y un schedule sin ``transitStops`` no describiría
-        la red. Devuelve True si insertó alguna entidad.
+        que leer. Solo se añade lo que el árbol NO tiene por id: la parada/
+        línea/ruta/salida original se conserva intacta y un segundo export no
+        duplica nada (idempotente).
+
+        Si el escenario NO trae ``transitSchedule`` (proyecto creado desde
+        cero), se construye uno nuevo con ``<transitStops>`` de ``mk_stops`` y
+        las líneas/rutas/salidas de ``mk_transit_*``; se registra como archivo
+        editado para que ``export`` lo escriba. Si no hay ninguna línea con
+        ruta no se inventa el documento (no describiría servicio).
         """
         session = conn if conn is not None else self.conn
+        if session is None:
+            return False
         doc = self.docs.get("transitSchedule")
-        if session is None or not isinstance(doc, TransitScheduleDoc):
-            return False
-        lines, routes, departures = _session_transit_rows(session)
-        if not lines or not routes:
-            return False
-        if not _merge_transit_entities(doc, lines, routes, departures):
-            return False
+        if not isinstance(doc, TransitScheduleDoc):
+            doc = build_transit_schedule_doc(session)
+            if doc is None:
+                return False
+            base = (self.src if self.src and os.path.isdir(self.src)
+                    else os.path.dirname(self.src or ""))
+            if base:
+                doc.info.path = os.path.join(base, doc.info.name)
+            self.docs["transitSchedule"] = doc
+            self.meta.files[doc.info.name] = doc.info
+        else:
+            lines, routes, departures = _session_transit_rows(session)
+            stops = _session_stop_rows(session)
+            if not lines and not stops:
+                return False
+            if not _merge_transit_entities(doc, lines, routes, departures,
+                                           stops):
+                return False
         doc.info.edited = True
         info = self.meta.files.get(doc.info.name)
         if info is not None:
@@ -530,6 +548,8 @@ def _same_document(data: bytes, original: bytes) -> bool:
 # `Scenario._merge_session_transit` lo consume por sus dos funciones públicas.
 from .transit_merge import (  # noqa: E402 - tras el código para dejar claro el split
     _merge_transit_entities,
+    _session_stop_rows,
     _session_transit_rows,
+    build_transit_schedule_doc,
 )
 

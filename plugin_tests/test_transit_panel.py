@@ -131,10 +131,18 @@ def test_franja_fuera_de_orden_o_solapada_lanza():
         panel.add_departures("06:00", 30, 7)
 
 
-def test_franja_vacia_no_anade_nada():
+def test_lista_de_franjas_vacia_no_anade_nada():
     panel = _panel()
     panel.set_stops(["s1", "s2"])
-    assert panel.add_departures("08:00", 30, 7) == []
+    assert panel.add_departures_bands([]) == []
+    assert panel.departures == []
+
+
+def test_franja_retrocedida_es_error_accionable():
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    with pytest.raises(transit_panel.TransitLogicError, match="duración"):
+        panel.add_departures("08:00", 30, 7)
     assert panel.departures == []
 
 
@@ -195,3 +203,56 @@ def test_from_schedule_del_fixture():
     assert [entry["refId"] for entry in panel.route_profile] == [
         "s1", "s2", "s3"]
     assert panel.route_profile[0]["departureOffset"] == "00:00:00"
+
+
+def test_add_departures_bands_varias_franjas_y_clear_route():
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    deps = panel.add_departures_bands([
+        ("06:00", "07:00", 30), ("07:00", "08:00", 20)])
+    assert [d["departureTime"] for d in deps] == [
+        "06:00:00", "06:30:00", "07:00:00", "07:20:00", "07:40:00"]
+    assert [d["id"] for d in deps] == [f"d{i}" for i in range(1, 6)]
+
+    panel.clear_route()
+    assert panel.stop_ids == [] and panel.route_links == []
+    assert panel.route_profile == []
+    # Las salidas ya generadas se conservan hasta que se limpien.
+    assert len(panel.departures) == 5
+    with pytest.raises(TransitPanelError, match="paradas"):
+        panel.add_departures_bands([("08:00", "09:00", 10)])
+
+
+def test_add_departures_bands_vehicle_auto_usa_el_prefijo():
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    deps = panel.add_departures_bands(
+        [("06:00", "06:20", 10)], id_prefix="L1_R1_",
+        vehicle_id_scheme="auto")
+    assert [d["vehicleRefId"] for d in deps] == [
+        "veh_L1_R1_1", "veh_L1_R1_2"]
+    plan = panel.plan("L1", "R1")
+    assert plan["departures"][0]["vehicleRefId"] == "veh_L1_R1_1"
+
+
+def test_add_departures_bands_no_repite_tiempos_con_lo_ya_anadido():
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    panel.add_departures("07:00", 30, 8)
+    with pytest.raises(TransitPanelError, match="cronológico"):
+        panel.add_departures_bands([("06:00", "07:00", 30)])
+
+
+def test_replace_departures_bands_es_atomico():
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    panel.add_departures("06:00", 30, "07:00")
+    previous = panel.departures
+
+    with pytest.raises(transit_panel.TransitLogicError, match="duración"):
+        panel.replace_departures_bands([("08:00", "07:00", 10)])
+    assert panel.departures == previous
+
+    replaced = panel.replace_departures_bands([("06:00", "07:00", 30)])
+    assert [d["id"] for d in replaced] == ["d1", "d2"]
+    assert panel.departures == replaced
