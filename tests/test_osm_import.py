@@ -189,6 +189,7 @@ def test_build_netconvert_command_desde_path(tmp_path, monkeypatch):
     bin_dir.mkdir()
     exe = bin_dir / ("netconvert.exe" if os.name == "nt" else "netconvert")
     exe.write_bytes(b"")
+    os.chmod(exe, 0o755)  # POSIX: shutil.which exige permiso de ejecución
     # Aísla el sondeo: solo cuenta el PATH inyectado (nada de SUMO_HOME ni
     # Program Files/Eclipse de la máquina).
     real = oi.find_netconvert
@@ -306,6 +307,7 @@ def test_check_netconvert_con_env_inyectado(tmp_path):
     bin_dir.mkdir()
     exe = bin_dir / ("netconvert.exe" if os.name == "nt" else "netconvert")
     exe.write_bytes(b"")
+    os.chmod(exe, 0o755)  # POSIX: shutil.which exige permiso de ejecución
     env = {"PATH": str(bin_dir)}
     assert oi.find_netconvert(None, env) == str(exe)
     assert oi.check_netconvert(None, env) is None
