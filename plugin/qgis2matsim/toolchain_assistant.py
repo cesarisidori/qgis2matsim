@@ -30,6 +30,7 @@ from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
 from matsimkit.osm_import import (PT2MATSIM_BUILD_INSTRUCTIONS,
                                   PT2MATSIM_RELEASE_HINT, check_pt2matsim)
 
+from .qt_compat import FAILED_TO_START, MERGED_CHANNELS, NOT_RUNNING, as_int
 from .run_logic import load_toolchain
 from .toolchain_logic import (EXIT_TIMEOUT, JAR_FILTER,
                               SIMWRAPPER_EXTERNAL_NOTE, file_storage_mode,
@@ -47,7 +48,7 @@ OK_COLOR = "#1b5e20"
 def _warn_pip_survivor(process, pid):
     """Avisa si el pip en vuelo no murió tras `kill()` (QTimer, hilo GUI)."""
     try:
-        alive = process.state() != QProcess.NotRunning
+        alive = process.state() != NOT_RUNNING
     except RuntimeError:  # el QProcess ya se destruyó
         return
     if alive:
@@ -301,7 +302,7 @@ class ToolchainAssistantDialog(QDialog):
             return
         argv = pip_install_command()
         process = QProcess(self)
-        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.setProcessChannelMode(MERGED_CHANNELS)
         self._pip_process = process
         self._pip_output = ""
         self._pip_line_buffer = ""
@@ -370,6 +371,7 @@ class ToolchainAssistantDialog(QDialog):
                 return
             self._collect_pip_output()
             self._flush_pip_log()
+            exit_status = as_int(exit_status)
             ok, message = interpret_pip_result(
                 exit_code, self._pip_output, exit_status)
             self._safe_release_pip()
@@ -401,7 +403,7 @@ class ToolchainAssistantDialog(QDialog):
             process = self._pip_process
             if process is None:
                 return
-            if error != QProcess.ProcessError.FailedToStart:
+            if error != FAILED_TO_START:
                 return
             message = f"No se pudo arrancar pip: {process.errorString()}"
             self._safe_release_pip()
@@ -454,7 +456,7 @@ class ToolchainAssistantDialog(QDialog):
         self._update_simwrapper_button()
         if process is None:
             return
-        if process.state() == QProcess.NotRunning:
+        if process.state() == NOT_RUNNING:
             process.deleteLater()
             return
         pid = int(process.processId() or 0)

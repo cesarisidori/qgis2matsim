@@ -20,6 +20,7 @@ from .export_logic import read_gpkg_formats, validate_export_paths
 from .import_logic import (large_import_warning, parse_pop_limit,
                            validate_gpkg_target)
 from .layers import add_gpkg_layers, remove_gpkg_layers
+from .qt_compat import FAILED_TO_START, MERGED_CHANNELS, NOT_RUNNING, as_int
 from .run_logic import (DEFAULT_MAIN_CLASS, KEY_EXPORT_OUT_DIR, RunConfig,
                         java_version_summary, load_toolchain, save_toolchain,
                         validate_toolchain)
@@ -96,7 +97,7 @@ def _warn_check_survivor(process, pid):
     C++ puede haberse destruido ya, así que `state()` va protegido.
     """
     try:
-        alive = process.state() != QProcess.NotRunning
+        alive = process.state() != NOT_RUNNING
     except RuntimeError:  # el QProcess ya se destruyó
         return
     if alive:
@@ -808,7 +809,7 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         """Arranca un `QProcess` de comprobación (java o jar) y arma el timeout."""
         self._release_check()
         process = QProcess(self)
-        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.setProcessChannelMode(MERGED_CHANNELS)
         self._check_process = process
         self._check_output = ""
         self._check_kind = kind
@@ -838,6 +839,7 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         if process is None:
             return
         self._collect_check_output()
+        exit_status = as_int(exit_status)
         if self._check_kind == "jar":
             ok, message = interpret_jar_check(
                 exit_code, self._check_output, exit_status)
@@ -855,7 +857,7 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         process = self._check_process
         if process is None:
             return
-        if error == QProcess.ProcessError.FailedToStart:
+        if error == FAILED_TO_START:
             text = f"No se pudo arrancar Java: {process.errorString()}"
             if self._check_kind == "jar":
                 self._show_jar_check(text, ok=False)
@@ -895,7 +897,7 @@ class ConfigDialog(QDialog, FORM_CONFIG_CLASS):
         self._update_check_buttons()
         if process is None:
             return
-        if process.state() == QProcess.NotRunning:
+        if process.state() == NOT_RUNNING:
             process.deleteLater()
             return
         pid = int(process.processId() or 0)

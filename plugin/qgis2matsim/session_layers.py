@@ -38,12 +38,10 @@ _SESSION_CONFIGURED: set = set()
 
 def _prune_dead_slots():
     """Suelta los slots de capas ya destruidas (proyecto cerrado/reemplazado)."""
-    try:
-        import sip
-    except ImportError:  # noqa: BLE001 - ambiente sin sip (no debería ocurrir)
-        sip = None
+    from qgis.PyQt import sip
+
     for key, slots in list(_SESSION_SLOTS.items()):
-        if sip is not None and sip.isdeleted(slots._layer):
+        if sip.isdeleted(slots._layer):
             _SESSION_SLOTS.pop(key, None)
             _SESSION_CONFIGURED.discard((key, slots.table))
 

@@ -36,6 +36,7 @@ from qgis.PyQt.QtCore import QProcess, pyqtSignal
 
 from matsimkit.osm_import import OsmImportError
 
+from .qt_compat import MERGED_CHANNELS, NORMAL_EXIT, NOT_RUNNING
 from .run_logic import format_command, kill_process_tree
 
 LOG_TAG = "QGIS2MATSim"
@@ -252,7 +253,7 @@ class OsmConvertTask(QgsTask):
         self._append_line(f"$ {format_command(command)}")
         process = QProcess()  # sin parent: pertenece a este hilo
         self._process = process
-        process.setProcessChannelMode(QProcess.MergedChannels)
+        process.setProcessChannelMode(MERGED_CHANNELS)
         process.start(command[0], command[1:])
         if not process.waitForStarted(self.START_TIMEOUT_MS):
             self.finished_ok = False
@@ -265,20 +266,20 @@ class OsmConvertTask(QgsTask):
         except (TypeError, ValueError):
             self.pid = 0
         started = time.monotonic()
-        while process.state() != QProcess.NotRunning:
+        while process.state() != NOT_RUNNING:
             if self._cancel_requested():
                 self._kill_tree(process)
                 break
             process.waitForReadyRead(self.POLL_MS)
             self._drain(process)
-            if process.state() == QProcess.NotRunning:
+            if process.state() == NOT_RUNNING:
                 break
             process.waitForFinished(self.POLL_MS)
         self._drain(process)
         self._flush_pending()
         duration = round(time.monotonic() - started, 1)
         self.exit_code = process.exitCode()
-        self.exit_status = ("normal" if process.exitStatus() == QProcess.NormalExit
+        self.exit_status = ("normal" if process.exitStatus() == NORMAL_EXIT
                             else "crash")
         if self.killed:
             self.finished_ok = False
@@ -330,10 +331,10 @@ class OsmConvertTask(QgsTask):
                 self.kill_failed = True
                 self._append_line(f"[cancelación] kill falló: {detail}")
         if (not process.waitForFinished(self.KILL_WAIT_MS)
-                and process.state() != QProcess.NotRunning):
+                and process.state() != NOT_RUNNING):
             process.kill()
             process.waitForFinished(1000)
-        if process.state() != QProcess.NotRunning:
+        if process.state() != NOT_RUNNING:
             self.kill_failed = True
             if pid > 0:
                 self.orphan_pid = pid
@@ -348,7 +349,7 @@ class OsmConvertTask(QgsTask):
         (mantener ambos en sincronía); no se importa el método privado.
         """
         try:
-            if process is None or process.state() == QProcess.NotRunning:
+            if process is None or process.state() == NOT_RUNNING:
                 return
             try:
                 pid = int(process.processId() or 0)
@@ -360,10 +361,10 @@ class OsmConvertTask(QgsTask):
                     self.kill_failed = True
                 self._append_line(f"[limpieza] kill: {detail}")
             if (not process.waitForFinished(2000)
-                    and process.state() != QProcess.NotRunning):
+                    and process.state() != NOT_RUNNING):
                 process.kill()
                 process.waitForFinished(1000)
-            if process.state() != QProcess.NotRunning:
+            if process.state() != NOT_RUNNING:
                 self.kill_failed = True
                 if pid > 0:
                     self.orphan_pid = pid

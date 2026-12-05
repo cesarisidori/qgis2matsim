@@ -31,6 +31,11 @@ for _path in (REPO / "src", PLUGIN_ROOT):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+try:
+    from qgis2matsim import qt_compat
+except ImportError:  # sin PyQGIS: los tests que usan `_FakeProcess` se saltan
+    qt_compat = None
+
 
 def _fake_java(path):
     """`java.exe` falso que también es ejecutable en POSIX.
@@ -350,9 +355,10 @@ def test_run_simulation_task_log_acotado(qgis_app):
 class _FakeProcess:
     """QProcess que arranca y termina con éxito sin ejecutar nada."""
 
-    MergedChannels = 0
-    NotRunning = 0
-    NormalExit = 0
+    #: `qt_compat` puede ser None (pytest estándar sin QGIS): el cuerpo de la
+    #: clase se evalúa al importar, así que el guard es necesario.
+    NotRunning = qt_compat.NOT_RUNNING if qt_compat else 0
+    NormalExit = qt_compat.NORMAL_EXIT if qt_compat else 0
 
     def setProcessChannelMode(self, mode):
         self.mode = mode

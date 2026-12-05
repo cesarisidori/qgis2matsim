@@ -164,7 +164,7 @@ def test_slot_crea_el_proyecto_y_lo_carga(qgis_app, tmp_path, monkeypatch):
         crs_wkt=wkt, overwrite=False)
 
     class _Dialog:
-        def exec_(self):
+        def exec(self):
             return QDialog.DialogCode.Accepted
 
         def request(self):
@@ -199,7 +199,7 @@ def test_slot_cancelado_no_crea_nada(qgis_app, tmp_path, monkeypatch):
     from qgis.PyQt.QtWidgets import QDialog
 
     class _Dialog:
-        def exec_(self):
+        def exec(self):
             return QDialog.DialogCode.Rejected
 
         def request(self):
@@ -226,7 +226,7 @@ def test_slot_confirma_sobrescritura_si_aparece_una_carrera(
     create_project(tmp_path, "Carrera", "EPSG:2154", crs_wkt=wkt)
 
     class _Dialog:
-        def exec_(self):
+        def exec(self):
             return QDialog.DialogCode.Accepted
 
         def request(self):
@@ -265,7 +265,7 @@ def test_slot_overwrite_libera_las_capas_del_gpkg_antes_de_crear(
         crs_wkt=wkt, overwrite=True)
 
     class _Dialog:
-        def exec_(self):
+        def exec(self):
             return QDialog.DialogCode.Accepted
 
         def request(self):

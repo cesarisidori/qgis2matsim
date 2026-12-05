@@ -19,6 +19,8 @@ for _path in (REPO / "src", REPO / "plugin" / "qgis2matsim"):
     if str(_path) not in sys.path:
         sys.path.insert(0, str(_path))
 
+from qgis2matsim import qt_compat  # noqa: E402
+
 MAIN = "org.matsim.core.controler.Controler"
 ENTRY = "org/matsim/core/controler/Controler.class"
 
@@ -56,14 +58,14 @@ def _install_fake_qprocess(monkeypatch, module):
 
     class FakeProcess:
         instances = []
-        NotRunning = 0
-        Running = 2
-        MergedChannels = 0
-        NormalExit = 0
-        CrashExit = 1
+        NotRunning = qt_compat.NOT_RUNNING
+        Running = qt_compat.RUNNING
+        MergedChannels = qt_compat.MERGED_CHANNELS
+        NormalExit = qt_compat.NORMAL_EXIT
+        CrashExit = qt_compat.CRASH_EXIT
 
         class ProcessError:
-            FailedToStart = 1
+            FailedToStart = qt_compat.FAILED_TO_START
 
         def __init__(self, parent=None):
             self.parent = parent
@@ -99,7 +101,7 @@ def _install_fake_qprocess(monkeypatch, module):
             self.chunks += text.encode("utf-8")
             self.readyReadStandardOutput.emit()
 
-        def finish(self, exit_code=0, exit_status=0):
+        def finish(self, exit_code=0, exit_status=qt_compat.NORMAL_EXIT):
             self._state = FakeProcess.NotRunning
             self.finished.emit(exit_code, exit_status)
 
@@ -200,7 +202,7 @@ def test_verificar_jar_exit_0_valido(qgis_app, monkeypatch, tmp_path):
         assert "Ejecutando java -cp" in dialog.jarCheckLabel.text()
 
         process.chunks = b"Unrecognized option: --help"
-        dialog._on_check_finished(0, 0)
+        dialog._on_check_finished(0, qt_compat.NORMAL_EXIT)
 
         assert "verificado" in dialog.jarCheckLabel.text().lower()
         assert "#1b5e20" in dialog.jarCheckLabel.styleSheet()
@@ -221,7 +223,7 @@ def test_verificar_jar_clase_runner_ausente_es_error(qgis_app, monkeypatch,
         dialog._start_jar_check()
         fake.instances[0].chunks = (
             b"Error: Could not find or load main class org.matsim.Foo")
-        dialog._on_check_finished(1, 0)
+        dialog._on_check_finished(1, qt_compat.NORMAL_EXIT)
 
         assert "Clase runner" in dialog.jarCheckLabel.text()
         assert "#8a4b00" in dialog.jarCheckLabel.styleSheet()
@@ -238,7 +240,7 @@ def test_verificar_jar_crash_es_invalido(qgis_app, monkeypatch, tmp_path):
         dialog.jarWidget.setFilePath(str(_jar(tmp_path)))
         dialog._start_jar_check()
         # `QProcess.CrashExit` == 1 llega como exit_status.
-        dialog._on_check_finished(0, 1)
+        dialog._on_check_finished(0, qt_compat.CRASH_EXIT)
 
         text = dialog.jarCheckLabel.text().lower()
         assert "crash" in text

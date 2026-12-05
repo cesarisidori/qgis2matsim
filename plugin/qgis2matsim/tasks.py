@@ -20,6 +20,7 @@ from qgis.PyQt.QtCore import QProcess
 from .export_logic import do_export
 from .import_logic import (_do_import, estimated_xml_bytes, gpkg_row_counts,
                            scenario_xml_bytes, scenario_xml_files)
+from .qt_compat import MERGED_CHANNELS, NORMAL_EXIT, NOT_RUNNING
 from .run_logic import (RunConfigError, build_command, compat_fix_config,
                         ensure_simwrapper_viz, format_command,
                         inject_output_dir, kill_process_tree, oom_diagnosis)
@@ -538,7 +539,7 @@ class RunSimulationTask(QgsTask):
 
             process = QProcess()  # sin parent: pertenece a este hilo
             self._process = process
-            process.setProcessChannelMode(QProcess.MergedChannels)
+            process.setProcessChannelMode(MERGED_CHANNELS)
             process.start(self.command[0], self.command[1:])
             if not process.waitForStarted(self.START_TIMEOUT_MS):
                 self.finished_ok = False
@@ -552,20 +553,20 @@ class RunSimulationTask(QgsTask):
                 self.pid = 0
 
             started = time.monotonic()
-            while process.state() != QProcess.NotRunning:
+            while process.state() != NOT_RUNNING:
                 if _cancel_requested(self, self.feedback):
                     self._kill_tree(process)
                     break
                 process.waitForReadyRead(self.POLL_MS)
                 self._drain(process)
-                if process.state() == QProcess.NotRunning:
+                if process.state() == NOT_RUNNING:
                     break
                 process.waitForFinished(self.POLL_MS)
             self._drain(process)
             self._flush_pending()
             self.duration_s = round(time.monotonic() - started, 1)
             self.exit_code = process.exitCode()
-            self.exit_status = ("normal" if process.exitStatus() == QProcess.NormalExit
+            self.exit_status = ("normal" if process.exitStatus() == NORMAL_EXIT
                                 else "crash")
             finished_ok = self._report_end()
             if finished_ok:
@@ -705,14 +706,14 @@ class RunSimulationTask(QgsTask):
         # `waitForFinished` False no implica «sigue vivo»: el proceso pudo
         # terminar justo antes del timeout. Se confirma con `state()`.
         if (not process.waitForFinished(self.KILL_WAIT_MS)
-                and process.state() != QProcess.NotRunning):
+                and process.state() != NOT_RUNNING):
             self._append_line(
                 f"[cancelación] ALERTA: el proceso (pid {pid}) sigue vivo "
                 f"tras el kill; se reintenta kill() y, si persiste, se "
                 "reporta el pid huérfano.")
             process.kill()
             process.waitForFinished(1000)
-        if process.state() != QProcess.NotRunning:
+        if process.state() != NOT_RUNNING:
             self.kill_failed = True
             if pid > 0:
                 self.orphan_pid = pid
@@ -725,7 +726,7 @@ class RunSimulationTask(QgsTask):
         """`finally`: nunca dejar un Java vivo al volver del hilo."""
         if process is None:
             return
-        if process.state() == QProcess.NotRunning:
+        if process.state() == NOT_RUNNING:
             return
         try:
             pid = int(process.processId() or 0)
@@ -742,10 +743,10 @@ class RunSimulationTask(QgsTask):
                 label = "kill falló"
             self._append_line(f"[limpieza] {label}: {detail}")
         if (not process.waitForFinished(2000)
-                and process.state() != QProcess.NotRunning):
+                and process.state() != NOT_RUNNING):
             process.kill()
             process.waitForFinished(1000)
-        if process.state() != QProcess.NotRunning:
+        if process.state() != NOT_RUNNING:
             self.kill_failed = True
             if pid > 0:
                 self.orphan_pid = pid

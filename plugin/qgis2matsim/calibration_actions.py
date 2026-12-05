@@ -174,8 +174,9 @@ def _confirm_network_layer(iface, layer) -> bool:
             f"La capa «{layer.name()}» tiene un campo de id pero no "
             "señales de red MATSim (capacity/freespeed/from_id/to_id). "
             "¿Usarla como red para la calibración?",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        return answer == QMessageBox.Yes
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return answer == QMessageBox.StandardButton.Yes
     except Exception:  # noqa: BLE001 - sin diálogo se falla cerrado
         return False
 

@@ -25,7 +25,6 @@ import os
 from qgis.core import (Qgis, QgsMessageLog, QgsProject, QgsSettings,
                        QgsVectorLayer)
 from qgis.PyQt import uic
-from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtGui import QColor
 from qgis.PyQt.QtWidgets import QDockWidget, QTableWidgetItem
 
@@ -40,6 +39,7 @@ from .quick_adjust_logic import (  # re-export de la API histórica del panel
     calculate_geh, hourly_volume_fields, kmh_to_ms, ms_to_kmh, speed_in_unit,
     speed_to_layer)
 from .quick_adjust_edits import QuickAdjustEdits
+from .qt_compat import ALIGN_RIGHT, ALIGN_VCENTER
 from .runner import KEY_RUN_OUTPUT
 
 LOG_TAG = "QGIS2MATSim"
@@ -566,7 +566,7 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
             for column, text in enumerate(values):
                 item = QTableWidgetItem(text)
                 if column:
-                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    item.setTextAlignment(ALIGN_RIGHT | ALIGN_VCENTER)
                 if column == 3 and row.geh is not None:
                     item.setForeground(QColor(self._geh_color(row.geh)))
                 self.tblHourly.setItem(index, column, item)

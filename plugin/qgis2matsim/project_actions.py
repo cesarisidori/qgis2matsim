@@ -111,7 +111,7 @@ def _default_project_dest() -> str:
 
 
 def create_new_project_dialog(iface, parent=None, dest_dir: str = "", crs=None):
-    """Devuelve un `NewProjectDialog` listo para `exec_()`.
+    """Devuelve un `NewProjectDialog` listo para `exec()`.
 
     Se define dentro de la función para no importar `qgis.gui`/Qt al cargar el
     módulo en `plugin_tests` sin QGIS.
@@ -448,8 +448,11 @@ class ProjectSetupActions:
             else:
                 dialog.reset(dest_dir=dest, crs=crs)
             from qgis.PyQt.QtWidgets import QDialog
+            # Import diferido: qt_compat necesita qgis.PyQt y este módulo se
+            # importa sin QGIS en pytest estándar (contrato de qt_compat).
+            from .qt_compat import ACCEPTED
 
-            if dialog.exec_() != QDialog.DialogCode.Accepted:
+            if dialog.exec() != ACCEPTED:
                 return
             request = dialog.request()
         except Exception as exc:  # noqa: BLE001 - el diálogo no debe romper

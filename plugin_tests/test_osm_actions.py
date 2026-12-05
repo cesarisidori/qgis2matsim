@@ -15,6 +15,8 @@ import pytest
 pytest.importorskip("qgis.core", reason="requiere PyQGIS instalado")
 pytest.importorskip("qgis.PyQt.QtCore", reason="requiere PyQGIS instalado")
 
+from qgis2matsim import qt_compat  # noqa: E402
+
 def _options(out_dir):
     from matsimkit.osm_import import OsmConversionOptions
 
@@ -377,7 +379,7 @@ def test_dialogo_entrega_carpeta_al_pipeline_de_importacion(qgis_app,
         dialog._last_crs = "EPSG:2154"
         dialog._handle_finished()
         assert dialog.import_target == (str(out_dir), "EPSG:2154")
-        assert dialog.result() == dialog.Accepted
+        assert dialog.result() == qt_compat.ACCEPTED
     finally:
         dialog.deleteLater()
 
@@ -427,12 +429,12 @@ def test_dialogo_cancelacion_reporta_aviso_no_critico(qgis_app, tmp_path):
     try:
         # Si `_handle_finished` no cierra, el resultado sigue siendo Accepted
         # (el default de QDialog es Rejected y no probaría nada).
-        dialog.setResult(dialog.Accepted)
+        dialog.setResult(qt_compat.ACCEPTED)
         dialog._task = _Task()
         dialog._handle_finished()
         assert reported == [("warning", _Task.error_msg)]
         assert dialog._task is None
-        assert dialog.result() == dialog.Rejected
+        assert dialog.result() == qt_compat.REJECTED
     finally:
         dialog.deleteLater()
 
@@ -449,11 +451,11 @@ def test_dialogo_cancelacion_antes_de_arrancar_cierra(qgis_app):
         error_msg = "Conversión cancelada antes de arrancar."
 
     try:
-        dialog.setResult(dialog.Accepted)
+        dialog.setResult(qt_compat.ACCEPTED)
         dialog._task = _Task()
         dialog._handle_finished()
         assert dialog._task is None
-        assert dialog.result() == dialog.Rejected
+        assert dialog.result() == qt_compat.REJECTED
     finally:
         dialog.deleteLater()
 
