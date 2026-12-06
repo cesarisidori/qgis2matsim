@@ -2,8 +2,9 @@
 
 Sin Qt ni PyQGIS a propósito: la verificación del JAR del motor, los textos de
 instalación, los patrones de los widgets de ruta, la persistencia y la
-detección/instalación del paquete pip `simwrapper` comparten sitio con
-`run_logic`/`runner`, pero se pueden probar con pytest estándar.
+detección/instalación de los paquetes pip (`matsimkit`, que el plugin exige en
+el arranque, y `simwrapper`) comparten sitio con `run_logic`/`runner`, pero se
+pueden probar con pytest estándar.
 
 Dos niveles de verificación del JAR:
 
@@ -78,6 +79,22 @@ EXIT_TIMEOUT = -1
 
 #: Paquete pip que la sección SimWrapper ofrece instalar.
 SIMWRAPPER_PACKAGE = "simwrapper"
+
+#: Núcleo Python del plugin: sin él `mainPlugin` no se puede importar.
+MATSIMKIT_PACKAGE = "matsimkit"
+
+#: Instalación recomendada por INSTALL.md (lxml + zstandard + pyproj).
+MATSIMKIT_INSTALL_SPEC = "matsimkit[fast]"
+
+#: Aclaración OBLIGATORIA de la sección: es la dependencia crítica del plugin.
+MATSIMKIT_NOTE = (
+    "El plugin no puede cargarse sin este paquete: instálalo con el pip del "
+    "Python de QGIS y REINICIA QGIS para que el plugin lo vea.")
+
+#: Estado cuando `find_spec` no encuentra el paquete.
+MATSIMKIT_NOT_INSTALLED = (
+    "No está instalado en el Python de QGIS: el plugin cargó en modo "
+    "reducido.")
 
 #: Aclaración OBLIGATORIA de la sección: el paquete es para uso externo; el
 #: plugin abre la salida con su propio servidor HTTP en loopback.
@@ -606,14 +623,17 @@ def qgis_python_interpreter() -> str:
     return sys.executable
 
 
-def pip_install_command() -> list[str]:
-    """argv de la instalación: el pip del MISMO Python que ejecuta QGIS."""
-    return [qgis_python_interpreter(), "-m", "pip", "install",
-            SIMWRAPPER_PACKAGE]
+def pip_install_command(spec: str = SIMWRAPPER_PACKAGE) -> list[str]:
+    """argv de la instalación: el pip del MISMO Python que ejecuta QGIS.
+
+    ``spec`` es el argumento de ``pip install`` (por defecto, el paquete
+    `simwrapper` del Hito 8; matsimkit pide su spec con extras).
+    """
+    return [qgis_python_interpreter(), "-m", "pip", "install", str(spec)]
 
 
-def simwrapper_available() -> bool:
-    """True si el paquete `simwrapper` es importable en este Python.
+def package_available(name) -> bool:
+    """True si el paquete `name` es importable en este Python.
 
     Invalida las cachés de importlib ANTES de buscar el módulo: tras un
     ``pip install`` en caliente (o un intento fallido), ``find_spec`` puede
@@ -622,13 +642,13 @@ def simwrapper_available() -> bool:
     """
     importlib.invalidate_caches()
     try:
-        return importlib.util.find_spec(SIMWRAPPER_PACKAGE) is not None
+        return importlib.util.find_spec(str(name)) is not None
     except (ImportError, ValueError):
         return False
 
 
-def simwrapper_version() -> str:
-    """Versión instalada de `simwrapper` (``""`` si falta o es ilegible).
+def package_version(name) -> str:
+    """Versión instalada de `name` (``""`` si falta o es ilegible).
 
     'Instalado a medias' (metadatos ausentes aunque `find_spec` lo vea) no es
     un error: la sección muestra «Instalado» sin versión. Cualquier otra
@@ -637,23 +657,61 @@ def simwrapper_version() -> str:
     función corre al abrir el asistente y nunca debe abortar QGIS.
     """
     try:
-        return str(importlib.metadata.version(SIMWRAPPER_PACKAGE))
+        return str(importlib.metadata.version(str(name)))
     except Exception:  # noqa: BLE001 - metadatos corruptos no tumban QGIS
         return ""
 
 
-def simwrapper_state(available: bool, version: str = "") -> str:
-    """Texto de estado de la sección SimWrapper."""
+def package_state(available, version="",
+                  not_installed_text=SIMWRAPPER_NOT_INSTALLED) -> str:
+    """Texto de estado de una sección pip (``not_installed_text`` si falta)."""
     if not available:
-        return SIMWRAPPER_NOT_INSTALLED
+        return not_installed_text
     return f"Instalado (versión {version})" if version else "Instalado"
 
 
-def interpret_pip_result(exit_code, output,
-                         exit_status) -> tuple[bool, str]:
-    """Traduce el resultado de ``pip install simwrapper`` a (éxito, mensaje).
+def simwrapper_available() -> bool:
+    """True si el paquete `simwrapper` es importable en este Python."""
+    return package_available(SIMWRAPPER_PACKAGE)
+
+
+def simwrapper_version() -> str:
+    """Versión instalada de `simwrapper` (``""`` si falta o es ilegible)."""
+    return package_version(SIMWRAPPER_PACKAGE)
+
+
+def simwrapper_state(available: bool, version: str = "") -> str:
+    """Texto de estado de la sección SimWrapper."""
+    return package_state(available, version, SIMWRAPPER_NOT_INSTALLED)
+
+
+def matsimkit_available() -> bool:
+    """True si el núcleo `matsimkit` es importable en este Python."""
+    return package_available(MATSIMKIT_PACKAGE)
+
+
+def matsimkit_version() -> str:
+    """Versión instalada de `matsimkit` (``""`` si falta o es ilegible)."""
+    return package_version(MATSIMKIT_PACKAGE)
+
+
+def matsimkit_state(available: bool, version: str = "") -> str:
+    """Texto de estado de la sección matsimkit."""
+    return package_state(available, version, MATSIMKIT_NOT_INSTALLED)
+
+
+def interpret_pip_result(exit_code, output, exit_status,
+                         package_label: str = "SimWrapper",
+                         manual_spec: str = "") -> tuple[bool, str]:
+    """Traduce el resultado de ``pip install <paquete>`` a (éxito, mensaje).
 
     Misma convención que `interpret_jar_check` (código, salida, estado).
+    ``package_label`` es el nombre que aparece en los textos de fallo; el
+    mensaje de éxito es genérico (quien lo llama decide el post-instalación).
+    ``manual_spec`` es el spec pip que sugieren los mensajes «ejecuta a mano»
+    (timeout y permisos): por defecto ``package_label`` en minúsculas; el
+    asistente pasa el spec real (``matsimkit[fast]``) para que el comando
+    copiado instale lo mismo que el botón.
 
     * timeout (``EXIT_TIMEOUT`` en cualquiera de los dos valores) → mensaje
       diferenciado: pip no falló, simplemente no terminó a tiempo.
@@ -664,26 +722,28 @@ def interpret_pip_result(exit_code, output,
     * ``exit_code == 0`` → éxito.
     """
     text = str(output or "")
+    label = str(package_label or "SimWrapper")
+    spec = str(manual_spec or "").strip() or label.lower()
     if int(exit_status) == EXIT_TIMEOUT or int(exit_code) == EXIT_TIMEOUT:
         return False, (
             "Tiempo de espera agotado: pip no terminó en el plazo previsto "
             "(la red puede ir lenta o PyPI no responde). No es un fallo de "
             "instalación: vuelve a intentarlo o ejecuta a mano "
-            "`python -m pip install simwrapper`.")
+            f"`python -m pip install {spec}`.")
     if int(exit_status) != EXIT_NORMAL:
         return False, _with_tail(
             "La instalación no terminó: el proceso de pip se cerró de forma "
-            "anómala (crash), así que no se puede confirmar que SimWrapper "
-            "quedara instalado. Vuelve a intentarlo.", text)
+            "anómala (crash), así que no se puede confirmar que "
+            f"{label} quedara instalado. Vuelve a intentarlo.", text)
     code = int(exit_code)
     if code == 0:
         return True, "pip terminó correctamente (código 0)."
-    base = f"La instalación de SimWrapper falló (pip terminó con código {code})."
+    base = f"La instalación de {label} falló (pip terminó con código {code})."
     lowered = text.lower()
     if any(marker in lowered for marker in _PIP_PERMISSION_MARKERS):
         return False, _with_tail(
             base + " pip no pudo escribir en el Python de QGIS (permisos): en "
-            "Linux/macOS prueba `python -m pip install --user simwrapper`; en "
+            f"Linux/macOS prueba `python -m pip install --user {spec}`; en "
             "Windows, abre QGIS con una cuenta que pueda escribir en su "
             "carpeta de Python.", text)
     if any(marker in lowered for marker in _PIP_NETWORK_MARKERS):
@@ -710,6 +770,10 @@ __all__ = [
     "KEY_EQASIM_DIR",
     "KEY_OSM_JAR",
     "KEY_OSM_JAVA",
+    "MATSIMKIT_INSTALL_SPEC",
+    "MATSIMKIT_NOTE",
+    "MATSIMKIT_NOT_INSTALLED",
+    "MATSIMKIT_PACKAGE",
     "SIMWRAPPER_EXTERNAL_NOTE",
     "SIMWRAPPER_NOT_INSTALLED",
     "SIMWRAPPER_PACKAGE",
@@ -722,8 +786,14 @@ __all__ = [
     "interpret_pip_result",
     "jar_check_command",
     "jar_main_class",
+    "matsimkit_available",
+    "matsimkit_state",
+    "matsimkit_version",
     "missing_eqasim_config_message",
     "norm_path",
+    "package_available",
+    "package_state",
+    "package_version",
     "pip_install_command",
     "qgis_python_interpreter",
     "runner_class_entry",

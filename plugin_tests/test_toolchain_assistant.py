@@ -647,11 +647,43 @@ def _fake_simwrapper(monkeypatch, installed=False, version="0.9.9"):
     return state
 
 
-def _assistant(monkeypatch, iface=None, installed=False, version="0.9.9"):
-    """Diálogo con un QProcess falso y el estado del paquete controlado."""
+def _fake_matsimkit(monkeypatch, installed=False, version="0.9.0"):
+    """Sustituye `find_spec`/`metadata.version` de matsimkit, sin pip real.
+
+    Encadena los dobles ya instalados (p. ej. `_fake_simwrapper`) para que los
+    dos paquetes convivan en el mismo diálogo.
+    """
+    from qgis2matsim import toolchain_logic as tl
+
+    base_find_spec = tl.importlib.util.find_spec
+    base_version = tl.importlib.metadata.version
+    state = {"installed": installed, "version": version}
+
+    def find_spec(name):
+        if name == tl.MATSIMKIT_PACKAGE:
+            return object() if state["installed"] else None
+        return base_find_spec(name)
+
+    def meta_version(name):
+        if name == tl.MATSIMKIT_PACKAGE:
+            if not state["installed"]:
+                raise tl.importlib.metadata.PackageNotFoundError(name)
+            return state["version"]
+        return base_version(name)
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(tl.importlib.metadata, "version", meta_version)
+    return state
+
+
+def _assistant(monkeypatch, iface=None, installed=False, version="0.9.9",
+               matsimkit=False, matsimkit_version="0.9.0"):
+    """Diálogo con un QProcess falso y el estado de ambos paquetes controlado."""
     from qgis2matsim import toolchain_assistant as ta
 
     state = _fake_simwrapper(monkeypatch, installed=installed, version=version)
+    _fake_matsimkit(monkeypatch, installed=matsimkit,
+                    version=matsimkit_version)
     fake = _install_fake_qprocess(monkeypatch, ta)
     dialog = ta.ToolchainAssistantDialog(iface, settings=FakeSettings())
     return ta, dialog, fake, state
@@ -871,7 +903,7 @@ def test_asistente_cierre_mata_la_instalacion_en_curso(qgis_app, monkeypatch):
 def test_asistente_instalacion_no_propaga_excepciones(qgis_app, monkeypatch):
     ta, dialog, fake, _state = _assistant(monkeypatch)
 
-    def _boom():
+    def _boom(spec=None):
         raise RuntimeError("sin pip")
 
     monkeypatch.setattr(ta, "pip_install_command", _boom)
@@ -884,4 +916,228 @@ def test_asistente_instalacion_no_propaga_excepciones(qgis_app, monkeypatch):
         assert dialog.simwrapperInstallButton.isEnabled() is True
     finally:
         dialog.done(0)
+        dialog.deleteLater()
+
+
+# --------------------------------------- matsimkit, núcleo crítico (Hito 12)
+
+
+def test_asistente_seccion_matsimkit_visible_con_nota(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert dialog.matsimkitNoteLabel.text() == tl.MATSIMKIT_NOTE
+        assert "REINICIA QGIS" in dialog.matsimkitNoteLabel.text()
+        assert tl.MATSIMKIT_NOT_INSTALLED in dialog.matsimkitLabel.text()
+        assert dialog.matsimkitInstallButton.text() == "Instalar matsimkit"
+        assert dialog.matsimkitInstallButton.isEnabled() is True
+        assert dialog.matsimkitLog.isReadOnly() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_matsimkit_instalado_deshabilita_el_boton(
+        qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(
+        monkeypatch, matsimkit=True, matsimkit_version="0.9.0")
+    try:
+        assert dialog.matsimkitLabel.text() == "Instalado (versión 0.9.0)"
+        assert dialog.matsimkitInstallButton.isEnabled() is False
+
+        dialog._install_matsimkit()  # no lanza un pip innecesario
+        assert fake.instances == []
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instala_matsimkit_con_su_spec(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.matsimkitInstallButton.click()
+        assert len(fake.instances) == 1
+        process = fake.instances[0]
+        assert process.program == tl.qgis_python_interpreter()
+        assert process.args == ["-m", "pip", "install", "matsimkit[fast]"]
+        assert dialog.matsimkitInstallButton.isEnabled() is False
+        assert "Ejecutando: " in dialog.matsimkitLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+
+        dialog._install_matsimkit()  # doble disparo: no arranca otro pip
+        assert len(fake.instances) == 1
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_log_de_matsimkit_va_a_su_panel(qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Collecting matsimkit\n")
+
+        assert "Collecting matsimkit" in dialog.matsimkitLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_fallo_de_pip_de_matsimkit_rehabilita_el_boton(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output(
+            "ERROR: No matching distribution found for matsimkit\n")
+        process.finish(1, fake.NormalExit)
+
+        log = dialog.matsimkitLog.toPlainText()
+        assert "La instalación de matsimkit falló" in log
+        assert "PyPI" in log
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "matsimkit" in warnings[-1]
+        assert tl.MATSIMKIT_NOT_INSTALLED in dialog.matsimkitLabel.text()
+        assert dialog.matsimkitInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_matsimkit_avisa_reiniciar(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_assistant as ta
+
+    iface = _Iface()
+    _fake_simwrapper(monkeypatch)
+    mk_state = _fake_matsimkit(monkeypatch)
+    fake = _install_fake_qprocess(monkeypatch, ta)
+    dialog = ta.ToolchainAssistantDialog(iface, settings=FakeSettings())
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        mk_state["installed"] = True
+        process.emit_output("Successfully installed matsimkit-0.9.0\n")
+        process.finish(0, fake.NormalExit)
+
+        assert dialog.matsimkitLabel.text() == "Instalado (versión 0.9.0)"
+        log = dialog.matsimkitLog.toPlainText()
+        assert "matsimkit instalado. Reinicia QGIS" in log
+        successes = [message for kind, message in iface.bar.calls
+                     if kind == "success"]
+        assert successes and "Reinicia QGIS" in successes[-1]
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_matsimkit_sin_importacion_avisa(
+        qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Successfully installed matsimkit-0.9.0\n")
+        process.finish(0, fake.NormalExit)
+
+        log = dialog.matsimkitLog.toPlainText()
+        assert "no se pudo importar" in log
+        assert "matsimkit" in log
+        assert "Cierra y vuelve a abrir QGIS" in log
+        kinds = [kind for kind, _message in iface.bar.calls]
+        assert "success" not in kinds
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "matsimkit" in warnings[-1]
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_sin_matsimkit_degrada_pt2matsim(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_assistant as ta
+
+    monkeypatch.setattr(ta, "check_pt2matsim", None)
+    monkeypatch.setattr(ta, "PT2MATSIM_BUILD_INSTRUCTIONS", None)
+    monkeypatch.setattr(ta, "PT2MATSIM_RELEASE_HINT", None)
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert "Instalar matsimkit" in dialog.pt2matsimHelpLabel.text()
+        assert "arriba" in dialog.pt2matsimHelpLabel.text()
+
+        dialog._verify()
+        assert "matsimkit" in dialog.resultLabel.text()
+        assert "#8a4b00" in dialog.resultLabel.styleSheet()
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_timeout_de_matsimkit_cancela_y_avisa(qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        dialog._on_pip_timeout()
+
+        assert process.killed is True
+        assert dialog._pip_process is None
+        assert dialog._pip_timer.isActive() is False
+        log = dialog.matsimkitLog.toPlainText()
+        assert "Tiempo de espera agotado" in log
+        assert "pip install matsimkit[fast]" in log
+        assert any(kind == "warning" for kind, _ in iface.bar.calls)
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_matsimkit_pip_no_arranca_avisa(qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.matsimkitInstallButton.click()
+        process = fake.instances[0]
+        process.errorOccurred.emit(fake.ProcessError.FailedToStart)
+
+        log = dialog.matsimkitLog.toPlainText()
+        assert "No se pudo arrancar pip" in log
+        assert dialog._pip_process is None
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "No se pudo arrancar pip" in warnings[-1]
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_cierre_mata_la_instalacion_de_matsimkit(
+        qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    dialog.matsimkitInstallButton.click()
+    process = fake.instances[0]
+    try:
+        dialog.done(0)
+
+        assert process.killed is True
+        assert dialog._pip_process is None
+        log = dialog.matsimkitLog.toPlainText()
+        assert "Instalación de matsimkit cancelada al cerrar el asistente." \
+            in log
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "matsimkit" in warnings[-1]
+    finally:
         dialog.deleteLater()

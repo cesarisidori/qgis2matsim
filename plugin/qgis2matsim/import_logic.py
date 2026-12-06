@@ -22,7 +22,9 @@ _QGIS_PYTHON = "python-qgis.bat" if sys.platform == "win32" else "python3"
 # Mensaje de dependencia ausente: accionable, con el intérprete correcto.
 MISSING_DEPENDENCY_MSG = (
     "No se pudo importar matsimkit en el Python de QGIS. "
-    f"Instálalo con: {_QGIS_PYTHON} -m pip install -e <ruta-del-repo>"
+    f"Instálalo con: {_QGIS_PYTHON} -m pip install \"matsimkit[fast]\" "
+    "(o, si el plugin cargó en modo reducido, con el botón "
+    "«Instalar matsimkit…»); después reinicia QGIS."
 )
 
 #: CRS de la llamada trivial del warm-up (Lambert-93, el de los escenarios FR).

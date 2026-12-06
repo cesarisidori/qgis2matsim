@@ -11,7 +11,7 @@ con los escenarios de `examples/`. Tiempo estimado: 15-20 min.
 | Python | el que trae QGIS (3.12) | ejecuta el núcleo `matsimkit` |
 | Java | 21 o mayor (probado con 25) | motor de simulación MATSim |
 | MATSim | 2026.0 (release ZIP) | jar del motor |
-| matsimkit | ≥ 0.9.0 | núcleo Python del plugin |
+| matsimkit | ≥ 0.9.0 | núcleo Python del plugin (sin él no carga) |
 
 No hay otras dependencias: el núcleo es stdlib puro. Opcional pero
 recomendado en el Python de QGIS: `pip install "matsimkit[fast]"`
@@ -59,6 +59,14 @@ python3 -m pip install matsimkit
 
 Opcional (recomendado): `pip install "matsimkit[fast]"` en el mismo
 intérprete.
+
+**Sin consola:** si el plugin ya está instalado pero falta `matsimkit`, QGIS
+lo carga en modo reducido con el menú **&QGIS2MATSim → Instalar matsimkit…**
+(la barra de mensajes avisa). También puedes abrir **Simulación → Configurar
+herramientas…** y, en la sección «matsimkit (núcleo Python)», pulsar
+**Instalar matsimkit**: ejecuta `python -m pip install "matsimkit[fast]"` con
+el pip del Python de QGIS y muestra la salida en vivo. Al terminar hay que
+**reiniciar QGIS** para que el plugin cargue completo.
 
 ## 4. El plugin
 

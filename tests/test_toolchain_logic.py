@@ -423,3 +423,131 @@ def test_interpret_pip_result_exito_pese_a_salida_ruidosa():
         0, "Collecting simwrapper\nSuccessfully installed simwrapper", 0)
     assert ok is True
     assert "código 0" in message
+
+
+# --------------------------------------------- matsimkit (arranque Hito 12)
+
+
+def test_matsimkit_paquete_y_spec_recomendada():
+    assert tl.MATSIMKIT_PACKAGE == "matsimkit"
+    assert tl.MATSIMKIT_INSTALL_SPEC == "matsimkit[fast]"
+
+
+def test_nota_matsimkit_aclara_carga_y_reinicio():
+    assert "no puede cargarse" in tl.MATSIMKIT_NOTE
+    assert "REINICIA QGIS" in tl.MATSIMKIT_NOTE
+
+
+def test_pip_install_command_matsimkit_usa_el_pip_de_qgis(monkeypatch):
+    monkeypatch.setattr(tl, "qgis_python_interpreter",
+                        lambda: "C:/QGIS/python.exe")
+    assert tl.pip_install_command(tl.MATSIMKIT_INSTALL_SPEC) == [
+        "C:/QGIS/python.exe", "-m", "pip", "install", "matsimkit[fast]"]
+
+
+def test_pip_install_command_sin_argumento_sigue_siendo_simwrapper():
+    assert tl.pip_install_command()[1:] == [
+        "-m", "pip", "install", "simwrapper"]
+
+
+def test_package_state_personaliza_el_texto_ausente():
+    assert tl.package_state(False, not_installed_text="falta") == "falta"
+    assert tl.package_state(True, "1.2") == "Instalado (versión 1.2)"
+    assert tl.package_state(True) == "Instalado"
+
+
+def test_matsimkit_available_usa_find_spec_del_paquete(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tl.importlib, "invalidate_caches",
+                        lambda: calls.append("invalidate_caches"))
+    monkeypatch.setattr(tl.importlib.util, "find_spec",
+                        lambda name: calls.append(name) or object())
+
+    assert tl.matsimkit_available() is True
+    assert calls == ["invalidate_caches", "matsimkit"]
+
+
+def test_matsimkit_available_ausente_y_find_spec_roto(monkeypatch):
+    monkeypatch.setattr(tl.importlib.util, "find_spec", lambda name: None)
+    assert tl.matsimkit_available() is False
+
+    def _boom(name):
+        raise ValueError("módulo padre inexistente")
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", _boom)
+    assert tl.matsimkit_available() is False
+
+
+def test_matsimkit_version_y_estado(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tl.importlib.metadata, "version",
+                        lambda name: seen.append(name) or "0.9.0")
+
+    assert tl.matsimkit_version() == "0.9.0"
+    assert seen == ["matsimkit"]
+    assert tl.matsimkit_state(True, "0.9.0") == "Instalado (versión 0.9.0)"
+    assert tl.matsimkit_state(True) == "Instalado"
+    assert tl.matsimkit_state(False) == tl.MATSIMKIT_NOT_INSTALLED
+
+
+def test_matsimkit_version_vacia_sin_metadatos(monkeypatch):
+    def _missing(name):
+        raise tl.importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", _missing)
+    assert tl.matsimkit_version() == ""
+
+
+def test_interpret_pip_result_matsimkit_timeout():
+    ok, message = tl.interpret_pip_result(
+        tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT, package_label="matsimkit",
+        manual_spec=tl.MATSIMKIT_INSTALL_SPEC)
+    assert ok is False
+    assert "pip install matsimkit[fast]" in message
+
+
+def test_interpret_pip_result_timeout_sin_manual_spec_usa_el_label():
+    ok, message = tl.interpret_pip_result(
+        tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT, package_label="SimWrapper")
+    assert ok is False
+    assert "pip install simwrapper" in message
+
+
+def test_interpret_pip_result_matsimkit_crash_menciona_el_paquete():
+    ok, message = tl.interpret_pip_result(
+        0, "", tl.EXIT_CRASH, package_label="matsimkit")
+    assert ok is False
+    assert "matsimkit quedara instalado" in message
+
+
+def test_interpret_pip_result_matsimkit_permisos():
+    ok, message = tl.interpret_pip_result(
+        1, "ERROR: Permission denied", 0, package_label="matsimkit",
+        manual_spec=tl.MATSIMKIT_INSTALL_SPEC)
+    assert ok is False
+    assert "La instalación de matsimkit falló" in message
+    assert "--user matsimkit[fast]" in message
+
+
+def test_interpret_pip_result_matsimkit_sin_red():
+    ok, message = tl.interpret_pip_result(
+        1, "ERROR: No matching distribution found", 0,
+        package_label="matsimkit")
+    assert ok is False
+    assert "La instalación de matsimkit falló" in message
+    assert "PyPI" in message
+
+
+def test_interpret_pip_result_matsimkit_exito():
+    ok, message = tl.interpret_pip_result(
+        0, "Successfully installed matsimkit", 0, package_label="matsimkit")
+    assert ok is True
+    assert "correctamente" in message
+
+
+def test_simwrapper_state_y_comando_no_cambiaron(monkeypatch):
+    monkeypatch.setattr(tl, "qgis_python_interpreter", lambda: "python")
+    assert tl.simwrapper_state(False) == tl.SIMWRAPPER_NOT_INSTALLED
+    assert tl.simwrapper_state(True, "0.7.2") == "Instalado (versión 0.7.2)"
+    assert tl.pip_install_command() == [
+        "python", "-m", "pip", "install", "simwrapper"]
