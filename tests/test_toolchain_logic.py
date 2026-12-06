@@ -551,3 +551,29 @@ def test_simwrapper_state_y_comando_no_cambiaron(monkeypatch):
     assert tl.simwrapper_state(True, "0.7.2") == "Instalado (versión 0.7.2)"
     assert tl.pip_install_command() == [
         "python", "-m", "pip", "install", "simwrapper"]
+
+
+# ------------------------------------------------ netconvert vía pip (Hito 13)
+
+
+def test_key_osm_netconvert_es_la_misma_clave_que_el_dialogo():
+    assert tl.KEY_OSM_NETCONVERT == "QGIS2MATSim/osm/netconvert"
+
+
+def test_netconvert_not_found_existe_y_menciona_la_via_pip():
+    assert tl.NETCONVERT_NOT_FOUND
+    assert "netconvert" in tl.NETCONVERT_NOT_FOUND
+    assert "eclipse-sumo" in tl.NETCONVERT_NOT_FOUND
+
+
+def test_nota_sumo_explica_la_ruta_guardada_y_sin_reinicio():
+    assert tl.SUMO_PACKAGE == "eclipse-sumo"
+    assert "netconvert" in tl.SUMO_NOTE
+    assert "«Importar red desde OSM…»" in tl.SUMO_NOTE
+    assert "No hace falta reiniciar QGIS" in tl.SUMO_NOTE
+
+
+def test_tool_missing_message_netconvert_menciona_eclipse_sumo():
+    text = oi.tool_missing_message("netconvert")
+    assert "eclipse-sumo" in text
+    assert "Instalar SUMO" in text

@@ -302,16 +302,101 @@ def test_check_pt2matsim_sin_java(tmp_path, monkeypatch):
     assert "Java" in message
 
 
-def test_check_netconvert_con_env_inyectado(tmp_path):
+def test_check_netconvert_con_env_inyectado(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     exe = bin_dir / ("netconvert.exe" if os.name == "nt" else "netconvert")
     exe.write_bytes(b"")
     os.chmod(exe, 0o755)  # POSIX: shutil.which exige permiso de ejecución
     env = {"PATH": str(bin_dir)}
+    # Hermético: si este intérprete tiene `eclipse-sumo` instalado, el
+    # fallback pip del núcleo lo encontraría y el test de ausencia fallaría.
+    monkeypatch.setattr(oi, "_pip_netconvert", lambda: None)
     assert oi.find_netconvert(None, env) == str(exe)
     assert oi.check_netconvert(None, env) is None
     assert "SUMO" in oi.check_netconvert(None, {"PATH": str(tmp_path / "vacio")})
+
+
+def test_find_netconvert_usa_el_paquete_pip_como_ultimo_recurso(
+        tmp_path, monkeypatch):
+    """Sin SUMO instalado, el wheel `eclipse-sumo` aporta el binario."""
+    package = tmp_path / "site-packages" / "sumo"
+    bin_dir = package / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / ("netconvert.exe" if os.name == "nt" else "netconvert")
+    exe.write_bytes(b"")
+
+    class FakeSpec:
+        submodule_search_locations = [str(package)]
+
+    calls = []
+
+    def find_spec(name):
+        calls.append(name)
+        return FakeSpec() if name == "sumo" else None
+
+    monkeypatch.setattr(oi.importlib.util, "find_spec", find_spec)
+
+    assert oi.find_netconvert(None, {"PATH": ""}) == str(exe)
+    assert calls == ["sumo"]
+
+
+def test_find_netconvert_cae_a_purelib_si_find_spec_falla(
+        tmp_path, monkeypatch):
+    """Sin `sumo` importable, se prueba `<purelib>/sumo/bin` directamente."""
+    purelib = tmp_path / "purelib"
+    bin_dir = purelib / "sumo" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / ("netconvert.exe" if os.name == "nt" else "netconvert")
+    exe.write_bytes(b"")
+
+    monkeypatch.setattr(oi.importlib.util, "find_spec", lambda name: None)
+    monkeypatch.setattr(oi.sysconfig, "get_paths",
+                        lambda: {"purelib": str(purelib)})
+
+    assert oi.find_netconvert(None, {"PATH": ""}) == str(exe)
+
+
+def test_find_netconvert_sumo_home_gana_al_paquete_pip(
+        tmp_path, monkeypatch):
+    """SUMO instalado en el sistema tiene prioridad sobre el wheel pip."""
+    home = tmp_path / "sumo-home"
+    bin_dir = home / "bin"
+    bin_dir.mkdir(parents=True)
+    system_exe = bin_dir / ("netconvert.exe" if os.name == "nt"
+                            else "netconvert")
+    system_exe.write_bytes(b"")
+
+    wheel = tmp_path / "wheel" / "sumo"
+    (wheel / "bin").mkdir(parents=True)
+    (wheel / "bin" / ("netconvert.exe" if os.name == "nt"
+                      else "netconvert")).write_bytes(b"")
+
+    class FakeSpec:
+        submodule_search_locations = [str(wheel)]
+
+    monkeypatch.setattr(oi.importlib.util, "find_spec",
+                        lambda name: FakeSpec())
+    assert oi.find_netconvert(
+        None, {"PATH": "", "SUMO_HOME": str(home)}) == str(system_exe)
+
+
+def test_find_netconvert_explicito_invalido_no_cae_al_paquete_pip(
+        tmp_path, monkeypatch):
+    """Una ruta explícita inválida es un error, no un fallback silencioso."""
+    package = tmp_path / "site-packages" / "sumo"
+    (package / "bin").mkdir(parents=True)
+    (package / "bin" / ("netconvert.exe" if os.name == "nt"
+                        else "netconvert")).write_bytes(b"")
+
+    class FakeSpec:
+        submodule_search_locations = [str(package)]
+
+    monkeypatch.setattr(oi.importlib.util, "find_spec",
+                        lambda name: FakeSpec())
+
+    missing = tmp_path / "no" / "netconvert"
+    assert oi.find_netconvert(str(missing), {"PATH": ""}) is None
 
 
 def test_find_java_usa_java_home(tmp_path):

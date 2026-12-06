@@ -5,6 +5,7 @@ La conversión se simula con un comando Python real de juguete: escribe
 stdout. No se necesita Java, pt2matsim ni SUMO.
 """
 
+import os
 import sys
 import threading
 import time
@@ -311,11 +312,13 @@ def test_preload_no_pisa_un_gpkg_existente(qgis_app, tmp_path):
 def _reset_osm_settings():
     from qgis.core import QgsSettings
     from qgis2matsim.osm_dialog import (KEY_OSM_FILE, KEY_OSM_GTFS,
-                                       KEY_OSM_OUT_DIR, KEY_OSM_TOOL)
+                                       KEY_OSM_NETCONVERT, KEY_OSM_OUT_DIR,
+                                       KEY_OSM_TOOL)
 
     settings = QgsSettings()
     settings.setValue(KEY_OSM_TOOL, "pt2matsim")
-    for key in (KEY_OSM_FILE, KEY_OSM_OUT_DIR, KEY_OSM_GTFS):
+    for key in (KEY_OSM_FILE, KEY_OSM_OUT_DIR, KEY_OSM_GTFS,
+                KEY_OSM_NETCONVERT):
         settings.setValue(key, "")
 
 
@@ -337,6 +340,45 @@ def test_dialogo_habilita_gtfs_solo_con_pt2matsim(qgis_app, tmp_path):
         assert dialog.netconvertWidget.isEnabled()
     finally:
         dialog.deleteLater()
+
+
+def test_dialogo_primera_vez_propone_netconvert(qgis_app):
+    from qgis.core import QgsSettings
+    from qgis2matsim.osm_dialog import KEY_OSM_TOOL, OsmImportDialog
+
+    settings = QgsSettings()
+    previous = settings.value(KEY_OSM_TOOL, None, type=str)
+    settings.setValue(KEY_OSM_TOOL, "")
+    dialog = OsmImportDialog(None)
+    try:
+        assert dialog.toolCombo.currentData() == "netconvert"
+        assert dialog.gtfsWidget.isEnabled() is False
+        assert dialog.netconvertWidget.isEnabled() is True
+    finally:
+        dialog.deleteLater()
+        # No recrear la clave si no existía: sería contaminación del perfil.
+        if previous is None:
+            settings.remove(KEY_OSM_TOOL)
+        else:
+            settings.setValue(KEY_OSM_TOOL, previous)
+
+
+def test_dialogo_respeta_la_preferencia_guardada(qgis_app):
+    from qgis.core import QgsSettings
+    from qgis2matsim.osm_dialog import KEY_OSM_TOOL, OsmImportDialog
+
+    settings = QgsSettings()
+    previous = settings.value(KEY_OSM_TOOL, None, type=str)
+    settings.setValue(KEY_OSM_TOOL, "pt2matsim")
+    dialog = OsmImportDialog(None)
+    try:
+        assert dialog.toolCombo.currentData() == "pt2matsim"
+    finally:
+        dialog.deleteLater()
+        if previous is None:
+            settings.remove(KEY_OSM_TOOL)
+        else:
+            settings.setValue(KEY_OSM_TOOL, previous)
 
 
 def test_dialogo_avisa_pbf_y_bloquea_convertir(qgis_app, tmp_path):
@@ -547,3 +589,51 @@ def test_dialogo_gtfs_texto_y_filtro_cuentan_zip_y_carpeta(qgis_app):
         assert "*.zip" in filter_text and "Carpeta GTFS" in filter_text
     finally:
         dialog.deleteLater()
+
+
+def test_dialogo_sincroniza_netconvert_al_volver_del_asistente(
+        qgis_app, monkeypatch):
+    """La ruta que el asistente guardó no se pierde: se refleja en el campo.
+
+    Sin esto, «Convertir» escribiría en `KEY_OSM_NETCONVERT` el campo aún
+    vacío y borraría la ruta que el asistente acaba de guardar (Hito 13).
+    """
+    from qgis.core import QgsSettings
+    from qgis2matsim import toolchain_assistant
+    from qgis2matsim.osm_dialog import KEY_OSM_NETCONVERT, OsmImportDialog
+
+    _reset_osm_settings()
+    saved = ["C:/pip/sumo/bin/netconvert.exe"]
+
+    class _FakeAssistant:
+        saved_jar = None
+
+        def __init__(self, iface, parent=None, jar="", java="",
+                     settings=None):
+            self._settings = settings
+
+        def exec(self):
+            self._settings.setValue(KEY_OSM_NETCONVERT, saved[0])
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(toolchain_assistant, "ToolchainAssistantDialog",
+                        _FakeAssistant)
+    settings = QgsSettings()
+    previous = settings.value(KEY_OSM_NETCONVERT, None, type=str)
+    dialog = OsmImportDialog(None)
+    try:
+        dialog.toolCombo.setCurrentIndex(
+            dialog.toolCombo.findData("netconvert"))
+        dialog._open_toolchain_assistant()
+        assert os.path.normcase(dialog.netconvertWidget.filePath()) \
+            == os.path.normcase(saved[0])
+        assert os.path.normcase(str(settings.value(
+            KEY_OSM_NETCONVERT, "", type=str))) == os.path.normcase(saved[0])
+    finally:
+        dialog.deleteLater()
+        if previous is None:
+            settings.remove(KEY_OSM_NETCONVERT)
+        else:
+            settings.setValue(KEY_OSM_NETCONVERT, previous)

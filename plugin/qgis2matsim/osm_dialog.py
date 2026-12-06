@@ -25,15 +25,17 @@ from qgis.PyQt.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
 from .osm_actions import LOG_TAG, OsmConvertTask
 from .run_logic import load_toolchain
 from .toolchain_logic import (JAR_FILTER, KEY_OSM_JAR, KEY_OSM_JAVA,
-                              file_storage_mode, save_pt2matsim_jar)
+                              KEY_OSM_NETCONVERT, file_storage_mode,
+                              save_pt2matsim_jar)
 
 #: Claves QgsSettings del dominio OSM (mismo patrón que `runner.py`).
+#: `KEY_OSM_NETCONVERT` vive en `toolchain_logic`: la guarda el asistente tras
+#: instalar `eclipse-sumo` y aquí solo se lee/escribe.
 KEY_OSM_TOOL = "QGIS2MATSim/osm/tool"
 KEY_OSM_FILE = "QGIS2MATSim/osm/osm_file"
 KEY_OSM_OUT_DIR = "QGIS2MATSim/osm/out_dir"
 KEY_OSM_GTFS = "QGIS2MATSim/osm/gtfs"
 KEY_OSM_CRS = "QGIS2MATSim/osm/crs"
-KEY_OSM_NETCONVERT = "QGIS2MATSim/osm/netconvert"
 
 _OSM_FILTER = ("OpenStreetMap (*.osm *.osm.xml *.xml *.osm.gz *.pbf);;"
                "Todos los archivos (*)")
@@ -179,7 +181,11 @@ class OsmImportDialog(QDialog):
     # ------------------------------------------------------- settings
 
     def _restore_settings(self):
-        tool = self._settings.value(KEY_OSM_TOOL, "pt2matsim", type=str)
+        # Primera vez (sin preferencia guardada): netconvert, la vía que no
+        # exige Java ni el JAR de pt2matsim. Quien ya eligió, conserva su
+        # elección; el combo mantiene su orden.
+        tool = (self._settings.value(KEY_OSM_TOOL, "netconvert", type=str)
+                or "netconvert")
         index = self.toolCombo.findData(tool)
         self.toolCombo.setCurrentIndex(index if index >= 0 else 0)
         for widget, key in (
@@ -285,6 +291,13 @@ class OsmImportDialog(QDialog):
             dialog.exec()
             if dialog.saved_jar is not None:
                 self.jarWidget.setFilePath(dialog.saved_jar)
+            # El asistente puede haber guardado KEY_OSM_NETCONVERT (botón
+            # «Instalar SUMO (netconvert)»): reflejarlo aquí, o _save_settings
+            # pisaría la ruta recién guardada con el campo aún vacío.
+            netconvert = self._settings.value(
+                KEY_OSM_NETCONVERT, "", type=str)
+            if str(netconvert or "").strip():
+                self.netconvertWidget.setFilePath(str(netconvert).strip())
             if not self.javaWidget.filePath().strip():
                 java = load_toolchain(self._settings).java
                 if java:

@@ -35,9 +35,11 @@ Las credenciales no se manejan aquí: son rutas locales.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import stat
+import sysconfig
 import zipfile
 from dataclasses import dataclass
 from typing import Iterable, Mapping
@@ -269,9 +271,50 @@ def find_java(java_exe: str | None = None,
     return None
 
 
+def _pip_netconvert() -> str | None:
+    """netconvert del paquete pip `eclipse-sumo` (wheels oficiales de DLR).
+
+    Los wheels de SUMO traen los binarios bajo ``<paquete>/bin``. Primero se
+    localiza el paquete con ``importlib.util.find_spec`` (invalidando antes
+    las cachés: tras un ``pip install`` en caliente el intérprete puede seguir
+    viendo el estado anterior) y, si eso falla, se comprueba directamente
+    ``<sysconfig platlib|purelib>/sumo/bin`` (los wheels de plataforma van a
+    ``platlib``; en Windows los dos suelen coincidir). Ambas rutas se
+    verifican con ``os.path.isfile``.
+    """
+    name = _windows_exe("netconvert")
+    try:
+        importlib.invalidate_caches()
+        spec = importlib.util.find_spec("sumo")
+    except Exception:  # noqa: BLE001 - find_spec roto no oculta las demás vías
+        spec = None
+    for directory in getattr(spec, "submodule_search_locations", None) or ():
+        path = os.path.join(str(directory), "bin", name)
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    try:
+        paths = sysconfig.get_paths()
+    except Exception:  # noqa: BLE001 - sysconfig roto no oculta las demás vías
+        paths = {}
+    for key in ("platlib", "purelib"):
+        root = str(paths.get(key) or "")
+        if not root:
+            continue
+        path = os.path.join(root, "sumo", "bin", name)
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+    return None
+
+
 def find_netconvert(netconvert_exe: str | None = None,
                     env: Mapping[str, str] | None = None) -> str | None:
-    """Localiza netconvert (explícito → SUMO_HOME → PATH → instalación típica)."""
+    """Localiza netconvert (explícito → SUMO_HOME → PATH → típica → pip).
+
+    El paquete pip ``eclipse-sumo`` es el ÚLTIMO recurso: solo se consulta
+    cuando no hay candidato explícito y fallaron las fuentes de SUMO
+    instalado. Una ruta explícita que no existe devuelve ``None`` (no cae en
+    silencio a otra instalación).
+    """
     candidate = (netconvert_exe or "").strip()
     if candidate:
         if _looks_like_path(candidate):
@@ -294,7 +337,7 @@ def find_netconvert(netconvert_exe: str | None = None,
         path = os.path.join(base, "Eclipse", "Sumo", "bin", "netconvert.exe")
         if os.path.isfile(path):
             return path
-    return None
+    return _pip_netconvert()
 
 
 #: Cómo obtener el JAR de pt2matsim desde el código (Hito 7). Lo comparten el
@@ -331,7 +374,9 @@ def tool_missing_message(tool: str) -> str:
             "<SUMO_HOME>/bin al PATH (o define la variable SUMO_HOME) y "
             "comprueba con: netconvert --version. En Windows suele estar en "
             "C:\\Program Files (x86)\\Eclipse\\Sumo\\bin\\netconvert.exe; "
-            "también puedes indicar el ejecutable en este diálogo.")
+            "también puedes indicar el ejecutable en este diálogo, o instala "
+            "el paquete pip `eclipse-sumo` en el Python de QGIS (botón "
+            "«Instalar SUMO (netconvert)» del asistente de herramientas).")
     return (
         "Elige pt2matsim (jar de Java) o netconvert (SUMO). Para pt2matsim "
         "necesitas Java y el -shaded.jar de "

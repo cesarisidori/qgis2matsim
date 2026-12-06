@@ -12,9 +12,11 @@ con los escenarios de `examples/`. Tiempo estimado: 15-20 min.
 | Java | 21 o mayor (probado con 25) | motor de simulación MATSim |
 | MATSim | 2026.0 (release ZIP) | jar del motor |
 | matsimkit | ≥ 0.9.0 | núcleo Python del plugin (sin él no carga) |
+| SUMO (netconvert) | paquete pip `eclipse-sumo` (opcional) | convertir redes viales de OSM a `network.xml`; instalación con un clic desde el asistente |
 
-No hay otras dependencias: el núcleo es stdlib puro. Opcional pero
-recomendado en el Python de QGIS: `pip install "matsimkit[fast]"`
+Las demás dependencias son opcionales: SUMO/netconvert solo para importar
+red desde OSM (la vía pt2matsim no lo necesita) y, recomendado en el Python
+de QGIS, `pip install "matsimkit[fast]"`
 (lxml + zstandard + pyproj, escenarios comprimidos y proyecciones rápidas).
 
 ## 1. Java

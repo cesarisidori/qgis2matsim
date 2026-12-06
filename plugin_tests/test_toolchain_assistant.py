@@ -677,14 +677,24 @@ def _fake_matsimkit(monkeypatch, installed=False, version="0.9.0"):
 
 
 def _assistant(monkeypatch, iface=None, installed=False, version="0.9.9",
-               matsimkit=False, matsimkit_version="0.9.0"):
-    """Diálogo con un QProcess falso y el estado de ambos paquetes controlado."""
+               matsimkit=False, matsimkit_version="0.9.0", netconvert=None):
+    """Diálogo con QProcess falso y el estado de los paquetes controlado.
+
+    La detección de netconvert también se sustituye (devuelve ``netconvert``
+    o None) y queda en ``fake.netconvert["path"]`` para que los tests puedan
+    simular que el binario aparece tras el pip.
+    """
     from qgis2matsim import toolchain_assistant as ta
 
     state = _fake_simwrapper(monkeypatch, installed=installed, version=version)
     _fake_matsimkit(monkeypatch, installed=matsimkit,
                     version=matsimkit_version)
+    detection = {"path": netconvert}
+    monkeypatch.setattr(
+        ta, "find_netconvert",
+        lambda netconvert_exe=None, env=None: detection.get("path"))
     fake = _install_fake_qprocess(monkeypatch, ta)
+    fake.netconvert = detection
     dialog = ta.ToolchainAssistantDialog(iface, settings=FakeSettings())
     return ta, dialog, fake, state
 
@@ -1140,4 +1150,186 @@ def test_asistente_cierre_mata_la_instalacion_de_matsimkit(
                     if kind == "warning"]
         assert warnings and "matsimkit" in warnings[-1]
     finally:
+        dialog.deleteLater()
+
+
+# --------------------------------- netconvert vía pip (SUMO, Hito 13)
+
+
+def test_asistente_seccion_netconvert_visible_con_nota(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert dialog.netconvertNoteLabel.text() == tl.SUMO_NOTE
+        assert "~100 MB" in dialog.netconvertNoteLabel.text()
+        assert tl.NETCONVERT_NOT_FOUND in dialog.netconvertLabel.text()
+        assert dialog.netconvertInstallButton.text() == \
+            "Instalar SUMO (netconvert)"
+        assert dialog.netconvertInstallButton.isEnabled() is True
+        assert dialog.netconvertLog.isReadOnly() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_netconvert_detectado_muestra_ruta_y_deshabilita(
+        qgis_app, monkeypatch, tmp_path):
+    exe = str(tmp_path / "netconvert.exe")
+    _ta, dialog, fake, _state = _assistant(monkeypatch, netconvert=exe)
+    try:
+        assert dialog.netconvertLabel.text() == f"Listo: {exe}"
+        assert dialog.netconvertInstallButton.isEnabled() is False
+
+        dialog._install_netconvert()  # no lanza un pip innecesario
+        assert fake.instances == []
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instala_netconvert_con_el_paquete_sumo(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.netconvertInstallButton.click()
+        assert len(fake.instances) == 1
+        process = fake.instances[0]
+        assert process.program == tl.qgis_python_interpreter()
+        assert process.args == ["-m", "pip", "install", "eclipse-sumo"]
+        assert dialog.netconvertInstallButton.isEnabled() is False
+        assert "Ejecutando: " in dialog.netconvertLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+        assert dialog.matsimkitLog.toPlainText() == ""
+
+        dialog._install_netconvert()  # doble disparo: no arranca otro pip
+        assert len(fake.instances) == 1
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_log_de_netconvert_va_a_su_panel(qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.netconvertInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Collecting eclipse-sumo\n")
+
+        assert "Collecting eclipse-sumo" in \
+            dialog.netconvertLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+        assert dialog.matsimkitLog.toPlainText() == ""
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_fallo_de_pip_de_netconvert_rehabilita_el_boton(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.netconvertInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output(
+            "ERROR: No matching distribution found for eclipse-sumo\n")
+        process.finish(1, fake.NormalExit)
+
+        log = dialog.netconvertLog.toPlainText()
+        assert "La instalación de netconvert falló" in log
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "netconvert" in warnings[-1]
+        assert tl.NETCONVERT_NOT_FOUND in dialog.netconvertLabel.text()
+        assert dialog.netconvertInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_netconvert_guarda_la_ruta(
+        qgis_app, monkeypatch, tmp_path):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    exe = str(tmp_path / "sumo" / "bin" / "netconvert.exe")
+    try:
+        dialog.netconvertInstallButton.click()
+        process = fake.instances[0]
+        fake.netconvert["path"] = exe
+        process.emit_output("Successfully installed eclipse-sumo-1.25.0\n")
+        process.finish(0, fake.NormalExit)
+
+        assert dialog._settings.values[tl.KEY_OSM_NETCONVERT] == exe
+        assert dialog.netconvertLabel.text() == f"Listo: {exe}"
+        log = dialog.netconvertLog.toPlainText()
+        assert "netconvert instalado y configurado" in log
+        assert exe in log
+        successes = [message for kind, message in iface.bar.calls
+                     if kind == "success"]
+        assert successes and exe in successes[-1]
+        assert "Reinicia QGIS" not in successes[-1]
+        assert dialog.netconvertInstallButton.isEnabled() is False
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_netconvert_sin_deteccion_avisa(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.netconvertInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Successfully installed eclipse-sumo-1.25.0\n")
+        process.finish(0, fake.NormalExit)
+
+        log = dialog.netconvertLog.toPlainText()
+        assert "no se detectó el binario netconvert" in log
+        assert tl.KEY_OSM_NETCONVERT not in dialog._settings.values
+        kinds = [kind for kind, _message in iface.bar.calls]
+        assert "success" not in kinds
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "netconvert" in warnings[-1]
+        assert dialog.netconvertInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_netconvert_sin_nucleo_avisa_y_deshabilita(
+        qgis_app, monkeypatch):
+    """Sin matsimkit no hay detector: texto específico y botón fuera.
+
+    El import perezoso se fuerza a fallar poniendo `matsimkit.osm_import` a
+    None en sys.modules: es exactamente el arranque reducido (Hito 12), donde
+    instalar ~100 MB de wheel antes del núcleo sería inútil. Se monta el
+    diálogo a mano porque `_assistant` parchea el detector a su lambda.
+    """
+    from qgis2matsim import toolchain_logic as tl
+    from qgis2matsim import toolchain_assistant as ta
+
+    _fake_simwrapper(monkeypatch)
+    _fake_matsimkit(monkeypatch, installed=False)
+    monkeypatch.setattr(ta, "find_netconvert", None)
+    monkeypatch.setitem(sys.modules, "matsimkit.osm_import", None)
+    fake = _install_fake_qprocess(monkeypatch, ta)
+    dialog = ta.ToolchainAssistantDialog(None, settings=FakeSettings())
+    try:
+        assert dialog.netconvertLabel.text() == tl.NETCONVERT_CORE_MISSING
+        assert dialog.netconvertInstallButton.isEnabled() is False
+        assert dialog._netconvert_core_missing is True
+        assert fake.instances == []
+    finally:
+        dialog.done(0)
         dialog.deleteLater()

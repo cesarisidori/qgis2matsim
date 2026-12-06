@@ -12,6 +12,10 @@ Una sola superficie para las dependencias externas del plugin:
 - **pt2matsim**: JAR bajo `KEY_OSM_JAR` (el MISMO ajuste que usa
   `osm_dialog.py`), instrucciones oficiales del proyecto y verificación con
   `matsimkit.osm_import.check_pt2matsim`, que ya valida java, existencia y ZIP.
+- **netconvert (SUMO)**: paquete pip `eclipse-sumo` (wheel oficial con los
+  binarios incluidos). Tras instalarlo, `matsimkit.osm_import.find_netconvert`
+  lo localiza y la ruta se guarda bajo `KEY_OSM_NETCONVERT`, la misma clave
+  que usa «Importar red desde OSM…». Es un binario: no hace falta reiniciar.
 - **Eqasim**: lanzador genérico. AQUÍ solo se guardan la carpeta del
   repositorio y el comando editable (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`);
   «Generar Escenario con Eqasim…» los usa tal cual. El plugin no genera
@@ -46,15 +50,23 @@ except ImportError:
     PT2MATSIM_RELEASE_HINT = None
     check_pt2matsim = None
 
+#: Detector de netconvert. Se importa PEREZOSAMENTE en `_detect_netconvert`:
+#: un núcleo antiguo sin esta función no debe tumbar la verificación de
+#: pt2matsim (el import perezoso falla solo para esta sección). Los tests lo
+#: sustituyen en este namespace.
+find_netconvert = None
+
 from .qt_compat import FAILED_TO_START, MERGED_CHANNELS, NOT_RUNNING, as_int
 from .run_logic import load_toolchain
 from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
-                              EXIT_TIMEOUT, JAR_FILTER, MATSIMKIT_INSTALL_SPEC,
-                              MATSIMKIT_NOTE, SIMWRAPPER_EXTERNAL_NOTE,
-                              SIMWRAPPER_PACKAGE, file_storage_mode,
-                              interpret_pip_result, matsimkit_available,
-                              matsimkit_state, matsimkit_version,
-                              pip_install_command,
+                              EXIT_TIMEOUT, JAR_FILTER, KEY_OSM_NETCONVERT,
+                              MATSIMKIT_INSTALL_SPEC, MATSIMKIT_NOTE,
+                              NETCONVERT_CORE_MISSING, NETCONVERT_NOT_FOUND,
+                              SIMWRAPPER_EXTERNAL_NOTE,
+                              SIMWRAPPER_PACKAGE, SUMO_NOTE, SUMO_PACKAGE,
+                              file_storage_mode, interpret_pip_result,
+                              matsimkit_available, matsimkit_state,
+                              matsimkit_version, pip_install_command,
                               save_eqasim_settings, save_pt2matsim_jar,
                               simwrapper_available, simwrapper_state,
                               simwrapper_version, stored_eqasim_command,
@@ -76,7 +88,8 @@ MATSIMKIT_MISSING_VERIFY = (
     "QGIS.")
 
 #: Texto de estado del log de una sección pip (clave → etiqueta).
-PIP_SECTION_LABELS = {"simwrapper": "SimWrapper", "matsimkit": "matsimkit"}
+PIP_SECTION_LABELS = {"simwrapper": "SimWrapper", "matsimkit": "matsimkit",
+                      "netconvert": "netconvert"}
 
 
 def _warn_pip_survivor(process, pid):
@@ -92,7 +105,7 @@ def _warn_pip_survivor(process, pid):
 
 
 class ToolchainAssistantDialog(QDialog):
-    """matsimkit + Motor MATSim + pt2matsim + Eqasim + SimWrapper en un diálogo."""
+    """matsimkit + Motor MATSim + pt2matsim + netconvert + Eqasim + SimWrapper."""
 
     #: pip puede tardar en una red lenta; 5 min sin bloquear la GUI.
     PIP_TIMEOUT_MS = 300000
@@ -120,6 +133,11 @@ class ToolchainAssistantDialog(QDialog):
         self._pip_section = "simwrapper"
         self._simwrapper_installed = False
         self._matsimkit_installed = False
+        #: netconvert detectado (SUMO instalado o paquete pip eclipse-sumo).
+        self._netconvert_found = False
+        self._netconvert_path = ""
+        #: True si la detección no pudo correr por faltar el núcleo matsimkit.
+        self._netconvert_core_missing = False
         self._pip_timer = QTimer(self)
         self._pip_timer.setSingleShot(True)
         self._pip_timer.timeout.connect(self._on_pip_timeout)
@@ -135,6 +153,7 @@ class ToolchainAssistantDialog(QDialog):
         self._show_result("")
         self._refresh_simwrapper()
         self._refresh_matsimkit()
+        self._refresh_netconvert()
 
     # ------------------------------------------------------------- UI
 
@@ -229,6 +248,39 @@ class ToolchainAssistantDialog(QDialog):
         row.addWidget(self.resultLabel, 1)
         pt_layout.addLayout(row)
         layout.addWidget(pt)
+
+        netconvert = QGroupBox("netconvert (SUMO)")
+        netconvert_layout = QVBoxLayout(netconvert)
+        self.netconvertLabel = QLabel()
+        self.netconvertLabel.setObjectName("netconvertLabel")
+        self.netconvertLabel.setWordWrap(True)
+        self.netconvertLabel.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        netconvert_layout.addWidget(self.netconvertLabel)
+
+        self.netconvertNoteLabel = QLabel(SUMO_NOTE)
+        self.netconvertNoteLabel.setObjectName("netconvertNoteLabel")
+        self.netconvertNoteLabel.setWordWrap(True)
+        netconvert_layout.addWidget(self.netconvertNoteLabel)
+
+        self.netconvertInstallButton = QPushButton("Instalar SUMO (netconvert)")
+        self.netconvertInstallButton.setObjectName("netconvertInstallButton")
+        self.netconvertInstallButton.setToolTip(
+            "Instala el paquete `eclipse-sumo` (wheel oficial de DLR, ~100 MB) "
+            "con el pip del Python de QGIS. Incluye los binarios netconvert y "
+            "sumo; la ruta detectada se guarda para «Importar red desde OSM…».")
+        self.netconvertInstallButton.clicked.connect(self._install_netconvert)
+        netconvert_layout.addWidget(self.netconvertInstallButton)
+
+        self.netconvertLog = QPlainTextEdit()
+        self.netconvertLog.setObjectName("netconvertLog")
+        self.netconvertLog.setReadOnly(True)
+        self.netconvertLog.setMaximumBlockCount(2000)
+        self.netconvertLog.setMinimumHeight(90)
+        self.netconvertLog.setPlaceholderText(
+            "La salida de pip aparecerá aquí.")
+        netconvert_layout.addWidget(self.netconvertLog)
+        layout.addWidget(netconvert)
 
         eqasim = QGroupBox("Eqasim")
         eqasim_layout = QVBoxLayout(eqasim)
@@ -415,6 +467,49 @@ class ToolchainAssistantDialog(QDialog):
         self._update_pip_buttons()
         return available
 
+    def _detect_netconvert(self) -> str:
+        """Ruta de netconvert (SUMO o paquete pip); ``""`` si no se detecta.
+
+        Import perezoso y protegido: sin el núcleo matsimkit (o con una
+        versión anterior sin ``find_netconvert``) no hay detector
+        (``_netconvert_core_missing``) y la sección lo trata como ausencia.
+        """
+        detector = find_netconvert
+        if detector is None:
+            try:
+                from matsimkit.osm_import import find_netconvert as detector
+            except ImportError:
+                self._netconvert_core_missing = True
+                return ""
+        self._netconvert_core_missing = False
+        try:
+            # La ruta que el usuario configuró a mano manda: si está guardada
+            # y existe, es la misma clave que esta sección dice gestionar y
+            # no debe pisarse con la del wheel pip.
+            stored = str(self._settings.value(
+                KEY_OSM_NETCONVERT, "", type=str) or "").strip()
+            return str(detector(stored or None) or "").strip()
+        except Exception as exc:  # noqa: BLE001 - nunca desde __init__/slot
+            QgsMessageLog.logMessage(
+                f"No se pudo detectar netconvert: {exc}",
+                LOG_TAG, Qgis.Warning)
+            return ""
+
+    def _refresh_netconvert(self):
+        """Relee si hay un netconvert usable; nunca deja escapar excepciones."""
+        self._netconvert_path = self._detect_netconvert()
+        self._netconvert_found = bool(self._netconvert_path)
+        if self._netconvert_found:
+            self.netconvertLabel.setText(f"Listo: {self._netconvert_path}")
+        elif self._netconvert_core_missing:
+            # Sin el núcleo no hay detector: invitar a ~100 MB de wheel sería
+            # inútil hasta instalar/actualizar matsimkit.
+            self.netconvertLabel.setText(NETCONVERT_CORE_MISSING)
+        else:
+            self.netconvertLabel.setText(NETCONVERT_NOT_FOUND)
+        self._update_pip_buttons()
+        return self._netconvert_found
+
     def _update_pip_buttons(self):
         """Instalar solo si falta y no hay ya una instalación en vuelo."""
         busy = self._pip_process is not None
@@ -422,30 +517,43 @@ class ToolchainAssistantDialog(QDialog):
             not self._simwrapper_installed and not busy)
         self.matsimkitInstallButton.setEnabled(
             not self._matsimkit_installed and not busy)
+        self.netconvertInstallButton.setEnabled(
+            not self._netconvert_found and not self._netconvert_core_missing
+            and not busy)
 
     def _section_label(self, section) -> str:
         return PIP_SECTION_LABELS.get(section, str(section))
 
     def _section_spec(self, section) -> str:
-        return (MATSIMKIT_INSTALL_SPEC if section == "matsimkit"
-                else SIMWRAPPER_PACKAGE)
+        if section == "matsimkit":
+            return MATSIMKIT_INSTALL_SPEC
+        if section == "netconvert":
+            return SUMO_PACKAGE
+        return SIMWRAPPER_PACKAGE
 
     def _section_installed(self, section) -> bool:
-        return (self._matsimkit_installed if section == "matsimkit"
-                else self._simwrapper_installed)
+        if section == "matsimkit":
+            return self._matsimkit_installed
+        if section == "netconvert":
+            return self._netconvert_found
+        return self._simwrapper_installed
 
     def _section_log(self, section=None):
         active = section if section is not None else self._pip_section
         return (self.matsimkitLog if active == "matsimkit"
+                else self.netconvertLog if active == "netconvert"
                 else self.simwrapperLog)
 
     def _section_state_label(self, section):
         return (self.matsimkitLabel if section == "matsimkit"
+                else self.netconvertLabel if section == "netconvert"
                 else self.simwrapperLabel)
 
     def _refresh_section(self, section) -> bool:
         if section == "matsimkit":
             return self._refresh_matsimkit()
+        if section == "netconvert":
+            return self._refresh_netconvert()
         return self._refresh_simwrapper()
 
     def _install_simwrapper(self):
@@ -455,6 +563,10 @@ class ToolchainAssistantDialog(QDialog):
     def _install_matsimkit(self):
         """Slot del botón: nunca deja escapar una excepción a Qt."""
         self._install_guarded("matsimkit")
+
+    def _install_netconvert(self):
+        """Slot del botón: nunca deja escapar una excepción a Qt."""
+        self._install_guarded("netconvert")
 
     def _install_guarded(self, section):
         label = self._section_label(section)
@@ -579,18 +691,57 @@ class ToolchainAssistantDialog(QDialog):
             self._safe_release_pip()
 
     def _on_install_succeeded(self, section):
-        """Aviso final: matsimkit exige reiniciar QGIS, SimWrapper no."""
+        """Aviso final: matsimkit exige reiniciar QGIS, SimWrapper no.
+
+        netconvert es un BINARIO, no un import: no se pide reinicio. Se
+        re-detecta (las cachés ya se invalidaron) y se guarda la ruta bajo
+        `KEY_OSM_NETCONVERT`, la misma clave que usa «Importar red desde OSM…».
+        """
         if section == "matsimkit":
             notice = ("matsimkit instalado. Reinicia QGIS para que el plugin "
                       "lo cargue.")
             self._log_message(notice, section)
             self._push_message("pushSuccess", notice)
             return
+        if section == "netconvert":
+            # `_on_pip_finished` ya refrescó (etiqueta, bandera y botones):
+            # reutilizar ese estado evita una segunda detección divergente.
+            if not self._netconvert_found:
+                self._on_install_not_visible(section)
+                return
+            self._settings.setValue(
+                KEY_OSM_NETCONVERT, self._netconvert_path)
+            notice = ("netconvert instalado y configurado en «Importar red "
+                      f"desde OSM…»: {self._netconvert_path}")
+            self._log_message(notice, section)
+            self._push_message("pushSuccess", notice)
+            return
         self._push_message("pushSuccess", "SimWrapper instalado.")
 
     def _on_install_not_visible(self, section):
-        """pip salió 0 pero `find_spec` aún no ve el paquete: pide reinicio."""
+        """pip salió 0 pero el paquete no se ve: pide reinicio o revisión."""
         label = self._section_label(section).lower()
+        if section == "netconvert":
+            if self._netconvert_core_missing:
+                warning = (
+                    "pip terminó con éxito pero no se pudo detectar el "
+                    "binario netconvert: falta el núcleo matsimkit (o es una "
+                    "versión anterior sin la detección de netconvert), que es "
+                    "el que lo localiza en el Python de QGIS. Instálalo o "
+                    "actualízalo arriba y vuelve a abrir el asistente; "
+                    "también puedes indicar el ejecutable a mano en "
+                    "«Importar red desde OSM…».")
+            else:
+                warning = (
+                    "pip terminó con éxito pero no se detectó el binario "
+                    "netconvert en el Python de QGIS: revisa la instalación "
+                    "a mano (el paquete `eclipse-sumo` trae "
+                    "sumo/bin/netconvert) o indica el ejecutable en "
+                    "«Importar red desde OSM…».")
+            self._log_message(warning, section)
+            self._append_output_tail(section=section)
+            self._push_message("pushWarning", warning)
+            return
         warning = (
             "pip terminó con éxito pero el paquete no se pudo importar: QGIS "
             f"sigue sin ver «{label}». Cierra y vuelve a abrir QGIS; si "

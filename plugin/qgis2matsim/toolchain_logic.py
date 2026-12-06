@@ -46,6 +46,9 @@ MATSIM_JAR_INSTRUCTIONS = (
 #: asistente: ambos leen y escriben el MISMO JAR y el MISMO Java de pt2matsim.
 KEY_OSM_JAR = "QGIS2MATSim/osm/pt2matsim_jar"
 KEY_OSM_JAVA = "QGIS2MATSim/osm/java"
+#: Ejecutable de netconvert (SUMO) del diálogo «Importar red desde OSM…».
+#: Este asistente guarda aquí la ruta detectada tras instalar `eclipse-sumo`.
+KEY_OSM_NETCONVERT = "QGIS2MATSim/osm/netconvert"
 
 #: Claves del dominio Eqasim. El plugin NO sabe generar población: solo lanza
 #: el comando que configure el usuario en la carpeta de su repositorio y carga
@@ -82,6 +85,28 @@ SIMWRAPPER_PACKAGE = "simwrapper"
 
 #: Núcleo Python del plugin: sin él `mainPlugin` no se puede importar.
 MATSIMKIT_PACKAGE = "matsimkit"
+
+#: Paquete pip de SUMO: los wheels oficiales de DLR incluyen los binarios
+#: (``sumo/bin/netconvert``), así que basta con instalarlo en el Python de QGIS.
+SUMO_PACKAGE = "eclipse-sumo"
+
+#: Aclaración OBLIGATORIA de la sección: qué aporta y qué hace el plugin con
+#: la ruta detectada (el diálogo de importación OSM la usa sin reiniciar).
+SUMO_NOTE = (
+    "Para redes viales de OSM. El wheel oficial de DLR incluye los binarios "
+    "de SUMO (netconvert y sumo, ~100 MB): la ruta detectada se guarda y la "
+    "usa «Importar red desde OSM…». No hace falta reiniciar QGIS.")
+
+#: Estado cuando nada aporta un netconvert usable (ni SUMO ni el paquete pip).
+NETCONVERT_NOT_FOUND = (
+    "No se encontró netconvert: ni en SUMO_HOME/PATH/instalación típica de "
+    "SUMO ni en el paquete pip `eclipse-sumo` del Python de QGIS.")
+
+#: Estado cuando falta el núcleo que hace la detección (arranque reducido).
+NETCONVERT_CORE_MISSING = (
+    "No se puede detectar netconvert: falta el núcleo matsimkit (o es una "
+    "versión anterior sin detección de netconvert). Instálalo arriba y "
+    "vuelve a abrir el asistente.")
 
 #: Instalación recomendada por INSTALL.md (lxml + zstandard + pyproj).
 MATSIMKIT_INSTALL_SPEC = "matsimkit[fast]"
@@ -770,13 +795,18 @@ __all__ = [
     "KEY_EQASIM_DIR",
     "KEY_OSM_JAR",
     "KEY_OSM_JAVA",
+    "KEY_OSM_NETCONVERT",
     "MATSIMKIT_INSTALL_SPEC",
     "MATSIMKIT_NOTE",
     "MATSIMKIT_NOT_INSTALLED",
     "MATSIMKIT_PACKAGE",
+    "NETCONVERT_CORE_MISSING",
+    "NETCONVERT_NOT_FOUND",
     "SIMWRAPPER_EXTERNAL_NOTE",
     "SIMWRAPPER_NOT_INSTALLED",
     "SIMWRAPPER_PACKAGE",
+    "SUMO_NOTE",
+    "SUMO_PACKAGE",
     "UNSET",
     "check_jar_static",
     "detect_eqasim_outputs",
