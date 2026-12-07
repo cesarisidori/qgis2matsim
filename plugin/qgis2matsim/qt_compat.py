@@ -22,7 +22,7 @@ trabaja con ``int``.
 
 from qgis.core import Qgis
 from qgis.PyQt.QtCore import QProcess, Qt
-from qgis.PyQt.QtWidgets import QDialog
+from qgis.PyQt.QtWidgets import QDialog, QFrame
 
 
 def _enum(owner, group, name):
@@ -57,3 +57,15 @@ GEOMETRY_POLYGON = _enum(Qgis, "GeometryType", "Polygon")
 # -- Qt ---------------------------------------------------------------------
 ALIGN_RIGHT = _enum(Qt, "AlignmentFlag", "AlignRight")
 ALIGN_VCENTER = _enum(Qt, "AlignmentFlag", "AlignVCenter")
+
+# -- QFrame -----------------------------------------------------------------
+#: `QFrame.Shape.NoFrame` (PyQt6 exige la forma scoped).
+FRAME_NOFRAME = _enum(QFrame, "Shape", "NoFrame")
+
+# -- Tamaño de diálogos ------------------------------------------------------
+#: Altura máxima común de los diálogos con contenido desplazable (OSM y
+#: asistente de herramientas). En laptops de 768–800 px el formulario completo
+#: no cabe: con este tope el contenido se desplaza en un `QScrollArea` y los
+#: botones de acción quedan anclados abajo, siempre visibles. No limita el
+#: ancho: la ventana sigue redimensionable en ambos ejes hasta este máximo.
+MAX_DIALOG_HEIGHT = 600

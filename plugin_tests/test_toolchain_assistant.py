@@ -20,6 +20,8 @@ for _path in (REPO / "src", REPO / "plugin" / "qgis2matsim"):
         sys.path.insert(0, str(_path))
 
 from qgis2matsim import qt_compat  # noqa: E402
+from qgis.PyQt.QtCore import QPoint  # noqa: E402
+from qgis.PyQt.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 MAIN = "org.matsim.core.controler.Controler"
 ENTRY = "org/matsim/core/controler/Controler.class"
@@ -1538,6 +1540,83 @@ def test_asistente_exito_de_osmnx_sin_ver_el_paquete_avisa(
                     if kind == "warning"]
         assert warnings and "osmnx" in warnings[-1].lower()
         assert dialog.osmnxInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+# ------------------------------------------------------------- layout
+# Mismo contrato que `osm_dialog`: contenido en un QScrollArea y el
+# buttonBox anclado abajo, fuera del scroll (5 grupos con logs no caben en
+# una laptop).
+
+def _content_scroll(dialog):
+    return next(widget for widget in dialog.findChildren(QScrollArea)
+                if widget.widget() is dialog.content)
+
+
+def _visible_bottom(widget, dialog):
+    return widget.mapTo(dialog, QPoint(0, 0)).y() + widget.height()
+
+
+def test_asistente_ancla_el_buttonbox_fuera_del_scroll(qgis_app,
+                                                      monkeypatch):
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert dialog.buttonBox.parent() is dialog
+        scroll = _content_scroll(dialog)
+        assert scroll.widgetResizable() is True
+        assert scroll.widget() is dialog.content
+        assert not scroll.isAncestorOf(dialog.buttonBox)
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_cabe_y_desplaza_el_contenido(qgis_app, monkeypatch):
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.show()
+        QApplication.instance().processEvents()
+        scroll = _content_scroll(dialog)
+        bar = scroll.verticalScrollBar()
+
+        assert 0 < dialog.height() <= qt_compat.MAX_DIALOG_HEIGHT
+        assert scroll.isVisible()
+        assert _visible_bottom(dialog.buttonBox, dialog) <= dialog.height()
+
+        # El contenido es alcanzable desplazando: se fuerza el overflow
+        # encogiendo el diálogo, para no depender de las métricas de fuente
+        # de la máquina (con contenido que cabe, maximum() sería 0).
+        dialog.resize(dialog.width(), 300)
+        QApplication.instance().processEvents()
+        assert bar.maximum() > 0
+        assert scroll.widget().height() > scroll.viewport().height()
+
+        # Redimensionable hasta el máximo de alto, sin tope de ancho.
+        assert dialog.maximumHeight() == qt_compat.MAX_DIALOG_HEIGHT
+        assert dialog.maximumWidth() == 16777215  # QWIDGETSIZE_MAX
+        assert dialog.minimumHeight() < qt_compat.MAX_DIALOG_HEIGHT
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_en_pantalla_baja_mantiene_los_botones(qgis_app,
+                                                        monkeypatch):
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.resize(640, 480)
+        dialog.show()
+        QApplication.instance().processEvents()
+        scroll = _content_scroll(dialog)
+
+        assert dialog.height() <= 480
+        assert _visible_bottom(dialog.buttonBox, dialog) <= dialog.height()
+        # La scrollarea ocupa exactamente el espacio que deja el buttonBox.
+        assert scroll.isVisible()
+        button_top = dialog.buttonBox.mapTo(dialog, QPoint(0, 0)).y()
+        assert _visible_bottom(scroll, dialog) <= button_top
     finally:
         dialog.done(0)
         dialog.deleteLater()

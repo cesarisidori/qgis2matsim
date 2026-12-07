@@ -24,17 +24,19 @@ from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem,
                        QgsVectorLayer)
 from qgis.gui import QgsFileWidget, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import QObject
+from qgis.PyQt.QtGui import QGuiApplication
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
                                  QDialogButtonBox, QFormLayout, QGroupBox,
                                  QLabel, QLineEdit, QPlainTextEdit,
-                                 QProgressBar, QPushButton, QVBoxLayout,
-                                 QWidget)
+                                 QProgressBar, QPushButton, QScrollArea,
+                                 QVBoxLayout, QWidget)
 
 from .osm_actions import LOG_TAG, OsmConvertTask
 from .osm_download import (OsmDownloadTask, SOURCE_BBOX, SOURCE_PLACE,
                            SOURCE_POLYGON)
 from .osm_download_logic import DOWNLOAD_PREFIX, slugify_source
-from .qt_compat import GEOMETRY_POLYGON, as_int
+from .qt_compat import (FRAME_NOFRAME, GEOMETRY_POLYGON,
+                        MAX_DIALOG_HEIGHT, as_int)
 from .run_logic import load_toolchain
 from .toolchain_logic import (JAR_FILTER, KEY_OSM_JAR, KEY_OSM_JAVA,
                               KEY_OSM_NETCONVERT, file_storage_mode,
@@ -107,6 +109,7 @@ class OsmImportDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Importar red desde OSM")
         self.setMinimumWidth(760)
+        self.setMaximumHeight(MAX_DIALOG_HEIGHT)
         self.iface = iface
         self._settings = QgsSettings()
         self._task = None
@@ -136,7 +139,24 @@ class OsmImportDialog(QDialog):
     # ------------------------------------------------------------- UI
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        # Layout: `buttonBox` es hijo directo del diálogo y queda SIEMPRE
+        # anclado abajo; el resto del contenido vive en un `QScrollArea` con
+        # `stretch=1`. Esta es la forma elegida (sin spacer Expanding en el
+        # contenido): el scroll absorbe toda la altura sobrante y, cuando el
+        # contenido no cabe, aparece la barra vertical en lugar de empujar
+        # «Convertir»/«Cancelar» fuera de la ventana.
+        main = QVBoxLayout(self)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("contentScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(FRAME_NOFRAME)
+        self.content = content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(content)
+        main.addWidget(scroll, 1)
+
         intro = QLabel(
             "Convierte un archivo de OpenStreetMap a una red MATSim con "
             "pt2matsim (Java + jar) o netconvert (SUMO). El log se actualiza "
@@ -145,7 +165,7 @@ class OsmImportDialog(QDialog):
             "escenario; si no, se abre la importación precargada con la "
             "carpeta y el CRS elegidos.")
         intro.setWordWrap(True)
-        layout.addWidget(intro)
+        content_layout.addWidget(intro)
 
         form = QFormLayout()
         self.osmWidget = _file_widget("GetFile", _OSM_FILTER)
@@ -214,7 +234,7 @@ class OsmImportDialog(QDialog):
         self.netconvertWidget.setToolTip(
             "Ejecutable de netconvert. Vacío = PATH/SUMO_HOME.")
         form.addRow("netconvert (SUMO)", self.netconvertWidget)
-        layout.addLayout(form)
+        content_layout.addLayout(form)
 
         self.downloadGroup = QGroupBox("Descargar de OSM")
         download_layout = QVBoxLayout(self.downloadGroup)
@@ -283,26 +303,26 @@ class OsmImportDialog(QDialog):
             "«Convertir» (con la auto-importación configurada). OSMnx se "
             "instala desde «Configurar herramientas…».")
         download_layout.addWidget(self.downloadConvertButton)
-        layout.addWidget(self.downloadGroup)
+        content_layout.addWidget(self.downloadGroup)
 
         self.statusLabel = QLabel()
         self.statusLabel.setObjectName("statusLabel")
         self.statusLabel.setWordWrap(True)
         self.statusLabel.setStyleSheet("color: #8a4b00;")
-        layout.addWidget(self.statusLabel)
+        content_layout.addWidget(self.statusLabel)
 
         self.logEdit = QPlainTextEdit()
         self.logEdit.setObjectName("logEdit")
         self.logEdit.setReadOnly(True)
         self.logEdit.setMaximumBlockCount(5000)
-        self.logEdit.setMinimumHeight(220)
+        self.logEdit.setMinimumHeight(140)
         self.logEdit.setPlaceholderText(
             "La salida de pt2matsim/netconvert aparecerá aquí.")
-        layout.addWidget(self.logEdit)
+        content_layout.addWidget(self.logEdit)
 
         self.progressBar = QProgressBar()
         self.progressBar.setVisible(False)
-        layout.addWidget(self.progressBar)
+        content_layout.addWidget(self.progressBar)
 
         self.buttonBox = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
@@ -311,7 +331,17 @@ class OsmImportDialog(QDialog):
         ok.setText("Convertir")
         self.buttonBox.accepted.connect(self._start)
         self.buttonBox.rejected.connect(self.reject)
-        layout.addWidget(self.buttonBox)
+        # Hijo directo del diálogo, fuera del scroll: nunca se desplaza.
+        main.addWidget(self.buttonBox)
+
+        # Alto inicial útil: el sizeHint de un `QScrollArea` es pequeño y, sin
+        # esto, el diálogo abriría en una franja mínima. No supera el máximo
+        # ni la pantalla disponible (laptops pequeñas).
+        screen = QGuiApplication.primaryScreen()
+        available = screen.availableGeometry().height() if screen else 0
+        self.resize(self.minimumWidth(),
+                    min(MAX_DIALOG_HEIGHT, available) if available
+                    else MAX_DIALOG_HEIGHT)
 
     def _connect_signals(self):
         self.osmWidget.fileChanged.connect(self._on_osm_changed)

@@ -40,9 +40,11 @@ from __future__ import annotations
 from qgis.core import Qgis, QgsMessageLog, QgsSettings
 from qgis.gui import QgsFileWidget
 from qgis.PyQt.QtCore import QProcess, Qt, QTimer
+from qgis.PyQt.QtGui import QGuiApplication
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                  QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                                 QPlainTextEdit, QPushButton, QVBoxLayout)
+                                 QPlainTextEdit, QPushButton, QScrollArea,
+                                 QVBoxLayout, QWidget)
 
 try:
     from matsimkit.osm_import import (PT2MATSIM_BUILD_INSTRUCTIONS,
@@ -61,7 +63,8 @@ except ImportError:
 #: sustituyen en este namespace.
 find_netconvert = None
 
-from .qt_compat import FAILED_TO_START, MERGED_CHANNELS, NOT_RUNNING, as_int
+from .qt_compat import (FAILED_TO_START, FRAME_NOFRAME, MAX_DIALOG_HEIGHT,
+                        MERGED_CHANNELS, NOT_RUNNING, as_int)
 from .run_logic import load_toolchain
 from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
                               EXIT_TIMEOUT, JAR_FILTER, KEY_OSM_NETCONVERT,
@@ -126,6 +129,7 @@ class ToolchainAssistantDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Configurar herramientas")
         self.setMinimumWidth(640)
+        self.setMaximumHeight(MAX_DIALOG_HEIGHT)
         self.iface = iface
         self._settings = settings if settings is not None else QgsSettings()
         self._java_hint = str(java or "").strip()
@@ -170,14 +174,30 @@ class ToolchainAssistantDialog(QDialog):
     # ------------------------------------------------------------- UI
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        # Mismo patrón que `osm_dialog`: el `buttonBox` es hijo directo del
+        # diálogo (anclado abajo, fuera del scroll) y todo el contenido vive
+        # en un `QScrollArea` con stretch=1. Cinco grupos con sus logs no
+        # caben en una laptop; el scroll absorbe el exceso y «Cerrar» nunca
+        # queda fuera de la ventana.
+        main = QVBoxLayout(self)
+
+        scroll = QScrollArea()
+        scroll.setObjectName("contentScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(FRAME_NOFRAME)
+        self.content = content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(content)
+        main.addWidget(scroll, 1)
+
         intro = QLabel(
             "Configura las herramientas externas del plugin. El motor "
             "MATSim se guarda en el perfil de QGIS y lo reutiliza «Ejecutar "
             "simulación MATSim»; el JAR de pt2matsim lo comparten la "
             "importación OSM y este asistente.")
         intro.setWordWrap(True)
-        layout.addWidget(intro)
+        content_layout.addWidget(intro)
 
         matsimkit = QGroupBox("matsimkit (núcleo Python)")
         matsimkit_layout = QVBoxLayout(matsimkit)
@@ -204,11 +224,11 @@ class ToolchainAssistantDialog(QDialog):
         self.matsimkitLog.setObjectName("matsimkitLog")
         self.matsimkitLog.setReadOnly(True)
         self.matsimkitLog.setMaximumBlockCount(2000)
-        self.matsimkitLog.setMinimumHeight(90)
+        self.matsimkitLog.setMinimumHeight(70)
         self.matsimkitLog.setPlaceholderText(
             "La salida de pip aparecerá aquí.")
         matsimkit_layout.addWidget(self.matsimkitLog)
-        layout.addWidget(matsimkit)
+        content_layout.addWidget(matsimkit)
 
         engine = QGroupBox("Motor MATSim")
         engine_layout = QVBoxLayout(engine)
@@ -224,7 +244,7 @@ class ToolchainAssistantDialog(QDialog):
             "memoria). Es el mismo formulario que usa la ejecución.")
         self.engineButton.clicked.connect(self._open_engine_config)
         engine_layout.addWidget(self.engineButton)
-        layout.addWidget(engine)
+        content_layout.addWidget(engine)
 
         pt = QGroupBox("pt2matsim")
         pt_layout = QVBoxLayout(pt)
@@ -259,7 +279,7 @@ class ToolchainAssistantDialog(QDialog):
         self.resultLabel.setWordWrap(True)
         row.addWidget(self.resultLabel, 1)
         pt_layout.addLayout(row)
-        layout.addWidget(pt)
+        content_layout.addWidget(pt)
 
         netconvert = QGroupBox("netconvert (SUMO)")
         netconvert_layout = QVBoxLayout(netconvert)
@@ -288,11 +308,11 @@ class ToolchainAssistantDialog(QDialog):
         self.netconvertLog.setObjectName("netconvertLog")
         self.netconvertLog.setReadOnly(True)
         self.netconvertLog.setMaximumBlockCount(2000)
-        self.netconvertLog.setMinimumHeight(90)
+        self.netconvertLog.setMinimumHeight(70)
         self.netconvertLog.setPlaceholderText(
             "La salida de pip aparecerá aquí.")
         netconvert_layout.addWidget(self.netconvertLog)
-        layout.addWidget(netconvert)
+        content_layout.addWidget(netconvert)
 
         osmnx = QGroupBox("Descarga de OSM (OSMnx)")
         osmnx_layout = QVBoxLayout(osmnx)
@@ -321,11 +341,11 @@ class ToolchainAssistantDialog(QDialog):
         self.osmnxLog.setObjectName("osmnxLog")
         self.osmnxLog.setReadOnly(True)
         self.osmnxLog.setMaximumBlockCount(2000)
-        self.osmnxLog.setMinimumHeight(90)
+        self.osmnxLog.setMinimumHeight(70)
         self.osmnxLog.setPlaceholderText(
             "La salida de pip aparecerá aquí.")
         osmnx_layout.addWidget(self.osmnxLog)
-        layout.addWidget(osmnx)
+        content_layout.addWidget(osmnx)
 
         eqasim = QGroupBox("Eqasim")
         eqasim_layout = QVBoxLayout(eqasim)
@@ -356,7 +376,7 @@ class ToolchainAssistantDialog(QDialog):
         self.eqasimNoteLabel.setObjectName("eqasimNoteLabel")
         self.eqasimNoteLabel.setWordWrap(True)
         eqasim_layout.addWidget(self.eqasimNoteLabel)
-        layout.addWidget(eqasim)
+        content_layout.addWidget(eqasim)
 
         simwrapper = QGroupBox("SimWrapper")
         simwrapper_layout = QVBoxLayout(simwrapper)
@@ -383,16 +403,25 @@ class ToolchainAssistantDialog(QDialog):
         self.simwrapperLog.setObjectName("simwrapperLog")
         self.simwrapperLog.setReadOnly(True)
         self.simwrapperLog.setMaximumBlockCount(2000)
-        self.simwrapperLog.setMinimumHeight(90)
+        self.simwrapperLog.setMinimumHeight(70)
         self.simwrapperLog.setPlaceholderText(
             "La salida de pip aparecerá aquí.")
         simwrapper_layout.addWidget(self.simwrapperLog)
-        layout.addWidget(simwrapper)
+        content_layout.addWidget(simwrapper)
 
         self.buttonBox = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Close)
         self.buttonBox.rejected.connect(self.reject)
-        layout.addWidget(self.buttonBox)
+        # Hijo directo del diálogo, fuera del scroll: nunca se desplaza.
+        main.addWidget(self.buttonBox)
+
+        # Alto inicial útil (el sizeHint de un `QScrollArea` es pequeño), sin
+        # superar el máximo ni la pantalla disponible (laptops pequeñas).
+        screen = QGuiApplication.primaryScreen()
+        available = screen.availableGeometry().height() if screen else 0
+        self.resize(self.minimumWidth(),
+                    min(MAX_DIALOG_HEIGHT, available) if available
+                    else MAX_DIALOG_HEIGHT)
 
     # --------------------------------------------------------- estado
 

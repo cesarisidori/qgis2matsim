@@ -9,7 +9,8 @@ pytest.importorskip("qgis.core", reason="requiere PyQGIS instalado")
 from qgis.core import (QgsCoordinateReferenceSystem, QgsFeature,  # noqa: E402
                        QgsGeometry, QgsPointXY, QgsProject, QgsRectangle,
                        QgsSettings, QgsVectorLayer)
-from qgis.PyQt.QtCore import QObject, pyqtSignal  # noqa: E402
+from qgis.PyQt.QtCore import QObject, QPoint, pyqtSignal  # noqa: E402
+from qgis.PyQt.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 from qgis2matsim import osm_dialog  # noqa: E402
 from qgis2matsim.osm_dialog import OsmImportDialog  # noqa: E402
@@ -545,4 +546,81 @@ def test_no_segunda_descarga_mientras_convierte(qgis_app, clean_settings,
         assert manager.tasks == []
     finally:
         dialog._task = None
+        dialog.deleteLater()
+
+
+# ------------------------------------------------------------- layout
+# El diálogo debe caber en laptops: contenido en un QScrollArea y el
+# buttonBox anclado abajo, fuera del scroll (nunca se desplaza ni se sale
+# del rect visible).
+
+def _content_scroll(dialog):
+    return next(widget for widget in dialog.findChildren(QScrollArea)
+                if widget.widget() is dialog.content)
+
+
+def _visible_bottom(widget, dialog):
+    return (widget.mapTo(dialog, QPoint(0, 0)).y()
+            + widget.height())
+
+
+def test_dialogo_osm_ancla_el_buttonbox_fuera_del_scroll(qgis_app,
+                                                        clean_settings):
+    dialog = OsmImportDialog(None)
+    try:
+        assert dialog.buttonBox.parent() is dialog
+        scroll = _content_scroll(dialog)
+        assert scroll.widgetResizable() is True
+        assert scroll.widget() is dialog.content
+        assert not scroll.isAncestorOf(dialog.buttonBox)
+    finally:
+        dialog.deleteLater()
+
+
+def test_dialogo_osm_cabe_y_desplaza_el_contenido(qgis_app, clean_settings):
+    dialog = OsmImportDialog(None)
+    try:
+        dialog.show()
+        QApplication.instance().processEvents()
+        scroll = _content_scroll(dialog)
+        bar = scroll.verticalScrollBar()
+
+        assert 0 < dialog.height() <= osm_dialog.MAX_DIALOG_HEIGHT
+        assert scroll.isVisible()
+        assert _visible_bottom(dialog.buttonBox, dialog) <= dialog.height()
+
+        # El contenido es alcanzable desplazando: se fuerza el overflow
+        # encogiendo el diálogo, para no depender de las métricas de fuente
+        # de la máquina (con contenido que cabe, maximum() sería 0).
+        dialog.resize(dialog.width(), 300)
+        QApplication.instance().processEvents()
+        assert bar.maximum() > 0
+        assert scroll.widget().height() > scroll.viewport().height()
+
+        # Redimensionable hasta el máximo de alto, sin tope de ancho.
+        assert dialog.maximumHeight() == osm_dialog.MAX_DIALOG_HEIGHT
+        assert dialog.maximumWidth() == 16777215  # QWIDGETSIZE_MAX
+        assert dialog.minimumHeight() < osm_dialog.MAX_DIALOG_HEIGHT
+    finally:
+        dialog.close()
+        dialog.deleteLater()
+
+
+def test_dialogo_osm_en_pantalla_baja_mantiene_los_botones(qgis_app,
+                                                          clean_settings):
+    dialog = OsmImportDialog(None)
+    try:
+        dialog.resize(760, 480)
+        dialog.show()
+        QApplication.instance().processEvents()
+        scroll = _content_scroll(dialog)
+
+        assert dialog.height() <= 480
+        assert _visible_bottom(dialog.buttonBox, dialog) <= dialog.height()
+        # La scrollarea ocupa exactamente el espacio que deja el buttonBox.
+        assert scroll.isVisible()
+        button_top = dialog.buttonBox.mapTo(dialog, QPoint(0, 0)).y()
+        assert _visible_bottom(scroll, dialog) <= button_top
+    finally:
+        dialog.close()
         dialog.deleteLater()
