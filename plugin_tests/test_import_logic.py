@@ -7,6 +7,7 @@ de `tests/` para no contaminar el núcleo: se ejecuta con
 """
 
 import importlib.util
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -169,3 +170,46 @@ def test_validate_gpkg_target(tmp_path):
     error = validate_gpkg_target(str(existente))
     assert "ya existe" in error and "Reemplazar" in error
     assert validate_gpkg_target(str(existente), overwrite=True) is None
+
+
+def test_suggested_import_gpkg_normaliza_y_respeta_existente(tmp_path):
+    scenario = tmp_path / "red"
+    scenario.mkdir()
+    expected = os.path.normpath(os.path.abspath(str(scenario))) + ".gpkg"
+    assert import_logic.suggested_import_gpkg(str(scenario)) == expected
+    Path(expected).write_bytes(b"")
+    assert import_logic.suggested_import_gpkg(str(scenario)) == ""
+
+
+def test_auto_import_fallback_reason_gpkg_existente(tmp_path):
+    scenario = tmp_path / "red"
+    scenario.mkdir()
+    gpkg = Path(str(scenario) + ".gpkg")
+    gpkg.write_bytes(b"")
+
+    # `suggested_import_gpkg` devuelve "" cuando el destino ya existe: el
+    # motivo debe deducir la ruta para no auto-importar sin confirmación.
+    assert "ya existe" in import_logic.auto_import_fallback_reason(
+        str(scenario), "")
+    assert "ya existe" in import_logic.auto_import_fallback_reason(
+        str(scenario), str(gpkg))
+
+
+def test_auto_import_fallback_reason_normal(tmp_path):
+    scenario = tmp_path / "red"
+    scenario.mkdir()
+    (scenario / "network.xml").write_text("<network/>", encoding="utf-8")
+    gpkg = str(scenario) + ".gpkg"
+
+    assert import_logic.auto_import_fallback_reason(str(scenario), gpkg) == ""
+    assert import_logic.auto_import_fallback_reason(str(scenario), "") == ""
+
+
+def test_auto_import_fallback_reason_escenario_grande(tmp_path, monkeypatch):
+    scenario = tmp_path / "red"
+    scenario.mkdir()
+    monkeypatch.setattr(import_logic, "large_import_warning",
+                        lambda *args, **kwargs: "aviso de RAM")
+    reason = import_logic.auto_import_fallback_reason(
+        str(scenario), str(scenario) + ".gpkg")
+    assert "confirmación" in reason

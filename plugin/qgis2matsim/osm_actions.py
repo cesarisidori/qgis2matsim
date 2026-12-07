@@ -8,19 +8,21 @@ Flujo:
    DENTRO de ``run()``, igual que `tasks.RunSimulationTask`: hilo de trabajo,
    API bloqueante (`waitForReadyRead`/`waitForFinished`) y cancelación por pid
    con `run_logic.kill_process_tree` (árbol completo solo en Windows).
-3. Al terminar con `network.xml`, el diálogo expone `import_target` y el
-   mixin precarga el `ImportDialog` existente (misma carpeta de escenario y
-   CRS) llamando al slot `_open_import_dialog` del host. No se duplica el
-   pipeline de importación: `ImportScenarioTask` → `Scenario.load` carga el
-   GPKG y sus capas, y `transitSchedule.xml` queda disponible como en
-   cualquier importación normal.
+3. Al terminar con `network.xml`, el diálogo expone `import_target` y
+   `auto_import`. Con la casilla marcada (por defecto), el mixin importa la
+   red directamente al escenario con `ImportScenarioTask` y la carga de capas
+   de `dialogs.load_imported_layers`; si el GPKG ya existe o el escenario es
+   grande, abre el `ImportDialog` precargado para que el usuario decida. Con
+   la casilla desmarcada, siempre abre ese diálogo con la carpeta y el CRS
+   precargados. No se duplica el pipeline: la tarea y la carga de capas son
+   las mismas que usa `ImportDialog`.
 
 ``run()`` solo hace E/S y parseo: nunca toca `iface`/`QgsProject` ni widgets.
 Los logs viajan al diálogo por la señal `log_line` (conexión queued de Qt al
 hilo GUI) y se conservan en `log_lines` para los tests y el resumen.
 
 La UI no depende de este módulo para las prohibiciones del hito: aquí no se
-tocan `mainPlugin.py`, `dialogs.py`, `runner.py` ni `tasks.py`.
+tocan `runner.py` ni `tasks.py`.
 """
 
 from __future__ import annotations
@@ -31,8 +33,9 @@ import threading
 import time
 import traceback
 
-from qgis.core import Qgis, QgsMessageLog, QgsSettings, QgsTask
-from qgis.PyQt.QtCore import QProcess, pyqtSignal
+from qgis.core import (Qgis, QgsApplication, QgsFeedback, QgsMessageLog,
+                       QgsSettings, QgsTask)
+from qgis.PyQt.QtCore import QObject, QProcess, pyqtSignal
 
 from matsimkit.osm_import import OsmImportError
 
@@ -380,6 +383,29 @@ class OsmConvertTask(QgsTask):
             self._process = None
 
 
+class _AutoImportSlots(QObject):
+    """Receptor con nombre de las señales de la auto-importación.
+
+    `dialogs._detach_task` desconecta `_on_task_completed`/`_on_task_terminated`
+    del receptor que recibe (y la tarea en vuelo queda retenida en
+    `_ORPHAN_TASKS`). Los slots se ejecutan en el hilo GUI: solo aquí se tocan
+    `iface`, `QgsProject` y capas.
+    """
+
+    def __init__(self, host):
+        super().__init__()
+        self._host = host
+
+    def _on_progress(self, _value):
+        pass
+
+    def _on_task_completed(self):
+        self._host._finish_auto_import()
+
+    def _on_task_terminated(self):
+        self._host._finish_auto_import()
+
+
 def preload_import_settings(settings, scenario_dir, crs=None):
     """Deja el `ImportDialog` existente apuntando a la carpeta convertida.
 
@@ -392,14 +418,13 @@ def preload_import_settings(settings, scenario_dir, crs=None):
     Devuelve la ruta de GPKG sugerida (``""`` si no se propone).
     """
     from .dialogs import KEY_CRS, KEY_GPKG_PATH, KEY_SCENARIO_DIR
+    from .import_logic import suggested_import_gpkg
 
     scenario = os.path.normpath(os.path.abspath(str(scenario_dir)))
     settings.setValue(KEY_SCENARIO_DIR, scenario)
     if crs:
         settings.setValue(KEY_CRS, str(crs))
-    suggestion = scenario.rstrip("\\/") + ".gpkg"
-    if os.path.exists(suggestion):
-        suggestion = ""
+    suggestion = suggested_import_gpkg(scenario)
     settings.setValue(KEY_GPKG_PATH, suggestion)
     return suggestion
 
@@ -408,17 +433,29 @@ class OsmImportActions:
     """Mixin del plugin: abre el diálogo OSM y encadena la importación.
 
     Requiere que el host (``MatsimPlugin``) tenga ``iface`` y el slot
-    ``_open_import_dialog`` (ya existe en `mainPlugin.py`). No guarda estado
-    propio aparte de ``osm_import_dialog`` (declarado en `DIALOG_ATTRS` y como
-    atributo de clase, para que `unload()` lo encuentre aunque nunca se abra).
+    ``_open_import_dialog`` (ya existe en `mainPlugin.py`). Guarda estado
+    propio en ``osm_import_dialog`` (liberado por `unload()` vía `DIALOG_ATTRS`),
+    ``osm_auto_import_task`` y ``_auto_import_slots`` (la tarea de
+    auto-importación en vuelo y su receptor, liberados por
+    `_release_auto_import_task` desde `unload()`; nunca se destruye una
+    `QgsTask` en ejecución).
     """
 
     #: Diálogo abierto (lo libera `unload()` vía `DIALOG_ATTRS`).
     osm_import_dialog = None
 
+    #: Tarea de auto-importación en vuelo (la libera `unload()` vía
+    #: `_release_auto_import_task`; nunca se destruye un QgsTask en ejecución).
+    osm_auto_import_task = None
+
+    #: Receptor de las señales de `osm_auto_import_task`; se retiene para que
+    #: `dialogs._detach_task` pueda desconectarlo al descargar el plugin.
+    _auto_import_slots = None
+
     def _open_osm_import(self, _checked=False):
         dialog = None
         target = None
+        auto = False
         try:
             existing = getattr(self, "osm_import_dialog", None)
             if existing is not None:
@@ -434,6 +471,9 @@ class OsmImportActions:
             self.osm_import_dialog = dialog
             dialog.exec()
             target = dialog.import_target
+            # Fakes/tests antiguos pueden no exponer el atributo: se mantiene
+            # el flujo con el diálogo de importación precargado.
+            auto = bool(getattr(dialog, "auto_import", False))
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             self._report_action_error(exc, "abrir la importación de red desde OSM")
         finally:
@@ -443,10 +483,111 @@ class OsmImportActions:
                 dialog.deleteLater()
         if target:
             try:
-                self._open_import_prefilled(*target)
+                if auto:
+                    self._auto_import_converted(*target)
+                else:
+                    self._open_import_prefilled(*target)
             except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
                 self._report_action_error(
-                    exc, "abrir la importación con la red convertida")
+                    exc, "importar la red convertida")
+
+    def _auto_import_converted(self, scenario_dir, crs=None):
+        """Importa la red convertida directamente, sin abrir `ImportDialog`.
+
+        Los ajustes de `ImportDialog` se precargan SIEMPRE: son la red de
+        seguridad al abrir el diálogo en el fallback. Solo se importa directo
+        cuando no hay decisión pendiente para el usuario (GPKG existente o
+        escenario grande); en ese caso se abre el diálogo precargado.
+        """
+        from .import_logic import (auto_import_fallback_reason,
+                                   suggested_import_gpkg)
+        from .tasks import ImportScenarioTask
+
+        preload_import_settings(QgsSettings(), scenario_dir, crs)
+        if self.osm_auto_import_task is not None:
+            self._notify_import_fallback(
+                "Ya hay una importación de red en curso: se abre el diálogo "
+                "de importación para el nuevo escenario.", scenario_dir, crs)
+            return
+        gpkg_path = suggested_import_gpkg(scenario_dir)
+        reason = auto_import_fallback_reason(scenario_dir, gpkg_path)
+        if reason:
+            self._notify_import_fallback(reason, scenario_dir, crs)
+            return
+
+        feedback = QgsFeedback()
+        task = ImportScenarioTask(scenario_dir, crs or None, gpkg_path, False,
+                                  feedback, pop_limit=None)
+        slots = _AutoImportSlots(self)
+        self.osm_auto_import_task = task
+        self._auto_import_slots = slots
+        task.taskCompleted.connect(slots._on_task_completed)
+        task.taskTerminated.connect(slots._on_task_terminated)
+        QgsApplication.taskManager().addTask(task)
+
+    def _notify_import_fallback(self, reason, scenario_dir, crs):
+        """Avisa por qué no se auto-importa y abre el `ImportDialog`."""
+        QgsMessageLog.logMessage(reason, LOG_TAG, Qgis.Warning)
+        iface = getattr(self, "iface", None)
+        if iface is not None:
+            try:
+                iface.messageBar().pushInfo(LOG_TAG, reason)
+            except Exception:  # noqa: BLE001 - la barra nunca tumba el flujo
+                pass
+        self._open_import_prefilled(scenario_dir, crs)
+
+    def _finish_auto_import(self):
+        """Hilo GUI: carga las capas del GPKG o reporta el fallo de la tarea."""
+        task, self.osm_auto_import_task = self.osm_auto_import_task, None
+        self._auto_import_slots = None
+        if task is None:
+            return
+        iface = getattr(self, "iface", None)
+        try:
+            if task.finished_ok:
+                if iface is None:
+                    QgsMessageLog.logMessage(
+                        task.result_msg or "Importación de la red completada.",
+                        LOG_TAG, Qgis.Success)
+                    return
+                from .dialogs import load_imported_layers
+
+                load_imported_layers(iface, task)
+                return
+            if task.finished_ok is None:
+                level, msg = Qgis.Warning, "Importación cancelada antes de empezar."
+            else:
+                level = Qgis.Critical
+                msg = task.error_msg or "La importación de la red falló."
+            QgsMessageLog.logMessage(msg, LOG_TAG, level)
+            if iface is not None:
+                if level == Qgis.Critical:
+                    iface.messageBar().pushCritical(LOG_TAG, msg)
+                else:
+                    iface.messageBar().pushWarning(LOG_TAG, msg)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot
+            QgsMessageLog.logMessage(
+                f"Error al cargar la red convertida: {exc}",
+                LOG_TAG, Qgis.Critical)
+
+    def _release_auto_import_task(self):
+        """`unload()`: suelta la tarea en vuelo sin matar su hilo."""
+        task, self.osm_auto_import_task = self.osm_auto_import_task, None
+        slots, self._auto_import_slots = self._auto_import_slots, None
+        if task is None:
+            return
+        try:
+            feedback = getattr(task, "feedback", None)
+            if feedback is not None:
+                feedback.cancel()  # patrón de ImportDialog.shutdown
+            if slots is not None:
+                from .dialogs import _detach_task
+
+                _detach_task(slots, task)
+            else:
+                task.cancel()
+        except RuntimeError:  # el objeto C++ ya se destruyó
+            pass
 
     def _report_action_error(self, exc, action):
         """`action_errors.report_action_error` también sin `iface` (tests)."""

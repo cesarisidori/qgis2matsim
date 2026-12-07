@@ -306,20 +306,260 @@ def test_preload_no_pisa_un_gpkg_existente(qgis_app, tmp_path):
     assert settings.values["QGIS2MATSim/import/gpkg_path"] == ""
 
 
+# ------------------------------------------------- auto-importación
+
+
+def _fake_osm_dialog(target, auto):
+    """Diálogo mínimo: `exec()` no bloquea y expone target/auto_import."""
+
+    class _Dialog:
+        import_target = target
+
+        def __init__(self, iface, parent=None):
+            pass
+
+        def exec(self):
+            return 0
+
+        def deleteLater(self):
+            pass
+
+    if auto is not None:
+        _Dialog.auto_import = auto
+    return _Dialog
+
+
+def _auto_import_host():
+    from qgis2matsim import osm_actions
+
+    class _Bar:
+        def __init__(self):
+            self.calls = []
+
+        def pushInfo(self, tag, message):
+            self.calls.append(("info", message))
+
+        def pushWarning(self, tag, message):
+            self.calls.append(("warning", message))
+
+        def pushCritical(self, tag, message):
+            self.calls.append(("critical", message))
+
+        def pushSuccess(self, tag, message):
+            self.calls.append(("success", message))
+
+    class _Iface:
+        def __init__(self):
+            self.bar = _Bar()
+
+        def messageBar(self):
+            return self.bar
+
+    class _Host(osm_actions.OsmImportActions):
+        def __init__(self):
+            self.iface = _Iface()
+            self.opened = 0
+
+        def _open_import_dialog(self):
+            self.opened += 1
+
+    return _Host()
+
+
+@pytest.mark.parametrize("auto,expect_auto", [
+    (True, True),
+    (False, False),
+    (None, False),  # fake antiguo sin el atributo
+])
+def test_open_osm_import_respeta_auto_import(qgis_app, monkeypatch, tmp_path,
+                                             auto, expect_auto):
+    from qgis2matsim import osm_actions, osm_dialog
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    target = (str(out_dir), "EPSG:2154")
+    monkeypatch.setattr(osm_dialog, "OsmImportDialog",
+                        _fake_osm_dialog(target, auto))
+
+    class _Host(osm_actions.OsmImportActions):
+        def __init__(self):
+            self.iface = None
+            self.auto_calls = []
+            self.prefilled = []
+            self.osm_import_dialog = None
+
+        def _auto_import_converted(self, scenario_dir, crs=None):
+            self.auto_calls.append((scenario_dir, crs))
+
+        def _open_import_prefilled(self, scenario_dir, crs=None):
+            self.prefilled.append((scenario_dir, crs))
+
+    host = _Host()
+    host._open_osm_import()
+    if expect_auto:
+        assert host.auto_calls == [target]
+        assert host.prefilled == []
+    else:
+        assert host.prefilled == [target]
+        assert host.auto_calls == []
+
+
+def test_auto_import_fallback_con_gpkg_existente(qgis_app, tmp_path,
+                                                 monkeypatch):
+    from qgis2matsim import osm_actions
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    (tmp_path / "convertida.gpkg").write_bytes(b"")
+    monkeypatch.setattr(osm_actions, "preload_import_settings",
+                        lambda *args, **kwargs: "")
+
+    host = _auto_import_host()
+    host._auto_import_converted(str(out_dir), "EPSG:2154")
+
+    assert host.opened == 1
+    assert host.osm_auto_import_task is None
+    assert any(kind == "info" and "ya existe" in message
+               for kind, message in host.iface.bar.calls)
+
+
+def test_auto_import_fallback_con_escenario_grande(qgis_app, tmp_path,
+                                                   monkeypatch):
+    from qgis2matsim import import_logic, osm_actions
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    monkeypatch.setattr(osm_actions, "preload_import_settings",
+                        lambda *args, **kwargs: "")
+    monkeypatch.setattr(import_logic, "large_import_warning",
+                        lambda *args, **kwargs: "escenario grande")
+
+    host = _auto_import_host()
+    host._auto_import_converted(str(out_dir), "EPSG:2154")
+
+    assert host.opened == 1
+    assert host.osm_auto_import_task is None
+    assert any(kind == "info" and "confirmación" in message
+               for kind, message in host.iface.bar.calls)
+
+
+def test_auto_import_normal_carga_capas(qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import dialogs, osm_actions
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    monkeypatch.setattr(osm_actions, "preload_import_settings",
+                        lambda *args, **kwargs: "")
+    added = []
+
+    def _add_gpkg_layers(gpkg_path, layers):
+        added.append((gpkg_path, layers))
+        return ["mk_nodes"], []
+
+    monkeypatch.setattr(dialogs, "add_gpkg_layers", _add_gpkg_layers)
+    tasks = []
+
+    class _TaskManager:
+        def addTask(self, task):
+            tasks.append(task)
+
+    class _App:
+        @staticmethod
+        def taskManager():
+            return _TaskManager()
+
+    monkeypatch.setattr(osm_actions, "QgsApplication", _App)
+
+    host = _auto_import_host()
+    host._auto_import_converted(str(out_dir), "EPSG:2154")
+
+    assert host.opened == 0
+    assert len(tasks) == 1
+    task = tasks[0]
+    expected_gpkg = os.path.normpath(os.path.abspath(str(out_dir))) + ".gpkg"
+    assert task.gpkg_path == expected_gpkg
+    assert task.crs == "EPSG:2154"
+    assert task.overwrite is False
+    assert host.osm_auto_import_task is task
+
+    task.layers = ("mk_nodes",)
+    task.result_msg = "Red importada."
+    task.finished_ok = True
+    task.taskCompleted.emit()
+
+    assert added == [(expected_gpkg, ("mk_nodes",))]
+    assert host.osm_auto_import_task is None
+    assert ("success", "Red importada. Capas cargadas: mk_nodes.") \
+        in host.iface.bar.calls
+
+
+def test_auto_import_no_pisa_una_tarea_en_vuelo(qgis_app, tmp_path,
+                                                monkeypatch):
+    from qgis2matsim import osm_actions
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    monkeypatch.setattr(osm_actions, "preload_import_settings",
+                        lambda *args, **kwargs: "")
+
+    host = _auto_import_host()
+    sentinel = object()
+    host.osm_auto_import_task = sentinel
+    host._auto_import_converted(str(out_dir), "EPSG:2154")
+
+    assert host.osm_auto_import_task is sentinel
+    assert host.opened == 1
+    assert any(kind == "info" and "en curso" in message
+               for kind, message in host.iface.bar.calls)
+
+
+def test_auto_import_fallida_reporta_critico(qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import osm_actions
+
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+    monkeypatch.setattr(osm_actions, "preload_import_settings",
+                        lambda *args, **kwargs: "")
+    tasks = []
+
+    class _TaskManager:
+        def addTask(self, task):
+            tasks.append(task)
+
+    class _App:
+        @staticmethod
+        def taskManager():
+            return _TaskManager()
+
+    monkeypatch.setattr(osm_actions, "QgsApplication", _App)
+
+    host = _auto_import_host()
+    host._auto_import_converted(str(out_dir), "EPSG:2154")
+    task = tasks[0]
+    task.finished_ok = False
+    task.error_msg = "La red no se pudo materializar."
+    task.taskTerminated.emit()
+
+    assert host.osm_auto_import_task is None
+    assert ("critical", "La red no se pudo materializar.") \
+        in host.iface.bar.calls
+
+
 # --------------------------------------------------------------- diálogo
 
 
 def _reset_osm_settings():
     from qgis.core import QgsSettings
-    from qgis2matsim.osm_dialog import (KEY_OSM_FILE, KEY_OSM_GTFS,
-                                       KEY_OSM_NETCONVERT, KEY_OSM_OUT_DIR,
-                                       KEY_OSM_TOOL)
+    from qgis2matsim.osm_dialog import (KEY_OSM_AUTO_IMPORT, KEY_OSM_FILE,
+                                       KEY_OSM_GTFS, KEY_OSM_NETCONVERT,
+                                       KEY_OSM_OUT_DIR, KEY_OSM_TOOL)
 
     settings = QgsSettings()
     settings.setValue(KEY_OSM_TOOL, "pt2matsim")
     for key in (KEY_OSM_FILE, KEY_OSM_OUT_DIR, KEY_OSM_GTFS,
                 KEY_OSM_NETCONVERT):
         settings.setValue(key, "")
+    settings.remove(KEY_OSM_AUTO_IMPORT)
 
 
 def test_dialogo_habilita_gtfs_solo_con_pt2matsim(qgis_app, tmp_path):
@@ -381,6 +621,65 @@ def test_dialogo_respeta_la_preferencia_guardada(qgis_app):
             settings.setValue(KEY_OSM_TOOL, previous)
 
 
+def test_dialogo_auto_import_marcado_por_defecto(qgis_app):
+    from qgis.core import QgsSettings
+    from qgis2matsim.osm_dialog import KEY_OSM_AUTO_IMPORT, OsmImportDialog
+
+    settings = QgsSettings()
+    previous = settings.value(KEY_OSM_AUTO_IMPORT, None)
+    settings.remove(KEY_OSM_AUTO_IMPORT)
+    dialog = OsmImportDialog(None)
+    try:
+        assert dialog.autoImportCheck.isChecked() is True
+        assert "Importar la red convertida al terminar" == \
+            dialog.autoImportCheck.text()
+        assert "diálogo de importación" in dialog.autoImportCheck.toolTip()
+    finally:
+        dialog.deleteLater()
+        if previous is None:
+            settings.remove(KEY_OSM_AUTO_IMPORT)
+        else:
+            settings.setValue(KEY_OSM_AUTO_IMPORT, previous)
+
+
+def test_dialogo_persiste_auto_import(qgis_app):
+    from qgis.core import QgsSettings
+    from qgis2matsim.osm_dialog import (KEY_OSM_AUTO_IMPORT, KEY_OSM_CRS,
+                                       KEY_OSM_FILE, KEY_OSM_GTFS,
+                                       KEY_OSM_JAR, KEY_OSM_JAVA,
+                                       KEY_OSM_NETCONVERT, KEY_OSM_OUT_DIR,
+                                       KEY_OSM_TOOL, OsmImportDialog)
+
+    # `_save_settings` escribe TODAS las claves OSM: se restauran todas para
+    # no contaminar el perfil real del usuario.
+    keys = (KEY_OSM_TOOL, KEY_OSM_FILE, KEY_OSM_OUT_DIR, KEY_OSM_GTFS,
+            KEY_OSM_CRS, KEY_OSM_JAR, KEY_OSM_JAVA, KEY_OSM_NETCONVERT,
+            KEY_OSM_AUTO_IMPORT)
+    settings = QgsSettings()
+    previous = {key: settings.value(key, None) for key in keys}
+    for key in keys:
+        settings.remove(key)
+    settings.setValue(KEY_OSM_AUTO_IMPORT, False)
+    first = OsmImportDialog(None)
+    try:
+        assert first.autoImportCheck.isChecked() is False
+        first.autoImportCheck.setChecked(True)
+        first._save_settings()
+    finally:
+        first.deleteLater()
+    second = OsmImportDialog(None)
+    try:
+        assert second.autoImportCheck.isChecked() is True
+        assert settings.value(KEY_OSM_AUTO_IMPORT, None, type=bool) is True
+    finally:
+        second.deleteLater()
+        for key, value in previous.items():
+            if value is None:
+                settings.remove(key)
+            else:
+                settings.setValue(key, value)
+
+
 def test_dialogo_avisa_pbf_y_bloquea_convertir(qgis_app, tmp_path):
     from qgis2matsim.osm_dialog import OsmImportDialog
     from qgis.PyQt.QtWidgets import QDialogButtonBox
@@ -421,7 +720,34 @@ def test_dialogo_entrega_carpeta_al_pipeline_de_importacion(qgis_app,
         dialog._last_crs = "EPSG:2154"
         dialog._handle_finished()
         assert dialog.import_target == (str(out_dir), "EPSG:2154")
+        assert dialog.auto_import is True
         assert dialog.result() == qt_compat.ACCEPTED
+    finally:
+        dialog.deleteLater()
+
+
+def test_dialogo_entrega_auto_import_desmarcado(qgis_app, tmp_path):
+    from qgis2matsim.osm_dialog import OsmImportDialog
+    from matsimkit.osm_import import OsmOutputs
+
+    _reset_osm_settings()
+    dialog = OsmImportDialog(None)
+    out_dir = tmp_path / "convertida"
+    out_dir.mkdir()
+
+    class _Task:
+        finished_ok = True
+        error_msg = ""
+        outputs = OsmOutputs(str(out_dir),
+                             str(out_dir / "network.xml"), None)
+
+    try:
+        dialog.autoImportCheck.setChecked(False)
+        dialog._task = _Task()
+        dialog._last_crs = "EPSG:2154"
+        dialog._handle_finished()
+        assert dialog.import_target == (str(out_dir), "EPSG:2154")
+        assert dialog.auto_import is False
     finally:
         dialog.deleteLater()
 

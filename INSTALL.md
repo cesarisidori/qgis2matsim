@@ -103,6 +103,20 @@ Todo con los escenarios de `examples/` (ver `examples/README.md`):
 6. **Proyecto vacío**: repite con `examples/template_matsim` para empezar
    a crear tu propio escenario desde el lienzo.
 
+### Importar una red desde OSM
+
+`&MATSim → Importar red desde OSM…` convierte un `.osm`/`.osm.xml` en una red
+MATSim con pt2matsim o netconvert. La casilla **«Importar la red convertida al
+terminar»** viene **marcada por defecto** (la preferencia se guarda al pulsar
+«Convertir»):
+
+- **Marcada**: si la conversión acaba bien, la red se importa directamente al
+  escenario (GeoPackage y capas), sin abrir el diálogo de importación. Si el
+  GeoPackage destino ya existe o el escenario es grande (aviso de RAM), se
+  abre el diálogo de importación precargado para que decidas.
+- **Desmarcada**: siempre se abre el diálogo de importación con la carpeta y el
+  CRS ya elegidos.
+
 ## 6. Problemas frecuentes
 
 | síntoma | causa y solución |

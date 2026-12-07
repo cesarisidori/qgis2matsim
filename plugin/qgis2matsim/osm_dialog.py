@@ -3,8 +3,10 @@
 Construido en código (sin .ui) para no añadir formularios ni tocar
 `dialog_import.ui`: el diálogo solo orquesta opciones, muestra el log en vivo
 y la cancelación. La conversión corre en `osm_actions.OsmConvertTask`; al
-terminar con éxito, `import_target` indica al mixin que abra el
-`ImportDialog` existente con esa carpeta y CRS precargados.
+terminar con éxito, `import_target` indica al mixin la carpeta y el CRS, y
+`auto_import` (casilla «Importar la red convertida al terminar», marcada por
+defecto) decide si importa la red directamente o abre el `ImportDialog`
+existente precargado.
 
 Comprobación de dependencias al abrir y en cada cambio: `matsimkit.osm_import`
 decide si java+jar (pt2matsim) o netconvert (SUMO) están disponibles; si
@@ -18,9 +20,10 @@ import os
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem,
                        QgsFeedback, QgsMessageLog, QgsProject, QgsSettings)
 from qgis.gui import QgsFileWidget, QgsProjectionSelectionWidget
-from qgis.PyQt.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
-                                 QFormLayout, QLabel, QPlainTextEdit,
-                                 QProgressBar, QPushButton, QVBoxLayout)
+from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
+                                 QDialogButtonBox, QFormLayout, QLabel,
+                                 QPlainTextEdit, QProgressBar, QPushButton,
+                                 QVBoxLayout)
 
 from .osm_actions import LOG_TAG, OsmConvertTask
 from .run_logic import load_toolchain
@@ -36,6 +39,7 @@ KEY_OSM_FILE = "QGIS2MATSim/osm/osm_file"
 KEY_OSM_OUT_DIR = "QGIS2MATSim/osm/out_dir"
 KEY_OSM_GTFS = "QGIS2MATSim/osm/gtfs"
 KEY_OSM_CRS = "QGIS2MATSim/osm/crs"
+KEY_OSM_AUTO_IMPORT = "QGIS2MATSim/osm/auto_import"
 
 _OSM_FILTER = ("OpenStreetMap (*.osm *.osm.xml *.xml *.osm.gz *.pbf);;"
                "Todos los archivos (*)")
@@ -64,6 +68,9 @@ class OsmImportDialog(QDialog):
         self._last_crs = ""
         #: ``(carpeta_de_escenario, crs)`` cuando la conversión terminó bien.
         self.import_target = None
+        #: ``True`` si el usuario pidió importar la red al terminar. El mixin
+        #: lee ``getattr(dialog, "auto_import", False)`` para no romper fakes.
+        self.auto_import = False
         self._build_ui()
         self._restore_settings()
         self._connect_signals()
@@ -76,8 +83,10 @@ class OsmImportDialog(QDialog):
         intro = QLabel(
             "Convierte un archivo de OpenStreetMap a una red MATSim con "
             "pt2matsim (Java + jar) o netconvert (SUMO). El log se actualiza "
-            "en vivo y la conversión se puede cancelar. Al terminar, se abre "
-            "la importación MATSim con la carpeta y el CRS ya elegidos.")
+            "en vivo y la conversión se puede cancelar. Con «Importar la red "
+            "convertida al terminar» la red se importa directamente al "
+            "escenario; si no, se abre la importación precargada con la "
+            "carpeta y el CRS elegidos.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
@@ -109,6 +118,17 @@ class OsmImportDialog(QDialog):
             "Carpeta donde se escriben network.xml y, si hay GTFS, "
             "transitSchedule.xml.")
         form.addRow("Carpeta de salida", self.outWidget)
+
+        self.autoImportCheck = QCheckBox(
+            "Importar la red convertida al terminar")
+        self.autoImportCheck.setToolTip(
+            "Marcado: al terminar la conversión, la red se importa "
+            "directamente al escenario (GeoPackage y capas), sin abrir el "
+            "diálogo de importación. Si el GeoPackage ya existe o el escenario "
+            "es grande, se abre el diálogo para que decidas. Desmarcado: se "
+            "abre el diálogo de importación con la carpeta y el CRS "
+            "precargados.")
+        form.addRow("", self.autoImportCheck)
 
         self.crsWidget = QgsProjectionSelectionWidget()
         self.crsWidget.setToolTip(
@@ -203,6 +223,8 @@ class OsmImportDialog(QDialog):
         jar = self._settings.value(KEY_OSM_JAR, "", type=str)
         if jar:
             self.jarWidget.setFilePath(jar)
+        self.autoImportCheck.setChecked(
+            self._settings.value(KEY_OSM_AUTO_IMPORT, True, type=bool))
         self.crsWidget.setCrs(QgsCoordinateReferenceSystem(
             self._restore_crs()))
 
@@ -237,6 +259,8 @@ class OsmImportDialog(QDialog):
                                 self.javaWidget.filePath().strip())
         self._settings.setValue(KEY_OSM_NETCONVERT,
                                 self.netconvertWidget.filePath().strip())
+        self._settings.setValue(KEY_OSM_AUTO_IMPORT,
+                                self.autoImportCheck.isChecked())
 
     # ---------------------------------------------------------- estado
 
@@ -320,7 +344,7 @@ class OsmImportDialog(QDialog):
         running = self._task is not None
         pt = self._tool() == "pt2matsim"
         for widget in (self.osmWidget, self.toolCombo, self.outWidget,
-                       self.crsWidget):
+                       self.crsWidget, self.autoImportCheck):
             widget.setEnabled(not running)
         for widget in (self.gtfsWidget, self.javaWidget, self.jarWidget,
                        self.assistantButton):
@@ -397,6 +421,7 @@ class OsmImportDialog(QDialog):
             options = self._options()
             self._last_crs = options.crs
             self.import_target = None
+            self.auto_import = False
             self.logEdit.clear()
             self.progressBar.setValue(0)
             self.progressBar.setRange(0, 100)
@@ -448,6 +473,7 @@ class OsmImportDialog(QDialog):
             out_dir = (task.outputs.out_dir if task.outputs is not None
                        else self.outWidget.filePath().strip())
             self.import_target = (out_dir, self._last_crs or None)
+            self.auto_import = self.autoImportCheck.isChecked()
             message = f"Red MATSim creada en '{out_dir}'."
             if task.outputs is not None and task.outputs.transit_schedule:
                 message += " También se generó transitSchedule.xml."

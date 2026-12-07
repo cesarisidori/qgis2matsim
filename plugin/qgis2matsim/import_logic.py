@@ -163,6 +163,56 @@ def parse_pop_limit(text) -> int | None:
     return value
 
 
+def suggested_import_gpkg(scenario_dir) -> str:
+    """GPKG sugerido junto al escenario convertido (``""`` si ya existe).
+
+    El usuario decide en el ``ImportDialog`` si reemplaza un GPKG existente;
+    por eso, si el destino ya está ocupado, no se propone nada y el campo
+    queda vacío. Fuente única para el precargado del diálogo y la
+    auto-importación.
+    """
+    scenario = os.path.normpath(os.path.abspath(str(scenario_dir)))
+    suggestion = scenario_gpkg_path(scenario)
+    return "" if os.path.exists(suggestion) else suggestion
+
+
+def scenario_gpkg_path(scenario_dir) -> str:
+    """GeoPackage por defecto JUNTO al escenario: ``<carpeta>.gpkg``.
+
+    Con `rstrip` se evita el doble separador de ``<carpeta>/.gpkg``; para una
+    raíz de unidad (``C:\\``), donde `rstrip` produciría la ruta relativa
+    ``C:.gpkg``, se usa la raíz tal cual (``C:\\.gpkg``).
+    """
+    scenario = os.path.normpath(os.path.abspath(str(scenario_dir)))
+    base = scenario.rstrip("\\/")
+    if not base or base.endswith(":"):
+        base = scenario
+    return base + ".gpkg"
+
+
+def auto_import_fallback_reason(scenario_dir, gpkg_path) -> str:
+    """Razón para NO auto-importar, o ``""`` si se puede importar directo.
+
+    La auto-importación no puede decidir por el usuario en dos casos que el
+    ``ImportDialog`` sí resuelve: reemplazar un GPKG existente (borra capas y
+    pide confirmación) y un escenario grande (pregunta de RAM). En ambos se
+    devuelve un texto accionable y el llamador abre el diálogo precargado.
+    """
+    target = str(gpkg_path or "").strip()
+    if not target:
+        target = scenario_gpkg_path(scenario_dir)
+    if os.path.exists(target):
+        return (f"El GeoPackage '{target}' ya existe: reemplazarlo requiere "
+                "confirmación. Se abre la importación para que decidas "
+                "(«Reemplazar GPKG existente»).")
+    warning = large_import_warning(scenario_dir)
+    if warning:
+        return ("La importación necesita tu confirmación antes de empezar "
+                "(escenario grande). Se abre el diálogo de importación para "
+                "que decidas cómo continuar.")
+    return ""
+
+
 def large_import_warning(scenario_dir, limit_mb: float = LARGE_IMPORT_MB) -> str | None:
     """Aviso de RAM para escenarios grandes, o ``None`` si no supera el umbral.
 

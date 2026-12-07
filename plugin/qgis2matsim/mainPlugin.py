@@ -429,6 +429,11 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                     shutdown()
                 dialog.deleteLater()
                 setattr(self, attr, None)
+        release_auto_import = getattr(self, "_release_auto_import_task", None)
+        if release_auto_import is not None:
+            # La auto-importación OSM vive fuera de los diálogos: misma regla,
+            # la tarea en vuelo se suelta sin matar el hilo.
+            release_auto_import()
         if self.validation_dock is not None:
             dock = self.validation_dock
             self.validation_dock = None

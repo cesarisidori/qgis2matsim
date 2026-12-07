@@ -107,6 +107,30 @@ def _warn_check_survivor(process, pid):
             LOG_TAG, Qgis.Warning)
 
 
+def load_imported_layers(iface, task):
+    """Carga las capas espaciales del GPKG y reporta el resultado.
+
+    Compartido por `ImportDialog._report_success` y la auto-importación de la
+    red convertida desde OSM: ambos terminan en el hilo GUI con una tarea
+    `ImportScenarioTask` ya finalizada (``task.layers``/``task.result_msg``).
+    """
+    if not task.layers:
+        msg = task.result_msg or "Importación completada sin capas espaciales."
+        QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Warning)
+        iface.messageBar().pushWarning(LOG_TAG, msg)
+        return
+    added, missing = add_gpkg_layers(task.gpkg_path, task.layers)
+    if missing:
+        warning = f"Capas del GPKG no disponibles: {', '.join(missing)}."
+        QgsMessageLog.logMessage(warning, LOG_TAG, Qgis.Warning)
+        iface.messageBar().pushWarning(LOG_TAG, warning)
+    msg = task.result_msg
+    if added:
+        msg += f" Capas cargadas: {', '.join(added)}."
+    QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Success)
+    iface.messageBar().pushSuccess(LOG_TAG, msg)
+
+
 class ImportDialog(QDialog, FORM_CLASS):
     """Importa un escenario MATSim a GeoPackage en segundo plano.
 
@@ -308,21 +332,7 @@ class ImportDialog(QDialog, FORM_CLASS):
 
     def _report_success(self, task):
         """Carga las capas espaciales del GPKG y reporta el resultado."""
-        if not task.layers:
-            msg = task.result_msg or "Importación completada sin capas espaciales."
-            QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Warning)
-            self.iface.messageBar().pushWarning(LOG_TAG, msg)
-            return
-        added, missing = add_gpkg_layers(task.gpkg_path, task.layers)
-        if missing:
-            warning = f"Capas del GPKG no disponibles: {', '.join(missing)}."
-            QgsMessageLog.logMessage(warning, LOG_TAG, Qgis.Warning)
-            self.iface.messageBar().pushWarning(LOG_TAG, warning)
-        msg = task.result_msg
-        if added:
-            msg += f" Capas cargadas: {', '.join(added)}."
-        QgsMessageLog.logMessage(msg, LOG_TAG, Qgis.Success)
-        self.iface.messageBar().pushSuccess(LOG_TAG, msg)
+        load_imported_layers(self.iface, task)
 
     def shutdown(self):
         """Suelta la tarea en curso sin matar el hilo; el plugin se descarga."""
