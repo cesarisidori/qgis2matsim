@@ -222,17 +222,22 @@ class OsmDownloadTask(QgsTask):
     def _download_graph(self, ox, started):
         """Llama a la función de OSMnx de la fuente; ``None`` si falló."""
         try:
+            # ``simplify=False`` OBLIGATORIO en las tres fuentes:
+            # ``ox.save_graph_xml`` rechaza los grafos simplificados
+            # (``GraphSimplificationError: Graph must be unsimplified to
+            # save as OSM XML``). Guardar primero y «des-simplificar» después
+            # no sirve: la simplificación ya perdió la topología original.
             if self.source == SOURCE_PLACE:
                 return ox.graph_from_place(
-                    self.place, network_type=NETWORK_TYPE)
+                    self.place, network_type=NETWORK_TYPE, simplify=False)
             if self.source == SOURCE_POLYGON:
                 polygon = polygon_from_wkt(self.polygon_wkt)
                 return ox.graph_from_polygon(
-                    polygon, network_type=NETWORK_TYPE)
+                    polygon, network_type=NETWORK_TYPE, simplify=False)
             # OSMnx 2.x: (west, south, east, north) = (left, bottom, right,
             # top). El bbox llega ya normalizado y en EPSG:4326.
             return ox.graph_from_bbox(
-                bbox=self.bbox, network_type=NETWORK_TYPE)
+                bbox=self.bbox, network_type=NETWORK_TYPE, simplify=False)
         except Exception as exc:  # noqa: BLE001 - mensaje accionable
             self.finished_ok = False
             self.duration_s = round(time.monotonic() - started, 1)

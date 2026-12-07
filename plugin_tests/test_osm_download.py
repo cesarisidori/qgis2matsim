@@ -18,6 +18,7 @@ class FakeOsmnx(types.ModuleType):
         super().__init__("osmnx")
         self.write_xml = write_xml
         self.calls = []
+        self.graph_kwargs = []
         self.saved = []
         self.error = None
         self.io = None
@@ -26,18 +27,21 @@ class FakeOsmnx(types.ModuleType):
         if self.error is not None:
             raise self.error
 
-    def graph_from_place(self, place, network_type=None):
+    def graph_from_place(self, place, network_type=None, **kwargs):
         self.calls.append(("place", place, network_type))
+        self.graph_kwargs.append(("place", kwargs))
         self._maybe_raise()
         return {"nodes": [], "edges": [], "source": place}
 
-    def graph_from_polygon(self, polygon, network_type=None):
+    def graph_from_polygon(self, polygon, network_type=None, **kwargs):
         self.calls.append(("polygon", polygon, network_type))
+        self.graph_kwargs.append(("polygon", kwargs))
         self._maybe_raise()
         return {"nodes": [], "edges": [], "source": polygon}
 
-    def graph_from_bbox(self, bbox=None, network_type=None):
+    def graph_from_bbox(self, bbox=None, network_type=None, **kwargs):
         self.calls.append(("bbox", bbox, network_type))
+        self.graph_kwargs.append(("bbox", kwargs))
         self._maybe_raise()
         return {"nodes": [], "edges": [], "source": bbox}
 
@@ -76,6 +80,7 @@ def test_descarga_por_lugar_escribe_osm_path(qgis_app, tmp_path, monkeypatch):
         assert task.error_msg == ""
         assert fake.calls == [("place", "Rosario, Santa Fe",
                                osm_download.NETWORK_TYPE)]
+        assert fake.graph_kwargs == [("place", {"simplify": False})]
         assert fake.saved and fake.saved[0][1] == target
         import os
 
@@ -112,6 +117,7 @@ def test_descarga_por_poligono_usa_shapely_from_wkt(qgis_app, tmp_path,
         kind, polygon, network = fake.calls[0]
         assert (kind, polygon, network) == (
             "polygon", ("GEOM", wkt), osm_download.NETWORK_TYPE)
+        assert fake.graph_kwargs == [("polygon", {"simplify": False})]
     finally:
         task.deleteLater()
 
@@ -126,6 +132,7 @@ def test_descarga_por_bbox_respeta_orden_osmnx(qgis_app, tmp_path, monkeypatch):
         assert kind == "bbox"
         assert received == bbox
         assert network == osm_download.NETWORK_TYPE
+        assert fake.graph_kwargs == [("bbox", {"simplify": False})]
     finally:
         task.deleteLater()
 
