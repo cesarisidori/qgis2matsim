@@ -498,6 +498,50 @@ def test_matsimkit_version_vacia_sin_metadatos(monkeypatch):
     assert tl.matsimkit_version() == ""
 
 
+def test_osmnx_available_usa_find_spec_del_paquete(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tl.importlib, "invalidate_caches",
+                        lambda: calls.append("invalidate_caches"))
+    monkeypatch.setattr(tl.importlib.util, "find_spec",
+                        lambda name: calls.append(name) or object())
+
+    assert tl.osmnx_available() is True
+    assert calls == ["invalidate_caches", "osmnx"]
+
+
+def test_osmnx_available_ausente_y_find_spec_roto(monkeypatch):
+    monkeypatch.setattr(tl.importlib.util, "find_spec", lambda name: None)
+    assert tl.osmnx_available() is False
+
+    def _boom(name):
+        raise ValueError("módulo padre inexistente")
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", _boom)
+    assert tl.osmnx_available() is False
+
+
+def test_osmnx_version_y_estado(monkeypatch):
+    seen = []
+    monkeypatch.setattr(tl.importlib.metadata, "version",
+                        lambda name: seen.append(name) or "2.0.0")
+
+    assert tl.osmnx_version() == "2.0.0"
+    assert seen == ["osmnx"]
+    assert tl.osmnx_state(True, "2.0.0") == "Instalado (versión 2.0.0)"
+    assert tl.osmnx_state(True) == "Instalado"
+    assert tl.osmnx_state(False) == tl.OSMNX_NOT_INSTALLED
+
+
+def test_constantes_osmnx_documentan_la_descarga():
+    assert tl.OSMNX_PACKAGE == "osmnx"
+    assert "lugar" in tl.OSMNX_NOTE
+    assert "extensión del mapa" in tl.OSMNX_NOTE
+    assert "polígono" in tl.OSMNX_NOTE
+    assert "Python de QGIS" in tl.OSMNX_NOTE
+    assert "geopandas" in tl.OSMNX_NOTE and "shapely" in tl.OSMNX_NOTE
+    assert "descarga grande" in tl.OSMNX_NOTE
+
+
 def test_interpret_pip_result_matsimkit_timeout():
     ok, message = tl.interpret_pip_result(
         tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT, package_label="matsimkit",

@@ -13,9 +13,12 @@ con los escenarios de `examples/`. Tiempo estimado: 15-20 min.
 | MATSim | 2026.0 (release ZIP) | jar del motor |
 | matsimkit | ≥ 0.9.0 | núcleo Python del plugin (sin él no carga) |
 | SUMO (netconvert) | paquete pip `eclipse-sumo` (opcional) | convertir redes viales de OSM a `network.xml`; instalación con un clic desde el asistente |
+| OSMnx | paquete pip `osmnx` (opcional) | descargar la red vial directamente de OpenStreetMap por lugar, extensión del mapa o polígono; instalación con un clic desde el asistente |
 
 Las demás dependencias son opcionales: SUMO/netconvert solo para importar
-red desde OSM (la vía pt2matsim no lo necesita) y, recomendado en el Python
+red desde OSM (la vía pt2matsim no lo necesita), OSMnx solo para la descarga
+directa (arrastra geopandas/shapely/networkx: es una descarga grande; el
+plugin carga igual sin él) y, recomendado en el Python
 de QGIS, `pip install "matsimkit[fast]"`
 (lxml + zstandard + pyproj, escenarios comprimidos y proyecciones rápidas).
 
@@ -116,6 +119,20 @@ terminar»** viene **marcada por defecto** (la preferencia se guarda al pulsar
   abre el diálogo de importación precargado para que decidas.
 - **Desmarcada**: siempre se abre el diálogo de importación con la carpeta y el
   CRS ya elegidos.
+
+El grupo **«Descargar de OSM»** evita salir de QGIS cuando aún no tienes el
+`.osm`: con OSMnx instalado (asistente → «Instalar OSMnx»; es opcional y
+arrastra geopandas/shapely/networkx) eliges la fuente —**nombre de lugar**
+(p. ej. «Rosario, Santa Fe, Argentina»), **extensión del mapa** (lo visible en
+el lienzo, transformado a EPSG:4326) o **capa de polígono** (la unión de los
+features seleccionados o, sin selección, la capa completa)— y pulsas
+«Descargar y convertir». El `.osm.xml` se guarda en la carpeta de salida como
+`osm_descargado_<nombre>.osm.xml` (con sufijo `-2`, `-3`… si ya existe) y, al
+terminar, se lanza la misma conversión de «Convertir», incluida la
+auto-importación de la casilla. El log muestra las fases (importar OSMnx,
+descargar el grafo, guardar el XML) y los errores son accionables (sin
+conexión, Overpass sin responder, área demasiado grande, polígono inválido,
+OSMnx ausente). La descarga se puede cancelar con «Cancelar».
 
 ## 6. Problemas frecuentes
 

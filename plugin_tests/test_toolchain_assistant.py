@@ -25,6 +25,37 @@ MAIN = "org.matsim.core.controler.Controler"
 ENTRY = "org/matsim/core/controler/Controler.class"
 
 
+@pytest.fixture(autouse=True)
+def _osmnx_ausente_por_defecto(monkeypatch):
+    """Entorno hermético: sin OSMnx salvo que un test lo instale.
+
+    En máquinas con OSMnx en el Python de QGIS, los tests que construyen el
+    asistente directamente (sin el helper `_assistant`) verían la sección
+    «Instalado» y el botón deshabilitado según la máquina, no según el test.
+    """
+    import importlib
+
+    from qgis2matsim import toolchain_logic as tl
+
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == tl.OSMNX_PACKAGE:
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", find_spec)
+
+    real_version = importlib.metadata.version
+
+    def meta_version(name):
+        if name == tl.OSMNX_PACKAGE:
+            raise tl.importlib.metadata.PackageNotFoundError(name)
+        return real_version(name)
+
+    monkeypatch.setattr(tl.importlib.metadata, "version", meta_version)
+
+
 class FakeSettings:
     """Doble de `QgsSettings` con la misma firma `value(key, default, type=…)`."""
 
@@ -618,7 +649,9 @@ def test_osm_dialog_abre_asistente_y_sincroniza_el_jar(qgis_app, monkeypatch):
 
         dialog.toolCombo.setCurrentIndex(
             dialog.toolCombo.findData("netconvert"))
-        assert dialog.assistantButton.isEnabled() is False
+        # El asistente ya no depende de la herramienta: con netconvert es la
+        # puerta para instalar OSMnx (y el propio netconvert).
+        assert dialog.assistantButton.isEnabled() is True
     finally:
         dialog.deleteLater()
 
@@ -676,25 +709,55 @@ def _fake_matsimkit(monkeypatch, installed=False, version="0.9.0"):
     return state
 
 
+def _fake_osmnx(monkeypatch, installed=False, version="2.0.0"):
+    """Sustituye `find_spec`/`metadata.version` de OSMnx, sin pip real."""
+    from qgis2matsim import toolchain_logic as tl
+
+    base_find_spec = tl.importlib.util.find_spec
+    base_version = tl.importlib.metadata.version
+    state = {"installed": installed, "version": version}
+
+    def find_spec(name):
+        if name == tl.OSMNX_PACKAGE:
+            return object() if state["installed"] else None
+        return base_find_spec(name)
+
+    def meta_version(name):
+        if name == tl.OSMNX_PACKAGE:
+            if not state["installed"]:
+                raise tl.importlib.metadata.PackageNotFoundError(name)
+            return state["version"]
+        return base_version(name)
+
+    monkeypatch.setattr(tl.importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(tl.importlib.metadata, "version", meta_version)
+    return state
+
+
 def _assistant(monkeypatch, iface=None, installed=False, version="0.9.9",
-               matsimkit=False, matsimkit_version="0.9.0", netconvert=None):
+               matsimkit=False, matsimkit_version="0.9.0", netconvert=None,
+               osmnx=False, osmnx_version="2.0.0"):
     """Diálogo con QProcess falso y el estado de los paquetes controlado.
 
     La detección de netconvert también se sustituye (devuelve ``netconvert``
     o None) y queda en ``fake.netconvert["path"]`` para que los tests puedan
-    simular que el binario aparece tras el pip.
+    simular que el binario aparece tras el pip. El estado de OSMnx queda en
+    ``fake.osmnx`` para simular que el paquete aparece tras su pip.
     """
     from qgis2matsim import toolchain_assistant as ta
 
     state = _fake_simwrapper(monkeypatch, installed=installed, version=version)
     _fake_matsimkit(monkeypatch, installed=matsimkit,
                     version=matsimkit_version)
+    osmnx_state_ = _fake_osmnx(monkeypatch, installed=osmnx,
+                               version=osmnx_version)
     detection = {"path": netconvert}
     monkeypatch.setattr(
         ta, "find_netconvert",
         lambda netconvert_exe=None, env=None: detection.get("path"))
     fake = _install_fake_qprocess(monkeypatch, ta)
     fake.netconvert = detection
+    fake.osmnx = osmnx_state_
     dialog = ta.ToolchainAssistantDialog(iface, settings=FakeSettings())
     return ta, dialog, fake, state
 
@@ -1330,6 +1393,151 @@ def test_asistente_netconvert_sin_nucleo_avisa_y_deshabilita(
         assert dialog.netconvertInstallButton.isEnabled() is False
         assert dialog._netconvert_core_missing is True
         assert fake.instances == []
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+# ------------------------------------- OSMnx vía pip (descarga OSM, Hito 15)
+
+
+def test_asistente_seccion_osmnx_visible_con_nota(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, _fake, _state = _assistant(monkeypatch)
+    try:
+        assert dialog.osmnxNoteLabel.text() == tl.OSMNX_NOTE
+        assert "descarga grande" in dialog.osmnxNoteLabel.text()
+        assert tl.OSMNX_NOT_INSTALLED in dialog.osmnxLabel.text()
+        assert dialog.osmnxInstallButton.text() == "Instalar OSMnx"
+        assert dialog.osmnxInstallButton.isEnabled() is True
+        assert dialog.osmnxLog.isReadOnly() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_osmnx_instalado_muestra_version_y_deshabilita(
+        qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(
+        monkeypatch, osmnx=True, osmnx_version="2.1.0")
+    try:
+        assert dialog.osmnxLabel.text() == "Instalado (versión 2.1.0)"
+        assert dialog.osmnxInstallButton.isEnabled() is False
+
+        dialog._install_osmnx()  # no lanza un pip innecesario
+        assert fake.instances == []
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_instala_osmnx_con_el_pip_de_qgis(qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.osmnxInstallButton.click()
+        assert len(fake.instances) == 1
+        process = fake.instances[0]
+        assert process.program == tl.qgis_python_interpreter()
+        assert process.args == ["-m", "pip", "install", "osmnx"]
+        assert dialog.osmnxInstallButton.isEnabled() is False
+        assert "Ejecutando: " in dialog.osmnxLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+        assert dialog.matsimkitLog.toPlainText() == ""
+        assert dialog.netconvertLog.toPlainText() == ""
+
+        dialog._install_osmnx()  # doble disparo: no arranca otro pip
+        assert len(fake.instances) == 1
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_log_de_osmnx_va_a_su_panel(qgis_app, monkeypatch):
+    _ta, dialog, fake, _state = _assistant(monkeypatch)
+    try:
+        dialog.osmnxInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Collecting osmnx\n")
+
+        assert "Collecting osmnx" in dialog.osmnxLog.toPlainText()
+        assert dialog.simwrapperLog.toPlainText() == ""
+        assert dialog.matsimkitLog.toPlainText() == ""
+        assert dialog.netconvertLog.toPlainText() == ""
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_fallo_de_pip_de_osmnx_rehabilita_el_boton(
+        qgis_app, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.osmnxInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output(
+            "ERROR: No matching distribution found for osmnx\n")
+        process.finish(1, fake.NormalExit)
+
+        log = dialog.osmnxLog.toPlainText()
+        assert "La instalación de OSMnx falló" in log
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "OSMnx" in warnings[-1]
+        assert tl.OSMNX_NOT_INSTALLED in dialog.osmnxLabel.text()
+        assert dialog.osmnxInstallButton.isEnabled() is True
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_osmnx_pide_reiniciar_qgis(qgis_app,
+                                                      monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.osmnxInstallButton.click()
+        process = fake.instances[0]
+        fake.osmnx["installed"] = True
+        process.emit_output("Successfully installed osmnx-2.0.0\n")
+        process.finish(0, fake.NormalExit)
+
+        assert dialog.osmnxLabel.text() == "Instalado (versión 2.0.0)"
+        log = dialog.osmnxLog.toPlainText()
+        assert "OSMnx instalado" in log
+        assert "Reinicia QGIS" in log
+        successes = [message for kind, message in iface.bar.calls
+                     if kind == "success"]
+        assert successes and "Reinicia QGIS" in successes[-1]
+        assert dialog.osmnxInstallButton.isEnabled() is False
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_exito_de_osmnx_sin_ver_el_paquete_avisa(
+        qgis_app, monkeypatch):
+    iface = _Iface()
+    _ta, dialog, fake, _state = _assistant(monkeypatch, iface=iface)
+    try:
+        dialog.osmnxInstallButton.click()
+        process = fake.instances[0]
+        process.emit_output("Successfully installed osmnx-2.0.0\n")
+        process.finish(0, fake.NormalExit)
+
+        log = dialog.osmnxLog.toPlainText()
+        assert "no se pudo importar" in log
+        kinds = [kind for kind, _message in iface.bar.calls]
+        assert "success" not in kinds
+        warnings = [message for kind, message in iface.bar.calls
+                    if kind == "warning"]
+        assert warnings and "osmnx" in warnings[-1].lower()
+        assert dialog.osmnxInstallButton.isEnabled() is True
     finally:
         dialog.done(0)
         dialog.deleteLater()

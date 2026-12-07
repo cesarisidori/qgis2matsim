@@ -3,7 +3,8 @@
 Sin Qt ni PyQGIS a propósito: la verificación del JAR del motor, los textos de
 instalación, los patrones de los widgets de ruta, la persistencia y la
 detección/instalación de los paquetes pip (`matsimkit`, que el plugin exige en
-el arranque, y `simwrapper`) comparten sitio con `run_logic`/`runner`, pero se
+el arranque, y los opcionales `simwrapper`, `eclipse-sumo` y `osmnx`)
+comparten sitio con `run_logic`/`runner`, pero se
 pueden probar con pytest estándar.
 
 Dos niveles de verificación del JAR:
@@ -130,6 +131,21 @@ SIMWRAPPER_EXTERNAL_NOTE = (
 
 #: Estado cuando `find_spec` no encuentra el paquete.
 SIMWRAPPER_NOT_INSTALLED = "No está instalado en el Python de QGIS."
+
+#: Paquete pip opcional para descargar redes directamente de OpenStreetMap.
+OSMNX_PACKAGE = "osmnx"
+
+#: Aclaración OBLIGATORIA de la sección: qué permite y qué arrastra.
+OSMNX_NOTE = (
+    "Descarga la red vial de OpenStreetMap por nombre de lugar, extensión "
+    "del mapa o capa de polígono y la convierte con el flujo OSM existente. "
+    "Se instala en el Python de QGIS y arrastra geopandas/shapely/networkx: "
+    "es una descarga grande.")
+
+#: Estado cuando `find_spec` no encuentra el paquete.
+OSMNX_NOT_INSTALLED = (
+    "No está instalado en el Python de QGIS: la descarga directa de OSM no "
+    "está disponible hasta instalarlo.")
 
 #: Señales de un fallo de permisos de pip (se buscan en minúsculas).
 _PIP_PERMISSION_MARKERS = (
@@ -710,6 +726,21 @@ def simwrapper_state(available: bool, version: str = "") -> str:
     return package_state(available, version, SIMWRAPPER_NOT_INSTALLED)
 
 
+def osmnx_available() -> bool:
+    """True si el paquete `osmnx` es importable en este Python."""
+    return package_available(OSMNX_PACKAGE)
+
+
+def osmnx_version() -> str:
+    """Versión instalada de `osmnx` (``""`` si falta o es ilegible)."""
+    return package_version(OSMNX_PACKAGE)
+
+
+def osmnx_state(available: bool, version: str = "") -> str:
+    """Texto de estado de la sección OSMnx."""
+    return package_state(available, version, OSMNX_NOT_INSTALLED)
+
+
 def matsimkit_available() -> bool:
     """True si el núcleo `matsimkit` es importable en este Python."""
     return package_available(MATSIMKIT_PACKAGE)
@@ -802,6 +833,9 @@ __all__ = [
     "MATSIMKIT_PACKAGE",
     "NETCONVERT_CORE_MISSING",
     "NETCONVERT_NOT_FOUND",
+    "OSMNX_NOTE",
+    "OSMNX_NOT_INSTALLED",
+    "OSMNX_PACKAGE",
     "SIMWRAPPER_EXTERNAL_NOTE",
     "SIMWRAPPER_NOT_INSTALLED",
     "SIMWRAPPER_PACKAGE",
@@ -821,6 +855,9 @@ __all__ = [
     "matsimkit_version",
     "missing_eqasim_config_message",
     "norm_path",
+    "osmnx_available",
+    "osmnx_state",
+    "osmnx_version",
     "package_available",
     "package_state",
     "package_version",

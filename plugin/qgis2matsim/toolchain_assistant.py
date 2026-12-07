@@ -16,6 +16,11 @@ Una sola superficie para las dependencias externas del plugin:
   binarios incluidos). Tras instalarlo, `matsimkit.osm_import.find_netconvert`
   lo localiza y la ruta se guarda bajo `KEY_OSM_NETCONVERT`, la misma clave
   que usa «Importar red desde OSM…». Es un binario: no hace falta reiniciar.
+- **OSMnx (descarga de OSM)**: paquete pip `osmnx` OPCIONAL para descargar la
+  red directamente de OpenStreetMap desde «Importar red desde OSM…». El
+  plugin lo importa de forma perezosa dentro de la tarea, así que sin él
+  carga igual; tras instalarlo se recomienda reiniciar QGIS (o reabrir el
+  asistente). Arrastra geopandas/shapely/networkx: es una descarga grande.
 - **Eqasim**: lanzador genérico. AQUÍ solo se guardan la carpeta del
   repositorio y el comando editable (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`);
   «Generar Escenario con Eqasim…» los usa tal cual. El plugin no genera
@@ -62,11 +67,14 @@ from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
                               EXIT_TIMEOUT, JAR_FILTER, KEY_OSM_NETCONVERT,
                               MATSIMKIT_INSTALL_SPEC, MATSIMKIT_NOTE,
                               NETCONVERT_CORE_MISSING, NETCONVERT_NOT_FOUND,
+                              OSMNX_NOTE, OSMNX_PACKAGE,
                               SIMWRAPPER_EXTERNAL_NOTE,
                               SIMWRAPPER_PACKAGE, SUMO_NOTE, SUMO_PACKAGE,
                               file_storage_mode, interpret_pip_result,
                               matsimkit_available, matsimkit_state,
-                              matsimkit_version, pip_install_command,
+                              matsimkit_version, osmnx_available,
+                              osmnx_state, osmnx_version,
+                              pip_install_command,
                               save_eqasim_settings, save_pt2matsim_jar,
                               simwrapper_available, simwrapper_state,
                               simwrapper_version, stored_eqasim_command,
@@ -89,7 +97,7 @@ MATSIMKIT_MISSING_VERIFY = (
 
 #: Texto de estado del log de una sección pip (clave → etiqueta).
 PIP_SECTION_LABELS = {"simwrapper": "SimWrapper", "matsimkit": "matsimkit",
-                      "netconvert": "netconvert"}
+                      "netconvert": "netconvert", "osmnx": "OSMnx"}
 
 
 def _warn_pip_survivor(process, pid):
@@ -105,7 +113,8 @@ def _warn_pip_survivor(process, pid):
 
 
 class ToolchainAssistantDialog(QDialog):
-    """matsimkit + Motor MATSim + pt2matsim + netconvert + Eqasim + SimWrapper."""
+    """matsimkit + Motor MATSim + pt2matsim + netconvert + OSMnx + Eqasim +
+    SimWrapper."""
 
     #: pip puede tardar en una red lenta; 5 min sin bloquear la GUI.
     PIP_TIMEOUT_MS = 300000
@@ -138,6 +147,8 @@ class ToolchainAssistantDialog(QDialog):
         self._netconvert_path = ""
         #: True si la detección no pudo correr por faltar el núcleo matsimkit.
         self._netconvert_core_missing = False
+        #: OSMnx es opcional: solo habilita la descarga directa de OSM.
+        self._osmnx_installed = False
         self._pip_timer = QTimer(self)
         self._pip_timer.setSingleShot(True)
         self._pip_timer.timeout.connect(self._on_pip_timeout)
@@ -154,6 +165,7 @@ class ToolchainAssistantDialog(QDialog):
         self._refresh_simwrapper()
         self._refresh_matsimkit()
         self._refresh_netconvert()
+        self._refresh_osmnx()
 
     # ------------------------------------------------------------- UI
 
@@ -281,6 +293,39 @@ class ToolchainAssistantDialog(QDialog):
             "La salida de pip aparecerá aquí.")
         netconvert_layout.addWidget(self.netconvertLog)
         layout.addWidget(netconvert)
+
+        osmnx = QGroupBox("Descarga de OSM (OSMnx)")
+        osmnx_layout = QVBoxLayout(osmnx)
+        self.osmnxLabel = QLabel()
+        self.osmnxLabel.setObjectName("osmnxLabel")
+        self.osmnxLabel.setWordWrap(True)
+        self.osmnxLabel.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        osmnx_layout.addWidget(self.osmnxLabel)
+
+        self.osmnxNoteLabel = QLabel(OSMNX_NOTE)
+        self.osmnxNoteLabel.setObjectName("osmnxNoteLabel")
+        self.osmnxNoteLabel.setWordWrap(True)
+        osmnx_layout.addWidget(self.osmnxNoteLabel)
+
+        self.osmnxInstallButton = QPushButton("Instalar OSMnx")
+        self.osmnxInstallButton.setObjectName("osmnxInstallButton")
+        self.osmnxInstallButton.setToolTip(
+            "Instala el paquete `osmnx` con el pip del Python de QGIS. "
+            "Arrastra geopandas/shapely/networkx (descarga grande) y solo lo "
+            "necesita «Descargar y convertir» de «Importar red desde OSM…».")
+        self.osmnxInstallButton.clicked.connect(self._install_osmnx)
+        osmnx_layout.addWidget(self.osmnxInstallButton)
+
+        self.osmnxLog = QPlainTextEdit()
+        self.osmnxLog.setObjectName("osmnxLog")
+        self.osmnxLog.setReadOnly(True)
+        self.osmnxLog.setMaximumBlockCount(2000)
+        self.osmnxLog.setMinimumHeight(90)
+        self.osmnxLog.setPlaceholderText(
+            "La salida de pip aparecerá aquí.")
+        osmnx_layout.addWidget(self.osmnxLog)
+        layout.addWidget(osmnx)
 
         eqasim = QGroupBox("Eqasim")
         eqasim_layout = QVBoxLayout(eqasim)
@@ -510,6 +555,21 @@ class ToolchainAssistantDialog(QDialog):
         self._update_pip_buttons()
         return self._netconvert_found
 
+    def _refresh_osmnx(self):
+        """Relee el estado real de OSMnx; nunca deja escapar una excepción."""
+        try:
+            available = osmnx_available()
+            version = osmnx_version() if available else ""
+        except Exception as exc:  # noqa: BLE001 - nunca desde __init__/slot
+            QgsMessageLog.logMessage(
+                f"No se pudo leer el estado de OSMnx: {exc}",
+                LOG_TAG, Qgis.Warning)
+            available, version = False, ""
+        self._osmnx_installed = available
+        self.osmnxLabel.setText(osmnx_state(available, version))
+        self._update_pip_buttons()
+        return available
+
     def _update_pip_buttons(self):
         """Instalar solo si falta y no hay ya una instalación en vuelo."""
         busy = self._pip_process is not None
@@ -520,6 +580,8 @@ class ToolchainAssistantDialog(QDialog):
         self.netconvertInstallButton.setEnabled(
             not self._netconvert_found and not self._netconvert_core_missing
             and not busy)
+        self.osmnxInstallButton.setEnabled(
+            not self._osmnx_installed and not busy)
 
     def _section_label(self, section) -> str:
         return PIP_SECTION_LABELS.get(section, str(section))
@@ -529,6 +591,8 @@ class ToolchainAssistantDialog(QDialog):
             return MATSIMKIT_INSTALL_SPEC
         if section == "netconvert":
             return SUMO_PACKAGE
+        if section == "osmnx":
+            return OSMNX_PACKAGE
         return SIMWRAPPER_PACKAGE
 
     def _section_installed(self, section) -> bool:
@@ -536,17 +600,21 @@ class ToolchainAssistantDialog(QDialog):
             return self._matsimkit_installed
         if section == "netconvert":
             return self._netconvert_found
+        if section == "osmnx":
+            return self._osmnx_installed
         return self._simwrapper_installed
 
     def _section_log(self, section=None):
         active = section if section is not None else self._pip_section
         return (self.matsimkitLog if active == "matsimkit"
                 else self.netconvertLog if active == "netconvert"
+                else self.osmnxLog if active == "osmnx"
                 else self.simwrapperLog)
 
     def _section_state_label(self, section):
         return (self.matsimkitLabel if section == "matsimkit"
                 else self.netconvertLabel if section == "netconvert"
+                else self.osmnxLabel if section == "osmnx"
                 else self.simwrapperLabel)
 
     def _refresh_section(self, section) -> bool:
@@ -554,6 +622,8 @@ class ToolchainAssistantDialog(QDialog):
             return self._refresh_matsimkit()
         if section == "netconvert":
             return self._refresh_netconvert()
+        if section == "osmnx":
+            return self._refresh_osmnx()
         return self._refresh_simwrapper()
 
     def _install_simwrapper(self):
@@ -567,6 +637,10 @@ class ToolchainAssistantDialog(QDialog):
     def _install_netconvert(self):
         """Slot del botón: nunca deja escapar una excepción a Qt."""
         self._install_guarded("netconvert")
+
+    def _install_osmnx(self):
+        """Slot del botón: nunca deja escapar una excepción a Qt."""
+        self._install_guarded("osmnx")
 
     def _install_guarded(self, section):
         label = self._section_label(section)
@@ -691,12 +765,13 @@ class ToolchainAssistantDialog(QDialog):
             self._safe_release_pip()
 
     def _on_install_succeeded(self, section):
-        """Aviso final: matsimkit exige reiniciar QGIS, SimWrapper no.
-
-        netconvert es un BINARIO, no un import: no se pide reinicio. Se
-        re-detecta (las cachés ya se invalidaron) y se guarda la ruta bajo
-        `KEY_OSM_NETCONVERT`, la misma clave que usa «Importar red desde OSM…».
-        """
+        """Aviso final: matsimkit y OSMnx exigen reiniciar QGIS.
+        OSMnx se importa en caliente a veces, pero no se puede garantizar: el
+        aviso pide reiniciar (o reabrir el asistente) y el estado real se
+        releyó con `osmnx_available()` antes de llamar aquí. netconvert es un
+        BINARIO, no un import: no se pide reinicio. Se re-detecta (las cachés
+        ya se invalidaron) y se guarda la ruta bajo `KEY_OSM_NETCONVERT`, la
+        misma clave que usa «Importar red desde OSM…»."""
         if section == "matsimkit":
             notice = ("matsimkit instalado. Reinicia QGIS para que el plugin "
                       "lo cargue.")
@@ -713,6 +788,15 @@ class ToolchainAssistantDialog(QDialog):
                 KEY_OSM_NETCONVERT, self._netconvert_path)
             notice = ("netconvert instalado y configurado en «Importar red "
                       f"desde OSM…»: {self._netconvert_path}")
+            self._log_message(notice, section)
+            self._push_message("pushSuccess", notice)
+            return
+        if section == "osmnx":
+            if not self._osmnx_installed:
+                self._on_install_not_visible(section)
+                return
+            notice = ("OSMnx instalado. Reinicia QGIS (o vuelve a abrir el "
+                      "asistente) para usar la descarga de OSM.")
             self._log_message(notice, section)
             self._push_message("pushSuccess", notice)
             return

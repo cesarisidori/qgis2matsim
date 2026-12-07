@@ -18,18 +18,35 @@ from __future__ import annotations
 import os
 
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem,
-                       QgsFeedback, QgsMessageLog, QgsProject, QgsSettings)
+                       QgsCoordinateTransform, QgsDistanceArea,
+                       QgsFeatureRequest, QgsFeedback, QgsGeometry,
+                       QgsMessageLog, QgsProject, QgsSettings,
+                       QgsVectorLayer)
 from qgis.gui import QgsFileWidget, QgsProjectionSelectionWidget
+from qgis.PyQt.QtCore import QObject
 from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
-                                 QDialogButtonBox, QFormLayout, QLabel,
-                                 QPlainTextEdit, QProgressBar, QPushButton,
-                                 QVBoxLayout)
+                                 QDialogButtonBox, QFormLayout, QGroupBox,
+                                 QLabel, QLineEdit, QPlainTextEdit,
+                                 QProgressBar, QPushButton, QVBoxLayout,
+                                 QWidget)
 
 from .osm_actions import LOG_TAG, OsmConvertTask
+from .osm_download import (OsmDownloadTask, SOURCE_BBOX, SOURCE_PLACE,
+                           SOURCE_POLYGON)
+from .osm_download_logic import DOWNLOAD_PREFIX, slugify_source
+from .qt_compat import GEOMETRY_POLYGON, as_int
 from .run_logic import load_toolchain
 from .toolchain_logic import (JAR_FILTER, KEY_OSM_JAR, KEY_OSM_JAVA,
                               KEY_OSM_NETCONVERT, file_storage_mode,
                               save_pt2matsim_jar)
+
+#: Tipo de geometría que puede descargarse (polígono o multipolígono).
+#: Resuelto por `qt_compat` (regla 7: una sola fuente para enums Qt).
+POLYGON_GEOMETRY = GEOMETRY_POLYGON
+
+#: CRS de trabajo de OSMnx (lat/lon). Nunca se usa el CRS del proyecto para
+#: la descarga: la GUI transforma antes de guardar bbox/WKT.
+WGS84_AUTHID = "EPSG:4326"
 
 #: Claves QgsSettings del dominio OSM (mismo patrón que `runner.py`).
 #: `KEY_OSM_NETCONVERT` vive en `toolchain_logic`: la guarda el asistente tras
@@ -54,8 +71,37 @@ def _file_widget(mode, filter_text):
     return widget
 
 
+class _DownloadSlots(QObject):
+    """Receptor de las señales de `OsmDownloadTask` en el hilo GUI.
+
+    Los métodos usan los nombres que espera `dialogs._detach_task`
+    (``_on_task_completed/_on_task_terminated/_on_progress``): al cerrar el
+    diálogo o descargar el plugin se desconectan todos, no solo los tres
+    estándar de la conversión.
+    """
+
+    def __init__(self, dialog):
+        super().__init__()
+        self._dialog = dialog
+
+    def _on_task_completed(self):
+        self._dialog._on_download_finished()
+
+    def _on_task_terminated(self):
+        self._dialog._on_download_finished()
+
+    def _on_progress(self, value):
+        self._dialog._on_progress(value)
+
+
 class OsmImportDialog(QDialog):
     """Opciones + log + cancelación de la conversión OSM."""
+
+    #: Descarga en vuelo. Como `OsmImportActions.osm_auto_import_task`, se
+    #: libera con `dialogs._detach_task` al descargar el plugin (nunca se
+    #: destruye un `QgsTask` en ejecución). Sus señales viajan por
+    #: `_download_slots` (receptor con los nombres que `_detach_task` espera).
+    osm_download_task = None
 
     def __init__(self, iface, parent=None):
         super().__init__(parent)
@@ -66,14 +112,25 @@ class OsmImportDialog(QDialog):
         self._task = None
         self._feedback = None
         self._last_crs = ""
+        #: ``(west, south, east, north)`` en EPSG:4326 capturado del canvas.
+        self._download_bbox = None
+        #: WKT de (Multi)Polygon en EPSG:4326 capturado de la capa.
+        self._download_polygon_wkt = ""
+        self._download_polygon_label = ""
+        #: True si el cierre pidió cancelar la descarga en vuelo.
+        self._download_cancel_requested = False
+        self._download_slots = None
         #: ``(carpeta_de_escenario, crs)`` cuando la conversión terminó bien.
         self.import_target = None
         #: ``True`` si el usuario pidió importar la red al terminar. El mixin
         #: lee ``getattr(dialog, "auto_import", False)`` para no romper fakes.
         self.auto_import = False
         self._build_ui()
+        self._refresh_polygon_layers()
         self._restore_settings()
         self._connect_signals()
+        self._set_download_source_visibility()
+        self._refresh_download_info()
         self._refresh()
 
     # ------------------------------------------------------------- UI
@@ -159,6 +216,75 @@ class OsmImportDialog(QDialog):
         form.addRow("netconvert (SUMO)", self.netconvertWidget)
         layout.addLayout(form)
 
+        self.downloadGroup = QGroupBox("Descargar de OSM")
+        download_layout = QVBoxLayout(self.downloadGroup)
+        download_form = QFormLayout()
+        self._download_form = download_form
+        self.downloadSourceCombo = QComboBox()
+        self.downloadSourceCombo.setObjectName("downloadSourceCombo")
+        self.downloadSourceCombo.addItem("Por nombre de lugar", SOURCE_PLACE)
+        self.downloadSourceCombo.addItem("Por extensión del mapa", SOURCE_BBOX)
+        self.downloadSourceCombo.addItem("Por capa de polígono",
+                                         SOURCE_POLYGON)
+        self.downloadSourceCombo.setToolTip(
+            "OSMnx descarga la red vial de OpenStreetMap. Elige el área por "
+            "nombre de lugar, por la extensión actual del mapa o por el "
+            "polígono de una capa del proyecto (con su selección si hay).")
+        download_form.addRow("Fuente", self.downloadSourceCombo)
+
+        self.placeEdit = QLineEdit()
+        self.placeEdit.setObjectName("placeEdit")
+        self.placeEdit.setPlaceholderText("Rosario, Santa Fe, Argentina")
+        self.placeEdit.setToolTip(
+            "Nombre que entiende el geocodificador de OpenStreetMap "
+            "(Nominatim). Cuanto más específico, mejor: ciudad, provincia, "
+            "país.")
+        download_form.addRow("Lugar", self.placeEdit)
+
+        self.bboxRow = QWidget()
+        bbox_layout = QVBoxLayout(self.bboxRow)
+        bbox_layout.setContentsMargins(0, 0, 0, 0)
+        self.canvasExtentButton = QPushButton("Usar extensión del mapa")
+        self.canvasExtentButton.setObjectName("canvasExtentButton")
+        self.canvasExtentButton.setToolTip(
+            "Captura la extensión visible del lienzo y la convierte a "
+            "EPSG:4326 para la consulta a OSMnx.")
+        bbox_layout.addWidget(self.canvasExtentButton)
+        download_form.addRow("Extensión", self.bboxRow)
+
+        self.polygonRow = QWidget()
+        polygon_layout = QVBoxLayout(self.polygonRow)
+        polygon_layout.setContentsMargins(0, 0, 0, 0)
+        self.polygonLayerCombo = QComboBox()
+        self.polygonLayerCombo.setObjectName("polygonLayerCombo")
+        self.polygonLayerCombo.setToolTip(
+            "Capas de polígono del proyecto. La descarga usa la unión de los "
+            "features seleccionados o, si no hay selección, la capa completa.")
+        polygon_layout.addWidget(self.polygonLayerCombo)
+        self.useSelectionButton = QPushButton("Usar polígono seleccionado")
+        self.useSelectionButton.setObjectName("useSelectionButton")
+        self.useSelectionButton.setToolTip(
+            "Toma la selección de la capa elegida (o toda la capa si no hay "
+            "selección) y la convierte a EPSG:4326.")
+        polygon_layout.addWidget(self.useSelectionButton)
+        download_form.addRow("Polígono", self.polygonRow)
+        download_layout.addLayout(download_form)
+
+        self.downloadInfoLabel = QLabel()
+        self.downloadInfoLabel.setObjectName("downloadInfoLabel")
+        self.downloadInfoLabel.setWordWrap(True)
+        download_layout.addWidget(self.downloadInfoLabel)
+
+        self.downloadConvertButton = QPushButton("Descargar y convertir")
+        self.downloadConvertButton.setObjectName("downloadConvertButton")
+        self.downloadConvertButton.setToolTip(
+            "Descarga el área elegida con OSMnx a un .osm.xml dentro de la "
+            "carpeta de salida y, al terminar, lanza la misma conversión de "
+            "«Convertir» (con la auto-importación configurada). OSMnx se "
+            "instala desde «Configurar herramientas…».")
+        download_layout.addWidget(self.downloadConvertButton)
+        layout.addWidget(self.downloadGroup)
+
         self.statusLabel = QLabel()
         self.statusLabel.setObjectName("statusLabel")
         self.statusLabel.setWordWrap(True)
@@ -197,6 +323,13 @@ class OsmImportDialog(QDialog):
         self.jarWidget.fileChanged.connect(self._refresh)
         self.assistantButton.clicked.connect(self._open_toolchain_assistant)
         self.netconvertWidget.fileChanged.connect(self._refresh)
+        self.downloadSourceCombo.currentIndexChanged.connect(
+            self._on_download_source_changed)
+        self.polygonLayerCombo.currentIndexChanged.connect(
+            self._on_polygon_layer_changed)
+        self.canvasExtentButton.clicked.connect(self._capture_canvas_extent)
+        self.useSelectionButton.clicked.connect(self._use_polygon_selection)
+        self.downloadConvertButton.clicked.connect(self._download_and_convert)
 
     # ------------------------------------------------------- settings
 
@@ -296,6 +429,373 @@ class OsmImportDialog(QDialog):
                                  "osm2matsim"))
         self._refresh()
 
+    # ------------------------------------------------- descarga de OSM
+
+    def _download_source(self):
+        """Fuente activa del combo (``place``/``bbox``/``polygon``)."""
+        value = self.downloadSourceCombo.currentData()
+        return str(value or SOURCE_PLACE)
+
+    def _download_source_label(self):
+        return {SOURCE_PLACE: "por nombre de lugar",
+                SOURCE_BBOX: "por extensión del mapa",
+                SOURCE_POLYGON: "por capa de polígono"}.get(
+                    self._download_source(), "por nombre de lugar")
+
+    def _canvas(self):
+        """Lienzo del iface (``None`` en tests o sin ventana principal)."""
+        iface = self.iface
+        if iface is None:
+            return None
+        try:
+            return iface.mapCanvas()
+        except Exception:  # noqa: BLE001 - un fake incompleto no rompe la UI
+            return None
+
+    def _download_info(self, text):
+        self.downloadInfoLabel.setText(str(text or ""))
+        self.downloadInfoLabel.setVisible(bool(text))
+
+    def _set_download_source_visibility(self):
+        """Muestra solo los campos de la fuente activa (con su etiqueta)."""
+        source = self._download_source()
+        for widget, visible in ((self.placeEdit, source == SOURCE_PLACE),
+                                (self.bboxRow, source == SOURCE_BBOX),
+                                (self.polygonRow, source == SOURCE_POLYGON)):
+            widget.setVisible(visible)
+            label = self._download_form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+
+    def _on_download_source_changed(self, _index=None):
+        if self._download_source() == SOURCE_POLYGON:
+            self._refresh_polygon_layers()
+        self._set_download_source_visibility()
+        self._refresh_download_info()
+        self._update_download_controls()
+
+    def _on_polygon_layer_changed(self, _index=None):
+        """Cambiar de capa invalida el polígono capturado de la anterior.
+
+        Sin esto, la descarga usaría el WKT de la capa A con el nombre de
+        archivo de la capa B (y descargaría la zona equivocada).
+        """
+        self._download_polygon_wkt = ""
+        self._download_polygon_label = ""
+        self._refresh_download_info()
+
+    def _refresh_download_info(self):
+        source = self._download_source()
+        if source == SOURCE_BBOX and self._download_bbox:
+            self._download_info(self._bbox_summary(self._download_bbox))
+        elif source == SOURCE_POLYGON and self._download_polygon_wkt:
+            self._download_info(self._download_polygon_label)
+        else:
+            self._download_info("")
+
+    def _refresh_polygon_layers(self):
+        """Rellena el combo con las capas de polígono del proyecto."""
+        combo = self.polygonLayerCombo
+        previous = combo.currentData()
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            layers = list(QgsProject.instance().mapLayers().values())
+            for layer in layers:
+                if not isinstance(layer, QgsVectorLayer):
+                    continue
+                try:
+                    if layer.geometryType() != POLYGON_GEOMETRY:
+                        continue
+                except Exception:  # noqa: BLE001 - capa inválida
+                    continue
+                combo.addItem(layer.name(), layer.id())
+            if previous:
+                index = combo.findData(previous)
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+        finally:
+            combo.blockSignals(False)
+        self._update_download_controls()
+
+    def _selected_polygon_layer(self):
+        layer_id = self.polygonLayerCombo.currentData()
+        if not layer_id:
+            return None
+        layer = QgsProject.instance().mapLayer(str(layer_id))
+        return layer if isinstance(layer, QgsVectorLayer) else None
+
+    def _update_download_controls(self):
+        """Deshabilita todo el grupo mientras haya descarga o conversión."""
+        busy = self._task is not None or self.osm_download_task is not None
+        self.downloadGroup.setEnabled(not busy)
+        if busy:
+            return
+        self.canvasExtentButton.setEnabled(self._canvas() is not None)
+        has_layers = self.polygonLayerCombo.count() > 0
+        self.polygonLayerCombo.setEnabled(has_layers)
+        self.useSelectionButton.setEnabled(has_layers)
+        self.downloadConvertButton.setEnabled(True)
+
+    @staticmethod
+    def _bbox_summary(bbox):
+        west, south, east, north = bbox
+        return ("Extensión capturada: "
+                f"{west:.5f}, {south:.5f} → {east:.5f}, {north:.5f} "
+                f"({WGS84_AUTHID})")
+
+    def _transform_to_wgs84(self, geometry_or_extent, source_crs,
+                            bounding_box=False):
+        """Transforma al CRS de OSMnx en el HILO GUI (nunca en el worker).
+
+        Devuelve ``None`` si el CRS de origen no es válido o la transformación
+        falla: guardar geometría sin transformar como «EPSG:4326» descargaría
+        una zona equivocada.
+        """
+        dest = QgsCoordinateReferenceSystem(WGS84_AUTHID)
+        try:
+            same = (source_crs.isValid()
+                    and str(source_crs.authid()).upper()
+                    == WGS84_AUTHID)
+        except Exception:  # noqa: BLE001 - CRS sin authid legible
+            same = False
+        if same:
+            return geometry_or_extent
+        if not source_crs.isValid():
+            return None
+        transform = QgsCoordinateTransform(
+            source_crs, dest, QgsProject.instance())
+        if bounding_box:
+            # transformBoundingBox lanza QgsCsException ante un CRS roto.
+            return transform.transformBoundingBox(geometry_or_extent)
+        result = geometry_or_extent.transform(transform)
+        if as_int(result) != as_int(Qgis.GeometryOperationResult.Success):
+            return None
+        return geometry_or_extent
+
+    def _capture_canvas_extent(self):
+        """Captura el extent del lienzo y lo guarda en EPSG:4326."""
+        canvas = self._canvas()
+        if canvas is None:
+            message = "No hay lienzo de mapa disponible: no se puede capturar la extensión."
+            self._download_info(message)
+            self._report("warning", message)
+            return
+        try:
+            extent = canvas.extent()
+            if extent is None or extent.isNull():
+                raise ValueError("el lienzo no tiene una extensión válida.")
+            source_crs = canvas.mapSettings().destinationCrs()
+            extent = self._transform_to_wgs84(
+                extent, source_crs, bounding_box=True)
+            if extent is None:
+                raise ValueError(
+                    "el CRS del proyecto no se pudo transformar a "
+                    "EPSG:4326: revisa la proyección del lienzo.")
+            self._download_bbox = (float(extent.xMinimum()),
+                                   float(extent.yMinimum()),
+                                   float(extent.xMaximum()),
+                                   float(extent.yMaximum()))
+            self._download_info(self._bbox_summary(self._download_bbox))
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            message = (f"No se pudo capturar la extensión del mapa: {exc}")
+            self._download_info(message)
+            self._report("warning", message)
+
+    def _use_polygon_selection(self):
+        """Guarda el WKT (EPSG:4326) de la selección o de la capa completa."""
+        layer = self._selected_polygon_layer()
+        if layer is None:
+            message = ("Elige una capa de polígono del proyecto antes de "
+                       "capturar el área.")
+            self._download_info(message)
+            self._report("warning", message)
+            return
+        try:
+            selected = list(layer.selectedFeatureIds())
+            if selected:
+                fids = selected
+                note = f"selección de {len(fids)} feature(s)"
+                request = QgsFeatureRequest().setFilterFids(fids)
+            else:
+                fids = []
+                note = "sin selección: se usa la capa completa"
+                request = QgsFeatureRequest()
+            geometries = []
+            # Una sola pasada: feature.geometry() ya devuelve una copia.
+            for feature in layer.getFeatures(request):
+                geometry = feature.geometry()
+                if geometry is None or geometry.isEmpty():
+                    continue
+                geometries.append(geometry)
+            if not geometries:
+                raise ValueError("los features elegidos no tienen geometría.")
+            union = QgsGeometry.unaryUnion(geometries)
+            if union is None or union.isEmpty():
+                raise ValueError("la unión de las geometrías quedó vacía.")
+            layer_crs = layer.crs()
+            area_text = ""
+            if layer_crs.isValid():
+                try:
+                    measure = QgsDistanceArea()
+                    measure.setSourceCrs(
+                        layer_crs, QgsProject.instance().transformContext())
+                    measure.setEllipsoid("WGS84")
+                    area_km2 = measure.measureArea(union) / 1_000_000.0
+                    area_text = f", área ~{area_km2:.1f} km²"
+                except Exception:  # noqa: BLE001 - la etiqueta es informativa
+                    area_text = ""
+            union = self._transform_to_wgs84(union, layer_crs)
+            if union is None:
+                raise ValueError(
+                    "el CRS de la capa no se pudo transformar a EPSG:4326: "
+                    "revisa la proyección de la capa.")
+            self._download_polygon_wkt = union.asWkt()
+            self._download_polygon_label = (
+                f"Polígono capturado: {len(fids) or len(geometries)} "
+                f"feature(s) ({note}){area_text}.")
+            self._download_info(self._download_polygon_label)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            message = f"No se pudo capturar el polígono: {exc}"
+            self._download_info(message)
+            self._report("warning", message)
+
+    def _download_slug(self):
+        source = self._download_source()
+        if source == SOURCE_PLACE:
+            return slugify_source(self.placeEdit.text())
+        if source == SOURCE_BBOX:
+            return slugify_source("extension_mapa")
+        layer = self._selected_polygon_layer()
+        return slugify_source(layer.name() if layer is not None else "poligono")
+
+    def _download_target_path(self):
+        """``<salida>/osm_descargado_<slug>.osm.xml``, con sufijo si existe."""
+        folder = self.outWidget.filePath().strip()
+        base = f"{DOWNLOAD_PREFIX}{self._download_slug()}"
+        candidate = os.path.join(folder, base + ".osm.xml")
+        counter = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(folder, f"{base}-{counter}.osm.xml")
+            counter += 1
+        return candidate
+
+    def _validate_download(self, source):
+        if not self.outWidget.filePath().strip():
+            return ("Elige la carpeta de salida: el .osm.xml descargado se "
+                    "guarda allí.")
+        if source == SOURCE_PLACE and not self.placeEdit.text().strip():
+            return ("Escribe un nombre de lugar (p. ej. «Rosario, Santa Fe, "
+                    "Argentina»).")
+        if source == SOURCE_BBOX and not self._download_bbox:
+            return ("Captura primero la extensión del mapa con «Usar "
+                    "extensión del mapa».")
+        if source == SOURCE_POLYGON and not self._download_polygon_wkt:
+            return ("Elige una capa de polígono y pulsa «Usar polígono "
+                    "seleccionado».")
+        return ""
+
+    def _download_and_convert(self):
+        """Descarga con OSMnx y encadena la conversión existente."""
+        if self._task is not None or self.osm_download_task is not None:
+            return
+        source = self._download_source()
+        error = self._validate_download(source)
+        if error:
+            self._download_info(error)
+            self._show_status(error)
+            self._report("warning", error)
+            return
+        folder = self.outWidget.filePath().strip()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError as exc:
+            message = f"No se pudo crear la carpeta de salida: {exc}"
+            self._download_info(message)
+            self._show_status(message)
+            self._report("critical", message)
+            return
+        target = self._download_target_path()
+        try:
+            self._save_settings()
+            self._download_cancel_requested = False
+            self.logEdit.clear()
+            self.progressBar.setValue(0)
+            self.progressBar.setRange(0, 100)
+            self.progressBar.setVisible(True)
+            self._feedback = QgsFeedback()
+            task = OsmDownloadTask(
+                source,
+                place=self.placeEdit.text().strip(),
+                bbox=self._download_bbox,
+                polygon_wkt=self._download_polygon_wkt,
+                target_path=target,
+                feedback=self._feedback)
+            self.osm_download_task = task
+            self._download_slots = _DownloadSlots(self)
+            task.log_line.connect(self._append_log)
+            task.progressChanged.connect(self._download_slots._on_progress)
+            task.taskCompleted.connect(self._download_slots._on_task_completed)
+            task.taskTerminated.connect(
+                self._download_slots._on_task_terminated)
+            self._append_log(
+                f"Descargando de OSM ({self._download_source_label()}) → "
+                f"{target}")
+            self._refresh()
+            QgsApplication.taskManager().addTask(task)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            self.osm_download_task = None
+            self._feedback = None
+            self.progressBar.setVisible(False)
+            self._refresh()
+            self._report("critical",
+                         f"No se pudo iniciar la descarga de OSM: {exc}")
+
+    def _on_download_finished(self):
+        """Hilo GUI: entrega el XML al flujo de conversión o reporta el fallo."""
+        task, self.osm_download_task = self.osm_download_task, None
+        self._download_slots = None
+        if task is None:
+            return
+        self._feedback = None
+        self.progressBar.setVisible(False)
+        cancelled = self._download_cancel_requested
+        self._download_cancel_requested = False
+        path = str(getattr(task, "osm_path", "") or "").strip()
+        try:
+            if path and not cancelled:
+                self._append_log(f"Archivo descargado: {path}")
+                self._download_info(f"Archivo descargado: {path}")
+                self.osmWidget.setFilePath(path)
+                self._refresh()
+                # Mismo encadenado que «Convertir»: la tarea de conversión y
+                # la auto-importación no cambian. El log de la descarga se
+                # conserva (clear_log=False).
+                self._start(clear_log=False)
+                return
+            if cancelled:
+                # Cancelada antes de arrancar: no es un fallo.
+                message = "Descarga cancelada por el usuario."
+                self._append_log(message)
+                self._show_status(message)
+                self._report("info", message)
+                return
+            message = (str(getattr(task, "error_msg", "") or "").strip()
+                       or "La descarga de OSM falló.")
+            self._append_log(message)
+            self._show_status(message)
+            self._report("warning", message)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot
+            QgsMessageLog.logMessage(
+                f"Error al procesar la descarga de OSM: {exc}",
+                LOG_TAG, Qgis.Critical)
+        finally:
+            self._refresh()
+            if cancelled:
+                self.reject()
+
+    # ---------------------------------------------------- asistente
+
     def _open_toolchain_assistant(self):
         """Abre el asistente compartido y sincroniza el JAR al volver (Hito 7).
 
@@ -342,14 +842,18 @@ class OsmImportDialog(QDialog):
                                           check_pt2matsim, proj4_for_crs)
 
         running = self._task is not None
+        downloading = self.osm_download_task is not None
         pt = self._tool() == "pt2matsim"
         for widget in (self.osmWidget, self.toolCombo, self.outWidget,
                        self.crsWidget, self.autoImportCheck):
-            widget.setEnabled(not running)
-        for widget in (self.gtfsWidget, self.javaWidget, self.jarWidget,
-                       self.assistantButton):
+            widget.setEnabled(not running and not downloading)
+        for widget in (self.gtfsWidget, self.javaWidget, self.jarWidget):
             widget.setEnabled(not running and pt)
         self.netconvertWidget.setEnabled(not running and not pt)
+        # El asistente no depende de la herramienta: es la puerta de
+        # instalación de netconvert y de OSMnx (el mensaje «Instalar OSMnx»
+        # remite a él aunque la herramienta elegida sea netconvert).
+        self.assistantButton.setEnabled(not running and not downloading)
 
         errors = []
         osm = self.osmWidget.filePath().strip()
@@ -392,25 +896,29 @@ class OsmImportDialog(QDialog):
                 except OsmImportError as exc:
                     errors.append(str(exc))
 
-        if errors and not running:
+        if running:
+            self._show_status("Convirtiendo… puedes cancelar con el botón "
+                              "Cancelar.")
+        elif downloading:
+            self._show_status("Descargando de OSM… puedes cancelar con el "
+                              "botón Cancelar.")
+        elif errors:
             self._show_status("\n".join(errors))
-        elif not running:
+        else:
             target = ("netconvert" if not pt
                       else "pt2matsim" + (" + GTFS" if self.gtfsWidget.filePath().strip() else ""))
             self._show_status(f"Listo para convertir con {target}.")
-        else:
-            self._show_status("Convirtiendo… puedes cancelar con el botón "
-                              "Cancelar.")
 
         ok = self.buttonBox.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setEnabled(not running and not errors)
+        ok.setEnabled(not running and not downloading and not errors)
         cancel = self.buttonBox.button(QDialogButtonBox.StandardButton.Cancel)
         cancel.setEnabled(True)
+        self._update_download_controls()
 
     # ------------------------------------------------------- ejecución
 
-    def _start(self):
-        if self._task is not None:
+    def _start(self, clear_log=True):
+        if self._task is not None or self.osm_download_task is not None:
             return
         self._refresh()
         ok = self.buttonBox.button(QDialogButtonBox.StandardButton.Ok)
@@ -422,7 +930,10 @@ class OsmImportDialog(QDialog):
             self._last_crs = options.crs
             self.import_target = None
             self.auto_import = False
-            self.logEdit.clear()
+            if clear_log:
+                # La descarga directa conserva sus líneas: `_start` se llama
+                # justo después y el usuario debe ver qué se descargó.
+                self.logEdit.clear()
             self.progressBar.setValue(0)
             self.progressBar.setRange(0, 100)
             self.progressBar.setVisible(True)
@@ -512,7 +1023,23 @@ class OsmImportDialog(QDialog):
     # ---------------------------------------------------------- cierre
 
     def reject(self):
-        """Cancelar/cerrar durante la conversión pide la cancelación."""
+        """Cancelar/cerrar durante la conversión o la descarga pide cancelar."""
+        if self.osm_download_task is not None:
+            self._download_cancel_requested = True
+            if self._feedback is not None:
+                self._feedback.cancel()
+            self.osm_download_task.cancel()
+            if self.osm_download_task is None:
+                # `cancel()` de una tarea aún no arrancada emite
+                # `taskTerminated` de forma síncrona y ya se cerró el diálogo.
+                return
+            cancel = self.buttonBox.button(
+                QDialogButtonBox.StandardButton.Cancel)
+            cancel.setEnabled(False)
+            self._show_status("Cancelación solicitada: la descarga termina "
+                              "en cuanto responda el servidor y el diálogo "
+                              "se cerrará al acabar.")
+            return
         if self._task is not None:
             if self._feedback is not None:
                 self._feedback.cancel()
@@ -530,14 +1057,34 @@ class OsmImportDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event):
-        if self._task is not None:
+        if self._task is not None or self.osm_download_task is not None:
             self.reject()
-            event.ignore()
+            # `cancel()` de una tarea aún no arrancada emite la señal de fin de
+            # forma síncrona y `reject()` ya cerró el diálogo: en ese caso se
+            # acepta el cierre en vez de ignorarlo.
+            if self._task is None and self.osm_download_task is None:
+                super().closeEvent(event)
+            else:
+                event.ignore()
             return
         super().closeEvent(event)
 
     def shutdown(self):
-        """Suelta la tarea en curso sin matar el hilo (plugin descargado)."""
+        """Suelta las tareas en curso sin matar sus hilos (plugin descargado)."""
+        download, self.osm_download_task = self.osm_download_task, None
+        slots, self._download_slots = self._download_slots, None
+        if download is not None:
+            if self._feedback is not None:
+                self._feedback.cancel()
+            try:
+                from .dialogs import _detach_task
+
+                if slots is not None:
+                    _detach_task(slots, download)
+                else:
+                    download.cancel()
+            except Exception:  # noqa: BLE001 - unload nunca propaga
+                pass
         task, self._task = self._task, None
         if task is not None:
             try:

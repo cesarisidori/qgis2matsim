@@ -20,6 +20,7 @@ normalizarlo antes de pasarlo a la lógica pura (``toolchain_logic``), que
 trabaja con ``int``.
 """
 
+from qgis.core import Qgis
 from qgis.PyQt.QtCore import QProcess, Qt
 from qgis.PyQt.QtWidgets import QDialog
 
@@ -48,6 +49,10 @@ FAILED_TO_START = _enum(QProcess, "ProcessError", "FailedToStart")
 # -- QDialog ----------------------------------------------------------------
 ACCEPTED = _enum(QDialog, "DialogCode", "Accepted")
 REJECTED = _enum(QDialog, "DialogCode", "Rejected")
+
+# -- Qgis (enums propios de QGIS; el skill verifica que sigan planos en 4.0,
+#    pero la resolución va por _enum para no duplicar la regla) --------------
+GEOMETRY_POLYGON = _enum(Qgis, "GeometryType", "Polygon")
 
 # -- Qt ---------------------------------------------------------------------
 ALIGN_RIGHT = _enum(Qt, "AlignmentFlag", "AlignRight")
