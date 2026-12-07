@@ -919,8 +919,8 @@ class OsmImportDialog(QDialog):
                 errors.append(error)
             elif crs.isValid() and not crs.isGeographic() and crs.authid():
                 # netconvert necesita proj4 (`--proj`). Un EPSG que no está en
-                # `_KNOWN_PROJ4`/UTM y sin pyproj fallaría ya en el task: se
-                # detecta aquí, antes de habilitar «Convertir».
+                # `_KNOWN_PROJ4`/UTM y sin backend de CRS fallaría ya en el
+                # task: se detecta aquí, antes de habilitar «Convertir».
                 try:
                     proj4_for_crs(crs.authid())
                 except OsmImportError as exc:

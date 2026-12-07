@@ -183,9 +183,11 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         """Crea las acciones, el menú y los iconos de toolbar."""
         if self.actions:  # initGui idempotente: limpieza previa si falta unload
             self.unload()
-        # PROJ se inicializa aquí, en el hilo GUI, antes de que cualquier
-        # QgsTask (import/export/validación/ejecución) pueda usar pyproj desde
-        # un hilo secundario: ese primer uso concurrente era el access violation.
+        # El backend de CRS (osr: el PROJ del propio QGIS) se registra aquí,
+        # en el hilo GUI, antes de que cualquier QgsTask (import/export/
+        # validación/ejecución) use CRS desde un hilo secundario: importar
+        # pyproj pip en QGIS son dos PROJ en un proceso y terminaba en
+        # access violation.
         warning = warmup_pyproj()
         if warning:
             QgsMessageLog.logMessage(warning, "QGIS2MATSim", Qgis.Warning)
@@ -462,6 +464,15 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
             self.quick_adjust_dock = None
             self.iface.removeDockWidget(dock)
         self._deactivate_quick_adjust_tool()
+        # El plugin es el único inyector del backend osr: al descargar,
+        # matsimkit vuelve a su backend por defecto (pyproj en la CLI). Si
+        # alguien recarga el plugin, initGui() vuelve a registrar osr.
+        try:
+            from matsimkit.crs import set_backend
+
+            set_backend(None)
+        except Exception:  # noqa: BLE001 - unload nunca propaga
+            pass
 
     def _create_action(self, text, object_name, slot, icon_path=None,
                        checkable=False):

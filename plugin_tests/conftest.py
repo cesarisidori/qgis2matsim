@@ -52,6 +52,25 @@ def _qgis_prefix():
     return ""
 
 
+@pytest.fixture(autouse=True)
+def _reset_crs_backend():
+    """Restaura el backend de CRS de matsimkit antes y después de cada test.
+
+    `initGui()` registra el backend osr y varios tests instancian el plugin
+    directamente: sin el reset, el override global se fugaría al resto de la
+    corrida y los tests de pyproj (lock, concurrencia) dejarían de ejercitar
+    su camino según el orden.
+    """
+    try:
+        from matsimkit.crs import set_backend
+    except ImportError:
+        yield
+        return
+    set_backend(None)
+    yield
+    set_backend(None)
+
+
 @pytest.fixture(scope="session")
 def qgis_app():
     """`QgsApplication` headless compartida por todos los tests de QGIS."""

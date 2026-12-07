@@ -1037,7 +1037,8 @@ def test_asistente_instala_matsimkit_con_su_spec(qgis_app, monkeypatch):
         assert len(fake.instances) == 1
         process = fake.instances[0]
         assert process.program == tl.qgis_python_interpreter()
-        assert process.args == ["-m", "pip", "install", "matsimkit[fast]"]
+        assert process.args == ["-m", "pip", "install",
+                                "matsimkit>=0.2.1", "lxml", "zstandard"]
         assert dialog.matsimkitInstallButton.isEnabled() is False
         assert "Ejecutando: " in dialog.matsimkitLog.toPlainText()
         assert dialog.simwrapperLog.toPlainText() == ""
@@ -1106,7 +1107,9 @@ def test_asistente_exito_de_matsimkit_avisa_reiniciar(qgis_app, monkeypatch):
 
         assert dialog.matsimkitLabel.text() == "Instalado (versión 0.9.0)"
         log = dialog.matsimkitLog.toPlainText()
-        assert "matsimkit instalado. Reinicia QGIS" in log
+        assert "matsimkit instalado" in log
+        assert "sin pyproj" in log
+        assert "Reinicia QGIS" in log
         successes = [message for kind, message in iface.bar.calls
                      if kind == "success"]
         assert successes and "Reinicia QGIS" in successes[-1]
@@ -1171,7 +1174,7 @@ def test_asistente_timeout_de_matsimkit_cancela_y_avisa(qgis_app, monkeypatch):
         assert dialog._pip_timer.isActive() is False
         log = dialog.matsimkitLog.toPlainText()
         assert "Tiempo de espera agotado" in log
-        assert "pip install matsimkit[fast]" in log
+        assert "pip install matsimkit>=0.2.1 lxml zstandard" in log
         assert any(kind == "warning" for kind, _ in iface.bar.calls)
     finally:
         dialog.done(0)

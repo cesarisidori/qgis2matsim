@@ -7,20 +7,75 @@ QGIS y ``_PYPROJ_LOCK`` serializa las llamadas. Sin pyproj instalado (CI
 import importlib.util
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
 
 from matsimkit.crs import PyprojBackend
+from matsimkit import crs as crs_mod
 
 PLUGIN_IMPORT_LOGIC = (
     Path(__file__).resolve().parents[1] / "plugin" / "qgis2matsim" / "import_logic.py"
 )
 
 
+class _FakeBackend:
+    """Backend inyectable mínimo: registra llamadas y no toca PROJ."""
+
+    name = "fake"
+
+    def __init__(self):
+        self.calls = []
+
+    def transform(self, x, y, src, dst):
+        self.calls.append((x, y, src, dst))
+        return x + 1.0, y + 2.0
+
+    def epsg_of(self, crs):
+        return 4326
+
+    def to_wkt(self, crs):
+        return 'PROJCS["fake"]'
+
+
+def test_set_backend_inyecta_el_backend_y_transform_point_lo_usa():
+    fake = _FakeBackend()
+    crs_mod.set_backend(fake)
+    try:
+        assert crs_mod.get_backend() is fake
+        assert crs_mod.require_backend() is fake
+        assert crs_mod.transform_point(1.0, 2.0, "EPSG:4326", "EPSG:32720") == (
+            2.0, 4.0)
+        assert fake.calls == [(1.0, 2.0, "EPSG:4326", "EPSG:32720")]
+    finally:
+        crs_mod.set_backend(None)
+
+
+def test_set_backend_none_restaura_el_backend_por_defecto():
+    crs_mod.set_backend(_FakeBackend())
+    crs_mod.set_backend(None)
+    backend = crs_mod.get_backend()
+    if importlib.util.find_spec("pyproj") is None:
+        assert backend is None
+    else:
+        assert isinstance(backend, PyprojBackend)
+
+
 def _load_import_logic():
-    """Carga `plugin/qgis2matsim/import_logic.py` sin importar Qt."""
-    name = "qgis2matsim_import_logic_crs_tests"
+    """Carga `plugin/qgis2matsim/import_logic.py` sin importar Qt.
+
+    Se hace como submódulo de un paquete sintético para que su import
+    relativo de `crs_backend` funcione: cargado como módulo suelto, el
+    warm-up caería siempre a pyproj —justo lo que el backend osr evita
+    dentro de QGIS.
+    """
+    package = "qgis2matsim_crs_tests"
+    if package not in sys.modules:
+        pkg = types.ModuleType(package)
+        pkg.__path__ = [str(PLUGIN_IMPORT_LOGIC.parent)]
+        sys.modules[package] = pkg
+    name = package + ".import_logic"
     if name in sys.modules:
         return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, PLUGIN_IMPORT_LOGIC)
@@ -77,10 +132,18 @@ def test_epsg_of_concurrente_bajo_lock():
 
 def test_warmup_pyproj_inicializa_proj_en_el_hilo_caller():
     """El warm-up no lanza y una segunda llamada sigue funcionando."""
-    pytest.importorskip("pyproj", reason="requiere el extra fast (pyproj)")
+    if importlib.util.find_spec("osgeo") is None:
+        pytest.importorskip("pyproj", reason="requiere pyproj u osgeo")
     import_logic = _load_import_logic()
 
-    assert import_logic.warmup_pyproj() is None
-    assert import_logic.warmup_pyproj() is None
-    wkt = PyprojBackend().to_wkt(import_logic.WARMUP_CRS)
-    assert wkt.startswith("PROJCS") and "Lambert-93" in wkt
+    crs_mod.set_backend(None)
+    try:
+        assert import_logic.warmup_pyproj() is None
+        assert import_logic.warmup_pyproj() is None
+        backend = crs_mod.get_backend()
+        assert backend is not None
+        wkt = backend.to_wkt(import_logic.WARMUP_CRS)
+        assert wkt.startswith("PROJCS") and "Lambert-93" in wkt
+    finally:
+        # El warm-up puede registrar osr globalmente; no contaminar tests.
+        crs_mod.set_backend(None)

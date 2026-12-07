@@ -229,6 +229,33 @@ def test_proj4_para_crs_conocidos(tmp_path):
         oi.proj4_for_crs("EPSG:4326")
 
 
+def test_crs_exotico_usa_osr_y_no_importa_pyproj(monkeypatch):
+    """Con el backend osr registrado (QGIS), pyproj no se importa.
+
+    Regresión del doble PROJ: el diálogo OSM resuelve CRS fuera de las tablas
+    rápidas y antes importaba pyproj como último recurso.
+    """
+    pytest.importorskip("osgeo.osr", reason="requiere el backend osr (QGIS)")
+    from matsimkit import crs as crs_mod
+    from qgis2matsim.crs_backend import register_qgis_crs_backend
+
+    crs_mod.set_backend(None)
+    try:
+        assert register_qgis_crs_backend() == ""
+        # Si algo intentara `import pyproj`, fallaría (no es el backend).
+        monkeypatch.setitem(sys.modules, "pyproj", None)
+
+        # Fuera de _GEOGRAPHIC_EPSG/_KNOWN_PROJ4/UTM: decide osr.
+        assert oi.is_geographic_crs("EPSG:4230") is True
+        assert oi.is_geographic_crs("EPSG:27700") is False
+        assert oi.is_geographic_crs("ESPG:1") is None
+        assert oi.proj4_for_crs("EPSG:27700").startswith("+proj=tmerc")
+        with pytest.raises(oi.OsmImportError, match="geográfico"):
+            oi.proj4_for_crs("EPSG:4230")
+    finally:
+        crs_mod.set_backend(None)
+
+
 # ----------------------------------------------------------- detección
 
 

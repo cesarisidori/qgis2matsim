@@ -428,21 +428,29 @@ def test_interpret_pip_result_exito_pese_a_salida_ruidosa():
 # --------------------------------------------- matsimkit (arranque Hito 12)
 
 
-def test_matsimkit_paquete_y_spec_recomendada():
+def test_matsimkit_paquete_y_specs_sin_pyproj():
     assert tl.MATSIMKIT_PACKAGE == "matsimkit"
-    assert tl.MATSIMKIT_INSTALL_SPEC == "matsimkit[fast]"
+    # `>=0.2.1`: es la primera versión con `crs.set_backend` (el registro osr
+    # del plugin); una 0.2.0 instalada dejaría el fix del doble PROJ inerte.
+    assert tl.MATSIMKIT_INSTALL_SPECS == ("matsimkit>=0.2.1", "lxml",
+                                          "zstandard")
+    assert "pyproj" not in tl.MATSIMKIT_INSTALL_SPECS
+    assert tl.MATSIMKIT_INSTALL_TEXT == "matsimkit>=0.2.1 lxml zstandard"
 
 
-def test_nota_matsimkit_aclara_carga_y_reinicio():
+def test_nota_matsimkit_aclara_carga_reinicio_y_sin_pyproj():
     assert "no puede cargarse" in tl.MATSIMKIT_NOTE
     assert "REINICIA QGIS" in tl.MATSIMKIT_NOTE
+    assert "pyproj" in tl.MATSIMKIT_NOTE
+    assert "PROJ" in tl.MATSIMKIT_NOTE
 
 
 def test_pip_install_command_matsimkit_usa_el_pip_de_qgis(monkeypatch):
     monkeypatch.setattr(tl, "qgis_python_interpreter",
                         lambda: "C:/QGIS/python.exe")
-    assert tl.pip_install_command(tl.MATSIMKIT_INSTALL_SPEC) == [
-        "C:/QGIS/python.exe", "-m", "pip", "install", "matsimkit[fast]"]
+    assert tl.pip_install_command(tl.MATSIMKIT_INSTALL_SPECS) == [
+        "C:/QGIS/python.exe", "-m", "pip", "install",
+        "matsimkit>=0.2.1", "lxml", "zstandard"]
 
 
 def test_pip_install_command_sin_argumento_sigue_siendo_simwrapper():
@@ -545,9 +553,9 @@ def test_constantes_osmnx_documentan_la_descarga():
 def test_interpret_pip_result_matsimkit_timeout():
     ok, message = tl.interpret_pip_result(
         tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT, package_label="matsimkit",
-        manual_spec=tl.MATSIMKIT_INSTALL_SPEC)
+        manual_spec=tl.MATSIMKIT_INSTALL_TEXT)
     assert ok is False
-    assert "pip install matsimkit[fast]" in message
+    assert "pip install matsimkit>=0.2.1 lxml zstandard" in message
 
 
 def test_interpret_pip_result_timeout_sin_manual_spec_usa_el_label():
@@ -567,10 +575,10 @@ def test_interpret_pip_result_matsimkit_crash_menciona_el_paquete():
 def test_interpret_pip_result_matsimkit_permisos():
     ok, message = tl.interpret_pip_result(
         1, "ERROR: Permission denied", 0, package_label="matsimkit",
-        manual_spec=tl.MATSIMKIT_INSTALL_SPEC)
+        manual_spec=tl.MATSIMKIT_INSTALL_TEXT)
     assert ok is False
     assert "La instalación de matsimkit falló" in message
-    assert "--user matsimkit[fast]" in message
+    assert "--user matsimkit>=0.2.1 lxml zstandard" in message
 
 
 def test_interpret_pip_result_matsimkit_sin_red():

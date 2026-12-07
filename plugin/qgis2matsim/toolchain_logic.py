@@ -109,13 +109,20 @@ NETCONVERT_CORE_MISSING = (
     "versión anterior sin detección de netconvert). Instálalo arriba y "
     "vuelve a abrir el asistente.")
 
-#: Instalación recomendada por INSTALL.md (lxml + zstandard + pyproj).
-MATSIMKIT_INSTALL_SPEC = "matsimkit[fast]"
+#: Paquetes que instala el botón «Instalar matsimkit». NO incluye pyproj:
+#: QGIS ya trae PROJ (GDAL/osr) y un segundo PROJ en el proceso termina en
+#: ``access violation``; el plugin usa ese PROJ vía ``crs_backend``.
+MATSIMKIT_INSTALL_SPECS = ("matsimkit>=0.2.1", "lxml", "zstandard")
+
+#: Texto de esos paquetes para los mensajes de «ejecuta a mano».
+MATSIMKIT_INSTALL_TEXT = " ".join(MATSIMKIT_INSTALL_SPECS)
 
 #: Aclaración OBLIGATORIA de la sección: es la dependencia crítica del plugin.
 MATSIMKIT_NOTE = (
     "El plugin no puede cargarse sin este paquete: instálalo con el pip del "
-    "Python de QGIS y REINICIA QGIS para que el plugin lo vea.")
+    "Python de QGIS y REINICIA QGIS para que el plugin lo vea. Se instala "
+    "«matsimkit lxml zstandard»; NO instales pyproj en el Python de QGIS: ya "
+    "trae PROJ y un segundo PROJ provoca access violation.")
 
 #: Estado cuando `find_spec` no encuentra el paquete.
 MATSIMKIT_NOT_INSTALLED = (
@@ -664,13 +671,15 @@ def qgis_python_interpreter() -> str:
     return sys.executable
 
 
-def pip_install_command(spec: str = SIMWRAPPER_PACKAGE) -> list[str]:
+def pip_install_command(spec=SIMWRAPPER_PACKAGE) -> list[str]:
     """argv de la instalación: el pip del MISMO Python que ejecuta QGIS.
 
-    ``spec`` es el argumento de ``pip install`` (por defecto, el paquete
-    `simwrapper` del Hito 8; matsimkit pide su spec con extras).
+    ``spec`` es el argumento de ``pip install``: una cadena
+    (``simwrapper``/``osmnx``/``eclipse-sumo``) o una secuencia de paquetes
+    (``MATSIMKIT_INSTALL_SPECS``), que se pasan tal cual, uno por argumento.
     """
-    return [qgis_python_interpreter(), "-m", "pip", "install", str(spec)]
+    items = [str(spec)] if isinstance(spec, str) else [str(item) for item in spec]
+    return [qgis_python_interpreter(), "-m", "pip", "install", *items]
 
 
 def package_available(name) -> bool:
@@ -766,8 +775,8 @@ def interpret_pip_result(exit_code, output, exit_status,
     mensaje de éxito es genérico (quien lo llama decide el post-instalación).
     ``manual_spec`` es el spec pip que sugieren los mensajes «ejecuta a mano»
     (timeout y permisos): por defecto ``package_label`` en minúsculas; el
-    asistente pasa el spec real (``matsimkit[fast]``) para que el comando
-    copiado instale lo mismo que el botón.
+    asistente pasa el texto real (``matsimkit lxml zstandard``) para que el
+    comando copiado instale lo mismo que el botón.
 
     * timeout (``EXIT_TIMEOUT`` en cualquiera de los dos valores) → mensaje
       diferenciado: pip no falló, simplemente no terminó a tiempo.
@@ -827,7 +836,8 @@ __all__ = [
     "KEY_OSM_JAR",
     "KEY_OSM_JAVA",
     "KEY_OSM_NETCONVERT",
-    "MATSIMKIT_INSTALL_SPEC",
+    "MATSIMKIT_INSTALL_SPECS",
+    "MATSIMKIT_INSTALL_TEXT",
     "MATSIMKIT_NOTE",
     "MATSIMKIT_NOT_INSTALLED",
     "MATSIMKIT_PACKAGE",

@@ -180,7 +180,7 @@ def _epsg_from_wkt(value: str) -> int | None:
 
 
 def _wkt_from_backend(authid: str) -> str | None:
-    """WKT1 del CRS si pyproj está disponible; ``None`` sin backend o fallo."""
+    """WKT1 del CRS vía el backend configurado (osr en QGIS, pyproj en CLI)."""
     try:
         from .crs import get_backend
 

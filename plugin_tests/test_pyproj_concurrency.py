@@ -127,10 +127,17 @@ def test_pyproj_concurrente_worker_vs_hilo_principal(mini_scenario):
 
 
 def test_warmup_pyproj_bajo_qgis_es_idempotente():
-    """Tras el warm-up (como initGui) PROJ responde y la 2ª llamada no falla."""
+    """Tras el warm-up (como initGui) queda registrado ``osr`` y la 2ª no falla."""
+    from matsimkit import crs as crs_mod
     from qgis2matsim.import_logic import WARMUP_CRS, warmup_pyproj
 
-    assert warmup_pyproj() is None
-    assert warmup_pyproj() is None
-    wkt = PyprojBackend().to_wkt(WARMUP_CRS)
-    assert wkt.startswith("PROJCS") and "Lambert-93" in wkt
+    crs_mod.set_backend(None)
+    try:
+        assert warmup_pyproj() is None
+        assert warmup_pyproj() is None
+        assert crs_mod.get_backend().name == "osr"
+        wkt = PyprojBackend().to_wkt(WARMUP_CRS)
+        assert wkt.startswith("PROJCS") and "Lambert-93" in wkt
+    finally:
+        # El override es global: no contaminar los tests de pyproj.
+        crs_mod.set_backend(None)

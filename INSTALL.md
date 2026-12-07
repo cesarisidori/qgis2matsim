@@ -19,8 +19,14 @@ Las demás dependencias son opcionales: SUMO/netconvert solo para importar
 red desde OSM (la vía pt2matsim no lo necesita), OSMnx solo para la descarga
 directa (arrastra geopandas/shapely/networkx: es una descarga grande; el
 plugin carga igual sin él) y, recomendado en el Python
-de QGIS, `pip install "matsimkit[fast]"`
-(lxml + zstandard + pyproj, escenarios comprimidos y proyecciones rápidas).
+de QGIS, `pip install matsimkit lxml zstandard`
+(lxml + zstandard, escenarios comprimidos y más rápido).
+
+> **No instales pyproj en el Python de QGIS.** QGIS ya trae su propio PROJ
+> (el de GDAL/osr) y el plugin lo usa directamente. Un `pip install pyproj`
+> (por ejemplo con `matsimkit[fast]`) añade un segundo runtime PROJ al mismo
+> proceso y el primer uso de CRS puede terminar en
+> `Windows fatal exception: access violation`.
 
 ## 1. Java
 
@@ -62,14 +68,16 @@ python3 -m pip install matsimkit
 > Si no hay paquete en PyPI para tu plataforma, pide el sdist/wheel interno
 > o instala `pip install -e <ruta-del-src-de-matsimkit>`.
 
-Opcional (recomendado): `pip install "matsimkit[fast]"` en el mismo
-intérprete.
+Opcional (recomendado): `pip install matsimkit lxml zstandard` en el mismo
+intérprete. Sin pyproj: QGIS ya trae PROJ y un segundo PROJ en el proceso
+provoca `access violation`.
 
 **Sin consola:** si el plugin ya está instalado pero falta `matsimkit`, QGIS
 lo carga en modo reducido con el menú **&QGIS2MATSim → Instalar matsimkit…**
 (la barra de mensajes avisa). También puedes abrir **Simulación → Configurar
 herramientas…** y, en la sección «matsimkit (núcleo Python)», pulsar
-**Instalar matsimkit**: ejecuta `python -m pip install "matsimkit[fast]"` con
+**Instalar matsimkit**: ejecuta
+`python -m pip install matsimkit lxml zstandard` con
 el pip del Python de QGIS y muestra la salida en vivo. Al terminar hay que
 **reiniciar QGIS** para que el plugin cargue completo.
 

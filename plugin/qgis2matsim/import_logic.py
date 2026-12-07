@@ -22,9 +22,10 @@ _QGIS_PYTHON = "python-qgis.bat" if sys.platform == "win32" else "python3"
 # Mensaje de dependencia ausente: accionable, con el intérprete correcto.
 MISSING_DEPENDENCY_MSG = (
     "No se pudo importar matsimkit en el Python de QGIS. "
-    f"Instálalo con: {_QGIS_PYTHON} -m pip install \"matsimkit[fast]\" "
-    "(o, si el plugin cargó en modo reducido, con el botón "
-    "«Instalar matsimkit…»); después reinicia QGIS."
+    f"Instálalo con: {_QGIS_PYTHON} -m pip install matsimkit lxml zstandard "
+    "(sin pyproj: QGIS ya trae PROJ y un segundo PROJ provoca access "
+    "violation); o, si el plugin cargó en modo reducido, con el botón "
+    "«Instalar matsimkit…». Después reinicia QGIS."
 )
 
 #: CRS de la llamada trivial del warm-up (Lambert-93, el de los escenarios FR).
@@ -265,33 +266,69 @@ def gpkg_row_counts(gpkg_path) -> dict[str, int]:
 
 
 def warmup_pyproj() -> str | None:
-    """Inicializa PROJ/pyproj en el hilo que llama (debe ser el hilo GUI).
+    """Inicializa el backend de CRS en el hilo que llama (debe ser el GUI).
 
-    PROJ no es thread-safe en QGIS: el contexto y la carga perezosa de
-    ``proj.db`` se inicializan en el primer uso, y si ese primer uso ocurre a
-    la vez en el hilo de un ``QgsTask`` y en la GUI se produce un
-    ``access violation`` dentro de pyproj. Llamar a esta función desde
-    ``initGui()`` deja PROJ inicializado en el hilo principal antes de que
-    cualquier task (import/export/validación/ejecución) pueda ejecutar la
-    regla CRS-002; el lock ``matsimkit.crs._PYPROJ_LOCK`` serializa después
-    las llamadas que llegan desde otros hilos.
+    Primero registra el backend ``osr`` del PROJ que QGIS YA tiene cargado
+    (``register_qgis_crs_backend``): así el warm-up no importa pyproj —dos
+    runtimes PROJ en el mismo proceso terminan en ``access violation``— y la
+    llamada de calentamiento construye un CRS real con el PROJ de QGIS.
+    Solo si el registro falla (osgeo ausente, p. ej. fuera de QGIS) se hace
+    el warm-up de pyproj de siempre.
+
+    El warm-up mantiene el motivo original: PROJ no es thread-safe en QGIS y
+    el primer uso (contexto PROJ, carga perezosa de ``proj.db``) debe ocurrir
+    en el hilo principal antes de que cualquier task (import/export/
+    validación/ejecución) ejecute la regla CRS-002. Después, el lock del
+    backend serializa las llamadas de otros hilos.
 
     ``epsg_of("EPSG:2154")`` no sirve para el warm-up: resuelve los códigos
-    EPSG directos con ``parse_epsg`` y nunca toca pyproj. Por eso se fuerza
-    una construcción real de ``CRS`` con ``to_wkt``.
-
-    No se toca ``pyproj.datadir.set_data_dir()``: el PROJ de QGIS ya tiene su
-    propio data dir y cambiarlo globalmente puede romper las transformaciones
-    del resto de QGIS. Si pyproj no encuentra ``proj.db``, el fallo se
-    reporta como aviso y el plugin sigue cargando.
+    EPSG directos con ``parse_epsg`` y no toca el motor de CRS. Por eso se
+    fuerza una construcción real con ``to_wkt``.
 
     Returns:
-        ``None`` si pyproj está inicializado y sin conflicto, o no está
-        disponible (el plugin funciona sin él); un mensaje de aviso si la
-        inicialización falló o si pyproj mezcla versiones de PROJ (la causa
-        típica del ``access violation``: pip reemplazó el PROJ data/runtime
-        contra el que pyproj fue compilado).
+        ``None`` si el backend quedó inicializado sin conflicto, o no hay
+        backend disponible (el plugin funciona sin CRS); un mensaje de aviso
+        si la inicialización falló. En la caída a pyproj, también avisa si
+        pyproj mezcla versiones de PROJ (la causa típica del
+        ``access violation``: pip reemplazó el PROJ contra el que pyproj fue
+        compilado).
     """
+    try:
+        from .crs_backend import register_qgis_crs_backend
+    except ImportError:
+        # Módulo cargado fuera del paquete (p. ej. tests que lo importan por
+        # ruta): sin backend osr registrable, se usa el warm-up de pyproj.
+        return _warmup_pyproj_fallback()
+
+    notice = register_qgis_crs_backend()
+    if notice == "":
+        try:
+            from matsimkit.crs import require_backend
+
+            require_backend().to_wkt(WARMUP_CRS)
+        except Exception as exc:  # noqa: BLE001 - nunca impide cargar el plugin
+            return (f"El backend de CRS de QGIS no se pudo inicializar en el "
+                    f"hilo principal ({type(exc).__name__}: {exc}); las reglas "
+                    "de CRS pueden fallar.")
+        return None
+    # El registro falló: caer a pyproj PERO sin perder el aviso de por qué
+    # (se registra en el log; devolverlo rompería el contrato del warm-up
+    # fuera de QGIS, donde no hay osgeo y el fallback pyproj es normal).
+    fallback = _warmup_pyproj_fallback()
+    if fallback is not None:
+        return fallback
+    if notice:
+        try:
+            from qgis.core import Qgis, QgsMessageLog
+
+            QgsMessageLog.logMessage(notice, "QGIS2MATSim", Qgis.Warning)
+        except Exception:  # noqa: BLE001 - el aviso nunca rompe el arranque
+            pass
+    return None
+
+
+def _warmup_pyproj_fallback() -> str | None:
+    """Warm-up de pyproj para cuando osgeo/osr no está disponible."""
     try:
         from matsimkit.crs import get_backend
     except ImportError:
@@ -304,7 +341,15 @@ def warmup_pyproj() -> str | None:
     except Exception as exc:  # noqa: BLE001 - nunca debe impedir cargar el plugin
         return (f"pyproj no se pudo inicializar en el hilo principal "
                 f"({type(exc).__name__}: {exc}); las reglas de CRS pueden fallar.")
-    return _proj_version_warning()
+    # El aviso de mezcla de PROJ solo aplica al backend pyproj: otro backend
+    # inyectado (osr) no compara versiones de pip contra GDAL.
+    name = getattr(backend, "name", "")
+    if name != "pyproj":
+        return None
+    try:
+        return _proj_version_warning()
+    except Exception:  # noqa: BLE001 - el aviso no puede tumbar initGui
+        return None
 
 
 def _proj_version_warning() -> str | None:
@@ -374,6 +419,29 @@ def validate_gpkg_target(gpkg_path, overwrite=False):
     return None
 
 
+def _ensure_crs_backend() -> None:
+    """Registra el backend osr si aún no está (idempotente y barato).
+
+    No se decide consultando ``get_backend()``: sin override esa llamada
+    construiría ``PyprojBackend`` e importaría pyproj —justo el doble PROJ que
+    este registro evita—. Volver a registrar solo reemplaza el backend por uno
+    nuevo; no crea ``SpatialReference`` hasta la primera transformación.
+    """
+    try:
+        from .crs_backend import register_qgis_crs_backend
+
+        notice = register_qgis_crs_backend()
+    except Exception as exc:  # noqa: BLE001 - el import sigue funcionando sin CRS
+        notice = f"Error al registrar el backend de CRS de QGIS: {exc}"
+    if notice:
+        try:
+            from qgis.core import Qgis, QgsMessageLog
+
+            QgsMessageLog.logMessage(notice, "QGIS2MATSim", Qgis.Warning)
+        except Exception:  # noqa: BLE001 - el aviso nunca rompe la importación
+            pass
+
+
 def _notify(progress, value: int) -> None:
     if progress is not None:
         progress(value)
@@ -427,6 +495,10 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None,
         from matsimkit.session import ExportBlocked
     except ImportError as exc:
         return False, f"{MISSING_DEPENDENCY_MSG} ({exc})", ()
+
+    # Antes de que Scenario.load toque un CRS: el PROJ de QGIS (osr), nunca
+    # un pyproj pip instalado (dos PROJ en el proceso → access violation).
+    _ensure_crs_backend()
 
     def _report_error() -> None:
         """Entrega el traceback completo del `except` en curso al log."""

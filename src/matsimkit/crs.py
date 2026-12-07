@@ -1,7 +1,9 @@
 """Interfaz de CRS/transformación desacoplada de pyproj (K4).
 
-El core define `CrsBackend`; CLI usa el backend pyproj (opcional) y el
-qgis_adapter (F2) inyectará QgsCoordinateTransform. Sin backend disponible,
+El core define `CrsBackend`; la CLI usa el backend pyproj (opcional) y el
+plugin de QGIS inyecta el suyo con `set_backend` (osr/GDAL, el PROJ que el
+proceso ya tiene cargado: importar pyproj dentro de QGIS carga un segundo PROJ
+y puede tumbar el proceso). Sin backend disponible,
 `get_backend()` devuelve None y las operaciones que requieren CRS fallan con
 mensaje claro; `doctor` reporta el estado.
 
@@ -49,8 +51,9 @@ class CrsError(RuntimeError):
 
 class NoCrsBackendError(CrsError):
     MSG = (
-        "No hay backend de CRS disponible: instala pyproj (matsimkit[fast]) o usa "
-        "el adaptador de QGIS (F2) para inyectar QgsCoordinateTransform."
+        "No hay backend de CRS disponible: dentro de QGIS el plugin registra "
+        "el backend osr; en la CLI instala pyproj (opcional) — nunca con pip "
+        "en el Python de QGIS (doble PROJ)."
     )
 
     def __init__(self) -> None:
@@ -111,8 +114,27 @@ class PyprojBackend:
             return self._pyproj.CRS(crs).to_wkt(version="WKT1_GDAL")
 
 
+#: Backend inyectado por el anfitrión (el plugin de QGIS registra ``osr`` y
+#: evita importar pyproj: dos runtime PROJ en el proceso → access violation).
+_OVERRIDE: CrsBackend | None = None
+
+
+def set_backend(backend: CrsBackend | None) -> None:
+    """Registra el backend que deben usar `get_backend`/`transform_point`.
+
+    Pensado para que un anfitrión con un PROJ ya cargado (el plugin de QGIS
+    inyecta ``osr``/GDAL) evite el doble PROJ que provoca el crasheo descrito
+    en el docstring del módulo. ``None`` restaura el comportamiento por
+    defecto (pyproj si está instalado).
+    """
+    global _OVERRIDE
+    _OVERRIDE = backend
+
+
 def get_backend() -> CrsBackend | None:
-    """Backend preferente: pyproj si está. None → sin CRS disponible (K4)."""
+    """Backend del anfitrión si lo inyectó; si no, pyproj. None → sin CRS."""
+    if _OVERRIDE is not None:
+        return _OVERRIDE
     try:
         return PyprojBackend()
     except ImportError:

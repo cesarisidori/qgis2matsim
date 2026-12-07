@@ -70,6 +70,7 @@ REQUIRED_FILES = (
     "mainPlugin.py",
     "dialogs.py",
     "import_logic.py",
+    "crs_backend.py",
     "export_logic.py",
     "validate_logic.py",
     "run_logic.py",

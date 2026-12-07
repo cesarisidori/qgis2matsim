@@ -275,10 +275,19 @@ def test_transformer_cacheado_por_hilo_y_reutilizado():
 
 
 def test_warmup_avisa_de_pyproj_que_mezcla_versiones(monkeypatch):
-    """`warmup_pyproj` devuelve el aviso de mezcla (lo loguea initGui)."""
+    """`warmup_pyproj` devuelve el aviso de mezcla (lo loguea initGui).
+
+    Con osr disponible el warm-up ya no toca pyproj, así que el test fuerza la
+    caída al backend pyproj (registro osr fallido), que es donde vive el aviso.
+    """
     import pyproj
 
+    from qgis2matsim import crs_backend
     from qgis2matsim.import_logic import warmup_pyproj
+
+    monkeypatch.setattr(crs_backend, "register_qgis_crs_backend",
+                        lambda: "osgeo/osr no disponible en el test")
+    crs_mod.set_backend(None)
 
     # El aviso compara ambos lados del desalineo. pyproj 3.6.1 (Debian) no
     # expone `__proj_compiled_version__`, así que falsear solo la instalada

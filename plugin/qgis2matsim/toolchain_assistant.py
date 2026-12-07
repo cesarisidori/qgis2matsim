@@ -68,7 +68,7 @@ from .qt_compat import (FAILED_TO_START, FRAME_NOFRAME, MAX_DIALOG_HEIGHT,
 from .run_logic import load_toolchain
 from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
                               EXIT_TIMEOUT, JAR_FILTER, KEY_OSM_NETCONVERT,
-                              MATSIMKIT_INSTALL_SPEC, MATSIMKIT_NOTE,
+                              MATSIMKIT_INSTALL_SPECS, MATSIMKIT_NOTE,
                               NETCONVERT_CORE_MISSING, NETCONVERT_NOT_FOUND,
                               OSMNX_NOTE, OSMNX_PACKAGE,
                               SIMWRAPPER_EXTERNAL_NOTE,
@@ -214,7 +214,8 @@ class ToolchainAssistantDialog(QDialog):
         self.matsimkitInstallButton = QPushButton("Instalar matsimkit")
         self.matsimkitInstallButton.setObjectName("matsimkitInstallButton")
         self.matsimkitInstallButton.setToolTip(
-            "Instala `matsimkit[fast]` con el pip del Python de QGIS. Es la "
+            "Instala «matsimkit lxml zstandard» con el pip del Python de "
+            "QGIS (sin pyproj: QGIS ya trae PROJ). Es la "
             "dependencia crítica del plugin: sin ella QGIS2MATSim solo muestra "
             "el menú de instalación. Reinicia QGIS al terminar.")
         self.matsimkitInstallButton.clicked.connect(self._install_matsimkit)
@@ -615,14 +616,19 @@ class ToolchainAssistantDialog(QDialog):
     def _section_label(self, section) -> str:
         return PIP_SECTION_LABELS.get(section, str(section))
 
-    def _section_spec(self, section) -> str:
+    def _section_spec(self, section):
         if section == "matsimkit":
-            return MATSIMKIT_INSTALL_SPEC
+            return MATSIMKIT_INSTALL_SPECS
         if section == "netconvert":
             return SUMO_PACKAGE
         if section == "osmnx":
             return OSMNX_PACKAGE
         return SIMWRAPPER_PACKAGE
+
+    def _section_manual_spec(self, section) -> str:
+        """Texto del pip para los mensajes; una tupla de paquetes se une."""
+        spec = self._section_spec(section)
+        return spec if isinstance(spec, str) else " ".join(spec)
 
     def _section_installed(self, section) -> bool:
         if section == "matsimkit":
@@ -773,7 +779,7 @@ class ToolchainAssistantDialog(QDialog):
             ok, message = interpret_pip_result(
                 exit_code, self._pip_output, exit_status,
                 self._section_label(section),
-                manual_spec=self._section_spec(section))
+                manual_spec=self._section_manual_spec(section))
             self._safe_release_pip()
             self._log_message(message, section)
             if ok:
@@ -802,8 +808,9 @@ class ToolchainAssistantDialog(QDialog):
         ya se invalidaron) y se guarda la ruta bajo `KEY_OSM_NETCONVERT`, la
         misma clave que usa «Importar red desde OSM…»."""
         if section == "matsimkit":
-            notice = ("matsimkit instalado. Reinicia QGIS para que el plugin "
-                      "lo cargue.")
+            notice = ("matsimkit instalado (matsimkit lxml zstandard; sin "
+                      "pyproj, el PROJ lo pone QGIS). Reinicia QGIS para que "
+                      "el plugin lo cargue.")
             self._log_message(notice, section)
             self._push_message("pushSuccess", notice)
             return
@@ -892,7 +899,7 @@ class ToolchainAssistantDialog(QDialog):
             _ok, message = interpret_pip_result(
                 EXIT_TIMEOUT, self._pip_output, EXIT_TIMEOUT,
                 self._section_label(section),
-                manual_spec=self._section_spec(section))
+                manual_spec=self._section_manual_spec(section))
             self._safe_release_pip()
             seconds = self.PIP_TIMEOUT_MS // 1000
             self._log_message(
