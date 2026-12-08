@@ -902,6 +902,12 @@ def build_netconvert_command(osm_path, out_dir,
     ``osmium cat``. La proyección se pasa como definición proj4 (``--proj``), no
     con ``--proj.utm``: así el CRS de la red es el elegido y la importación
     posterior puede confirmarlo.
+
+    ``--offset.disable-normalization`` conserva las coordenadas proyectadas
+    COMPLETAS: netconvert por defecto desplaza la red al origen y ese offset
+    viaja en ``<location netOffset>``, que el escritor MATSim de SUMO no escribe
+    — sin el flag la importación recibe coordenadas locales (x≈2100) y las
+    capas quedan fuera del mapa (bug real verificado en 3.40 + SUMO 1.28).
     """
     osm = _require_file(osm_path, "OSM")
     _reject_pbf(osm, "netconvert")
@@ -913,7 +919,7 @@ def build_netconvert_command(osm_path, out_dir,
     out = _require_out_dir(out_dir)
     network_path = os.path.join(out, NETWORK_FILENAME)
     return [executable, "--osm-files", osm, "--matsim-output", network_path,
-            "--proj", proj]
+            "--offset.disable-normalization", "--proj", proj]
 
 
 def build_conversion_plan(options: OsmConversionOptions) -> list[list[str]]:

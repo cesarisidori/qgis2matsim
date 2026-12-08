@@ -179,8 +179,12 @@ def test_build_netconvert_command_exe_explicito(tmp_path):
     assert command[2] == os.path.normpath(osm)
     assert command[3] == "--matsim-output"
     assert command[4] == str(Path(out) / oi.NETWORK_FILENAME)
-    assert command[5] == "--proj"
-    assert "+proj=utm +zone=31" in command[6]
+    # Coordenadas proyectadas completas: sin este flag netconvert desplaza al
+    # origen y el escritor MATSim de SUMO no escribe el <location netOffset>,
+    # así que la importación deja las capas fuera del mapa (bug real).
+    assert command[5] == "--offset.disable-normalization"
+    assert command[6] == "--proj"
+    assert "+proj=utm +zone=31" in command[7]
     assert "--output-file" not in command
 
 

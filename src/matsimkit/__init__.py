@@ -6,7 +6,7 @@ MIT. Sin QGIS (F2) ni ejecución de MATSim (F4).
 """
 from __future__ import annotations
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 from .session import Scenario, ExportBlocked
 from .validation import (Finding, ValidationCtx, exit_code, run_rules)
