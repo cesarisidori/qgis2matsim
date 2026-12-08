@@ -1623,3 +1623,24 @@ def test_asistente_en_pantalla_baja_mantiene_los_botones(qgis_app,
     finally:
         dialog.done(0)
         dialog.deleteLater()
+
+
+def test_asistente_persiste_la_ruta_opcional_de_uv(qgis_app, tmp_path):
+    from qgis2matsim import toolchain_assistant as ta
+    from qgis2matsim import toolchain_logic as tl
+
+    uv = tmp_path / ("uv.exe" if os.name == "nt" else "uv")
+    settings = FakeSettings({tl.KEY_EQASIM_UV: str(uv)})
+    dialog = ta.ToolchainAssistantDialog(None, settings=settings)
+    try:
+        assert dialog.eqasimUvWidget.objectName() == "eqasimUvWidget"
+        assert os.path.normcase(dialog.eqasimUvWidget.filePath()) == (
+            os.path.normcase(str(uv)))
+        assert "uv" in dialog.eqasimNoteLabel.text()
+
+        other = tmp_path / "otro_uv.exe"
+        dialog.eqasimUvWidget.setFilePath(str(other))
+        dialog.done(0)
+        assert settings.values[tl.KEY_EQASIM_UV] == tl.norm_path(str(other))
+    finally:
+        dialog.deleteLater()

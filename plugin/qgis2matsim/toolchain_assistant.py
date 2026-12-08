@@ -22,7 +22,8 @@ Una sola superficie para las dependencias externas del plugin:
   carga igual; tras instalarlo se recomienda reiniciar QGIS (o reabrir el
   asistente). Arrastra geopandas/shapely/networkx: es una descarga grande.
 - **Eqasim**: lanzador genérico. AQUÍ solo se guardan la carpeta del
-  repositorio y el comando editable (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`);
+  repositorio, el comando editable y la ruta OPCIONAL del ejecutable `uv`
+  (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`/`KEY_EQASIM_UV`);
   «Generar Escenario con Eqasim…» los usa tal cual. El plugin no genera
   población ni toca el pipeline del usuario.
 - **SimWrapper**: estado del paquete pip `simwrapper` e instalación asíncrona
@@ -78,10 +79,12 @@ from .toolchain_logic import (DEFAULT_EQASIM_COMMAND, EQASIM_NOTE,
                               matsimkit_version, osmnx_available,
                               osmnx_state, osmnx_version,
                               pip_install_command,
-                              save_eqasim_settings, save_pt2matsim_jar,
+                              save_eqasim_settings, save_eqasim_uv,
+                              save_pt2matsim_jar,
                               simwrapper_available, simwrapper_state,
                               simwrapper_version, stored_eqasim_command,
-                              stored_eqasim_dir, stored_pt2matsim_jar,
+                              stored_eqasim_dir, stored_eqasim_uv,
+                              stored_pt2matsim_jar,
                               stored_pt2matsim_java, toolchain_summary)
 
 LOG_TAG = "QGIS2MATSim"
@@ -164,6 +167,9 @@ class ToolchainAssistantDialog(QDialog):
         if eqasim_dir:
             self.eqasimDirWidget.setFilePath(eqasim_dir)
         self.eqasimCommandEdit.setText(stored_eqasim_command(self._settings))
+        eqasim_uv = stored_eqasim_uv(self._settings)
+        if eqasim_uv:
+            self.eqasimUvWidget.setFilePath(eqasim_uv)
         self._refresh_engine()
         self._show_result("")
         self._refresh_simwrapper()
@@ -371,6 +377,23 @@ class ToolchainAssistantDialog(QDialog):
             "no inyecta la carpeta de salida: si quieres que tu pipeline "
             "escriba allí, indícalo en el comando o en tu configuración.")
         eqasim_form.addRow("Comando", self.eqasimCommandEdit)
+
+        self.eqasimUvWidget = QgsFileWidget()
+        self.eqasimUvWidget.setObjectName("eqasimUvWidget")
+        self.eqasimUvWidget.setStorageMode(
+            file_storage_mode(QgsFileWidget, "GetFile"))
+        self.eqasimUvWidget.setFilter(
+            "uv (uv.exe);;Todos los archivos (*)")
+        self.eqasimUvWidget.setToolTip(
+            "Opcional: ejecutable de uv. Si lo indicas, se usa EN LUGAR de "
+            "la búsqueda en el PATH y las rutas típicas (%USERPROFILE%"
+            "\\.local\\bin del instalador oficial; %APPDATA%\\uv\\bin; "
+            "~/.cargo/bin); si esa ruta deja de existir, el lanzador lo "
+            "dice y no usa otra instalación. Úsalo también para forzar una "
+            "instalación concreta si hay varias. Nota: el proceso hijo "
+            "pierde PYTHONHOME/PYTHONPATH de QGIS a propósito (el venv de "
+            "Eqasim no debe cargar módulos de QGIS).")
+        eqasim_form.addRow("Ejecutable de uv", self.eqasimUvWidget)
         eqasim_layout.addLayout(eqasim_form)
 
         self.eqasimNoteLabel = QLabel(EQASIM_NOTE)
@@ -440,10 +463,15 @@ class ToolchainAssistantDialog(QDialog):
     def _eqasim_command(self) -> str:
         return self.eqasimCommandEdit.text().strip()
 
+    def _eqasim_uv(self) -> str:
+        return self.eqasimUvWidget.filePath().strip()
+
     def _persist_eqasim(self):
-        """Guarda carpeta y comando de Eqasim (mismas claves que el lanzador)."""
-        return save_eqasim_settings(
+        """Guarda carpeta, comando y la ruta opcional de uv del lanzador."""
+        saved = save_eqasim_settings(
             self._settings, self._eqasim_dir(), self._eqasim_command())
+        save_eqasim_uv(self._settings, self._eqasim_uv())
+        return saved
 
     def _refresh_engine(self):
         """Repinta el resumen del motor desde el perfil de QGIS."""

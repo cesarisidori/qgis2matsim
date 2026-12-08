@@ -31,7 +31,7 @@ import traceback
 
 from qgis.core import (Qgis, QgsApplication, QgsFeedback, QgsMessageLog,
                        QgsSettings, QgsTask)
-from qgis.PyQt.QtCore import QProcess, pyqtSignal
+from qgis.PyQt.QtCore import QProcess, QProcessEnvironment, pyqtSignal
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                  QLabel, QLineEdit, QMessageBox,
                                  QPlainTextEdit, QProgressBar, QVBoxLayout)
@@ -43,10 +43,12 @@ from .qt_compat import MERGED_CHANNELS, NORMAL_EXIT, NOT_RUNNING
 from .run_logic import format_command, kill_process_tree
 from .runner import KEY_JAR, KEY_MAIN_CLASS
 from .toolchain_logic import (DEFAULT_EQASIM_COMMAND,
+                              PYTHON_ENV_KEYS_TO_STRIP,
                               detect_eqasim_outputs, file_storage_mode,
                               missing_eqasim_config_message, norm_path,
-                              save_eqasim_settings, split_command,
-                              stored_eqasim_command, stored_eqasim_dir,
+                              resolve_eqasim_argv, save_eqasim_settings,
+                              split_command, stored_eqasim_command,
+                              stored_eqasim_dir, stored_eqasim_uv,
                               unclosed_quote, validate_eqasim_inputs)
 
 #: ObjectName de la acción (contrato de integración con `mainPlugin.py`).
@@ -86,12 +88,15 @@ class EqasimRunTask(QgsTask):
     START_TIMEOUT_MS = 15000
     KILL_WAIT_MS = 5000
 
-    def __init__(self, command, work_dir, out_dir="", feedback=None):
+    def __init__(self, command, work_dir, out_dir="", feedback=None,
+                 uv_exe=""):
         super().__init__(ACTION_TITLE, QgsTask.CanCancel)
         self.command = str(command or "")
         self.work_dir = str(work_dir or "")
         self.out_dir = str(out_dir or "")
         self.feedback = feedback  # QgsFeedback opcional del diálogo
+        #: Ruta opcional de `uv` configurada en el asistente (``""`` = buscar).
+        self.uv_exe = str(uv_exe or "")
         self.log_lines = collections.deque(maxlen=LOG_MAX_LINES)
         self.log_total = 0
         self.log_dropped = 0
@@ -172,7 +177,15 @@ class EqasimRunTask(QgsTask):
                 return self._fail_expected(
                     f"La carpeta de Eqasim no existe: {self.work_dir}",
                     started)
+            # Un `uv` sin ruta absoluta muere en QProcess.start con el error
+            # críptico de Windows: se resuelve ANTES y se falla accionable.
+            program = argv[0]
+            argv, uv_error = resolve_eqasim_argv(argv, self.uv_exe)
+            if uv_error:
+                return self._fail_expected(uv_error, started)
             self._append_line(f"$ {format_command(argv)}")
+            if argv[0] != program:
+                self._append_line(f"[uv] {argv[0]}")
             self._append_line(f"[cwd] {self.work_dir}")
             self._append_line(
                 "[nota] se ejecuta tal cual: el plugin no inyecta la carpeta "
@@ -205,6 +218,16 @@ class EqasimRunTask(QgsTask):
         self._process = process
         process.setProcessChannelMode(MERGED_CHANNELS)
         process.setWorkingDirectory(self.work_dir)
+        # QGIS exporta el PYTHONHOME/PYTHONPATH de SU Python; heredarlos hace
+        # que el Python del venv de Eqasim cargue módulos de QGIS y muera con
+        # «ImportError: SRE module mismatch». El resto del entorno se hereda.
+        # La fuente de las claves es la constante pura (única fuente).
+        environment = QProcessEnvironment.systemEnvironment()
+        names = {key.upper() for key in PYTHON_ENV_KEYS_TO_STRIP}
+        for key in environment.keys():
+            if str(key).upper() in names:
+                environment.remove(key)
+        process.setProcessEnvironment(environment)
         process.start(argv[0], argv[1:])
         if not process.waitForStarted(self.START_TIMEOUT_MS):
             self.finished_ok = False
@@ -377,7 +400,9 @@ class EqasimDialog(QDialog):
         self.commandEdit.setToolTip(
             "Comando que se ejecuta tal cual en la carpeta de Eqasim. "
             "Ejemplos: uv run -m synpp config.yml, "
-            "conda run -n eqasim python -m synpp config.yml.")
+            "conda run -n eqasim python -m synpp config.yml. Si `uv` no está "
+            "en el PATH, configura su ruta en «Configurar herramientas…» "
+            "(sección Eqasim).")
         form.addRow("Comando", self.commandEdit)
 
         self.outWidget = QgsFileWidget()
@@ -522,7 +547,8 @@ class EqasimDialog(QDialog):
             self._feedback = QgsFeedback()
             task = EqasimRunTask(
                 self._eqasim_command(), norm_path(self._eqasim_dir()),
-                out_dir, feedback=self._feedback)
+                out_dir, feedback=self._feedback,
+                uv_exe=stored_eqasim_uv(self._settings))
             self._task = task
             # Handlers con nombre (no lambdas): `dialogs._detach_task` los
             # desconecta al descargar el plugin y retiene la tarea.

@@ -948,3 +948,215 @@ def test_asistente_muestra_el_comando_por_defecto(qgis_app):
     finally:
         dialog.done(0)
         dialog.deleteLater()
+
+
+# --------------------------------------- resolución de uv / entorno (15.4)
+
+
+class _FakeProcess:
+    """QProcess doble: arranca, termina con éxito y registra argv y entorno."""
+
+    instances = []
+    NotRunning = qt_compat.NOT_RUNNING
+    Running = qt_compat.RUNNING
+    MergedChannels = qt_compat.MERGED_CHANNELS
+    NormalExit = qt_compat.NORMAL_EXIT
+    CrashExit = qt_compat.CRASH_EXIT
+    FailedToStart = qt_compat.FAILED_TO_START
+
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.environment = None
+        self.work_dir = ""
+        self.program = ""
+        self.args = []
+        self._state = self.NotRunning
+        _FakeProcess.instances.append(self)
+
+    def setProcessChannelMode(self, mode):
+        self.mode = mode
+
+    def setWorkingDirectory(self, path):
+        self.work_dir = path
+
+    def setProcessEnvironment(self, environment):
+        self.environment = environment
+
+    def start(self, program, args):
+        self.program = program
+        self.args = list(args)
+        self._state = self.Running
+
+    def waitForStarted(self, timeout):
+        return True
+
+    def processId(self):
+        return 0
+
+    def state(self):
+        return self._state
+
+    def waitForReadyRead(self, timeout):
+        return False
+
+    def readAll(self):
+        return b""
+
+    def waitForFinished(self, timeout):
+        self._state = self.NotRunning
+        return True
+
+    def exitCode(self):
+        return 0
+
+    def exitStatus(self):
+        return self.NormalExit
+
+    def errorString(self):
+        return ""
+
+    def kill(self):
+        self._state = self.NotRunning
+
+
+def test_task_resuelve_uv_y_lo_usa_como_programa(
+        qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import eqasim_actions
+    from qgis2matsim import toolchain_logic as tl
+
+    repo = tmp_path / "eqasim"
+    repo.mkdir()
+    resolved = str(tmp_path / "tools" /
+                   ("uv.exe" if os.name == "nt" else "uv"))
+    monkeypatch.setattr(tl, "find_uv", lambda *args, **kwargs: resolved)
+    monkeypatch.setattr(eqasim_actions, "QProcess", _FakeProcess)
+    _FakeProcess.instances.clear()
+    task = eqasim_actions.EqasimRunTask(
+        tl.DEFAULT_EQASIM_COMMAND, str(repo), str(tmp_path / "salida"))
+    try:
+        assert task.run() is True, task.error_msg
+        assert f"[uv] {resolved}" in _log_text(task)
+    finally:
+        task.deleteLater()
+    process = _FakeProcess.instances[0]
+    assert process.program == resolved
+    assert process.args == ["run", "-m", "synpp", "config.yml"]
+
+
+def test_task_sin_uv_falla_accionable_sin_lanzar_proceso(
+        qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import eqasim_actions
+    from qgis2matsim import toolchain_logic as tl
+
+    repo = tmp_path / "eqasim"
+    repo.mkdir()
+    monkeypatch.setattr(tl, "find_uv", lambda *args, **kwargs: None)
+    monkeypatch.setattr(eqasim_actions, "QProcess", _FakeProcess)
+    _FakeProcess.instances.clear()
+    task = eqasim_actions.EqasimRunTask(
+        "uv run -m synpp config.yml", str(repo), str(tmp_path / "salida"))
+    try:
+        assert task.run() is False
+        assert task.finished_ok is False
+        assert "uv" in task.error_msg
+        assert "Configurar herramientas" in task.error_msg
+    finally:
+        task.deleteLater()
+    assert _FakeProcess.instances == []
+
+
+def test_task_comando_ajeno_no_resuelve_uv(
+        qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import eqasim_actions
+    from qgis2matsim import toolchain_logic as tl
+
+    repo = tmp_path / "eqasim"
+    repo.mkdir()
+    calls = []
+    monkeypatch.setattr(tl, "find_uv",
+                        lambda *args, **kwargs: calls.append(args))
+    monkeypatch.setattr(eqasim_actions, "QProcess", _FakeProcess)
+    _FakeProcess.instances.clear()
+    task = eqasim_actions.EqasimRunTask(
+        f'"{sys.executable}" -c "pass"', str(repo), str(tmp_path / "salida"))
+    try:
+        assert task.run() is True, task.error_msg
+    finally:
+        task.deleteLater()
+    assert calls == []
+    assert _FakeProcess.instances[0].program == sys.executable
+
+
+def test_task_limpia_pythonhome_y_pythonpath_del_entorno(
+        qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import eqasim_actions
+
+    repo = tmp_path / "eqasim"
+    repo.mkdir()
+    monkeypatch.setenv("PYTHONHOME", "C:/falso_home")
+    monkeypatch.setenv("PYTHONPATH", "C:/falso_path")
+    monkeypatch.setenv("QGIS2MATSIM_KEEP", "1")
+    monkeypatch.setattr(eqasim_actions, "QProcess", _FakeProcess)
+    _FakeProcess.instances.clear()
+    task = eqasim_actions.EqasimRunTask(
+        f'"{sys.executable}" -c "pass"', str(repo), str(tmp_path / "salida"))
+    try:
+        assert task.run() is True, task.error_msg
+    finally:
+        task.deleteLater()
+    environment = _FakeProcess.instances[0].environment
+    assert environment is not None
+    assert environment.contains("PYTHONHOME") is False
+    assert environment.contains("PYTHONPATH") is False
+    assert environment.contains("QGIS2MATSIM_KEEP") is True
+
+
+def test_task_no_hereda_pythonhome_en_el_proceso_hijo(
+        qgis_app, tmp_path, monkeypatch):
+    """Test real de herencia: el hijo imprime lo que ve en su entorno."""
+    from qgis2matsim import eqasim_actions
+
+    repo = tmp_path / "eqasim"
+    repo.mkdir()
+    out_dir = tmp_path / "salida"
+    script = repo / "env_check.py"
+    script.write_text(
+        "import os, sys\n"
+        "print('PYTHONHOME=' + str(os.environ.get('PYTHONHOME')), flush=True)\n"
+        "print('PYTHONPATH=' + str(os.environ.get('PYTHONPATH')), flush=True)\n"
+        "sys.exit(0)\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONHOME", "C:/falso_home")
+    monkeypatch.setenv("PYTHONPATH", "C:/falso_path")
+    task = eqasim_actions.EqasimRunTask(
+        _command(script, out_dir), str(repo), str(out_dir))
+    try:
+        assert task.run() is True, task.error_msg
+    finally:
+        task.deleteLater()
+    text = _log_text(task)
+    assert "PYTHONHOME=None" in text
+    assert "PYTHONPATH=None" in text
+
+
+def test_dialogo_pasa_la_ruta_de_uv_configurada_al_task(
+        qgis_app, tmp_path, monkeypatch):
+    from qgis2matsim import toolchain_logic as tl
+    from qgis2matsim.eqasim_actions import EqasimDialog
+
+    repo = tmp_path / "eqasim"
+    out_dir = tmp_path / "salida"
+    script = _write_toy(repo)
+    added = _fake_task_manager(monkeypatch)
+    uv = tmp_path / "uv.exe"
+    settings = FakeSettings({tl.KEY_EQASIM_DIR: str(repo),
+                             tl.KEY_EQASIM_COMMAND: _command(script, out_dir),
+                             tl.KEY_EQASIM_UV: str(uv)})
+    dialog = EqasimDialog(None, settings=settings)
+    dialog.outWidget.setFilePath(str(out_dir))
+    try:
+        dialog._start()
+        assert len(added) == 1
+        assert added[0].uv_exe == str(uv)
+    finally:
+        dialog._task = None
+        dialog.deleteLater()

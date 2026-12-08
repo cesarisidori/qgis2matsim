@@ -629,3 +629,174 @@ def test_tool_missing_message_netconvert_menciona_eclipse_sumo():
     text = oi.tool_missing_message("netconvert")
     assert "eclipse-sumo" in text
     assert "Instalar SUMO" in text
+
+
+# ------------------------------------- resolución de uv (Hito 15.4)
+
+
+def _uv_file(directory):
+    """Crea un ejecutable `uv` real en `directory` y devuelve su ruta."""
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / ("uv.exe" if os.name == "nt" else "uv")
+    path.write_text("#!/bin/sh\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o755)
+    return path
+
+
+def test_find_uv_explicito_valido_y_ruta_inexistente_sin_fallback(tmp_path):
+    exe = _uv_file(tmp_path / "tools")
+    assert tl.find_uv(str(exe), {"PATH": ""}) == tl.norm_path(str(exe))
+
+    # Una ruta explícita inválida NO cae al uv del PATH (mismo contrato que
+    # find_netconvert): el error debe nombrar la ruta configurada.
+    bindir = tmp_path / "bin"
+    _uv_file(bindir)
+    env = {"PATH": str(bindir)}
+    assert tl.find_uv(str(tmp_path / "nope" / "uv.exe"), env) is None
+
+
+def test_find_uv_desde_el_path(tmp_path):
+    exe = _uv_file(tmp_path / "bin")
+    found = tl.find_uv(None, {"PATH": str(tmp_path / "bin")})
+    assert found is not None
+    # `shutil.which` puede devolver la extensión con la caja de PATHEXT.
+    assert os.path.normcase(found) == os.path.normcase(str(exe))
+    assert os.path.isfile(found)
+
+
+def test_find_uv_usa_las_rutas_tipicas_y_prefiere_el_instalador(tmp_path):
+    home = tmp_path / "home"
+    appdata = tmp_path / "appdata"
+    official = _uv_file(home / ".local" / "bin")
+    _uv_file(appdata / "uv" / "bin")
+    env = {"PATH": "", "USERPROFILE": str(home), "APPDATA": str(appdata)}
+    assert tl.find_uv(None, env) == tl.norm_path(str(official))
+
+    official.unlink()
+    result = tl.find_uv(None, env)
+    if os.name == "nt":
+        assert result == tl.norm_path(
+            str(appdata / "uv" / "bin" / "uv.exe"))
+    else:
+        assert result is None
+
+
+def test_find_uv_ausente_devuelve_none(tmp_path, monkeypatch):
+    # Hermetismo: la máquina puede tener uv en el Scripts del intérprete
+    # (pip install uv); sin rutas típicas no hay nada que encontrar.
+    monkeypatch.setattr(tl, "uv_search_dirs", lambda env=None: [])
+    env = {"PATH": "", "USERPROFILE": str(tmp_path / "vacio"),
+           "APPDATA": str(tmp_path / "vacio")}
+    assert tl.find_uv(None, env) is None
+    assert tl.find_uv("", env) is None
+
+
+def test_uv_search_dirs_ordena_instalador_appdata_cargo(tmp_path):
+    env = {"USERPROFILE": str(tmp_path / "home"),
+           "APPDATA": str(tmp_path / "appdata")}
+    dirs = tl.uv_search_dirs(env)
+    assert dirs[0] == os.path.join(str(tmp_path / "home"), ".local", "bin")
+    assert dirs[-1] == os.path.join(str(tmp_path / "home"), ".cargo", "bin")
+    if os.name == "nt":
+        assert dirs[1] == os.path.join(str(tmp_path / "appdata"), "uv", "bin")
+        # `pip install uv` deja el binario en el Scripts del Python: la
+        # carpeta base y la de usuario también se consultan.
+        assert any("Scripts" in d for d in dirs)
+    else:
+        assert len(dirs) == 2
+
+
+def test_uv_search_dirs_sin_home_no_consulta_el_real():
+    """Hermetismo: sin USERPROFILE/HOME en el env NO se usa expanduser."""
+    dirs = tl.uv_search_dirs({})
+    # El Scripts del intérprete es legítimo (no depende del home del env);
+    # lo que no puede filtrarse son las carpetas de usuario reales.
+    assert not any(".local" in d or ".cargo" in d for d in dirs)
+
+
+def test_resolve_eqasim_argv_sustituye_uv_por_su_ruta(tmp_path):
+    exe = _uv_file(tmp_path / ".local" / "bin")
+    env = {"PATH": "", "USERPROFILE": str(tmp_path), "APPDATA": ""}
+    argv, error = tl.resolve_eqasim_argv(
+        ["uv", "run", "-m", "synpp"], None, env)
+    assert error == ""
+    assert argv == [tl.norm_path(str(exe)), "run", "-m", "synpp"]
+
+
+def test_resolve_eqasim_argv_conserva_una_ruta_absoluta_existente(tmp_path):
+    exe = _uv_file(tmp_path / "tools")
+    argv = [str(exe), "run"]
+    assert tl.resolve_eqasim_argv(argv, None, {"PATH": ""}) == (argv, "")
+
+
+def test_resolve_eqasim_argv_comando_ajeno_no_se_toca():
+    argv = ["python", "-m", "synpp", "config.yml"]
+    assert tl.resolve_eqasim_argv(argv, None, {"PATH": ""}) == (argv, "")
+    assert tl.resolve_eqasim_argv([], None, {"PATH": ""}) == ([], "")
+
+
+def test_resolve_eqasim_argv_sin_uv_falla_accionable(tmp_path, monkeypatch):
+    # Hermetismo: la máquina puede tener uv en el Scripts del intérprete.
+    monkeypatch.setattr(tl, "uv_search_dirs", lambda env=None: [])
+    env = {"PATH": "", "USERPROFILE": str(tmp_path), "APPDATA": str(tmp_path)}
+    argv, error = tl.resolve_eqasim_argv(["uv", "run"], None, env)
+    assert argv == ["uv", "run"]
+    assert "uv" in error
+    assert "Configurar herramientas" in error
+    assert "astral" in error.lower()
+    assert "PATH" in error
+
+
+def test_resolve_eqasim_argv_ruta_configurada_inexistente_la_nombra(tmp_path):
+    missing = tmp_path / "tools" / "uv.exe"
+    argv, error = tl.resolve_eqasim_argv(
+        ["uv", "run"], str(missing), {"PATH": ""})
+    assert argv == ["uv", "run"]
+    assert "no existe" in error
+    assert tl.norm_path(str(missing)) in error
+    # Mensaje DEDICADO: pedir reconfigurar a quien ya lo hizo es contradictorio.
+    assert "Corrígela o bórrala" in error
+    assert "Instálalo" not in error
+
+
+def test_resolve_eqasim_argv_ruta_absoluta_inexistente_en_el_comando(tmp_path):
+    """Una ruta absoluta DENTRO del comando no se sustituye en silencio."""
+    missing = str(tmp_path / "tools" / "uv.exe")
+    argv, error = tl.resolve_eqasim_argv([missing, "run"], None,
+                                         {"PATH": ""})
+    assert argv == [missing, "run"]
+    assert "no existe" in error
+    assert missing in error
+    # En Windows una ruta sin .exe pero existente se respeta (QProcess añade
+    # la extensión al lanzar).
+    if os.name == "nt":
+        plain = str(tmp_path / "tools" / "uv")
+        os.makedirs(tmp_path / "tools", exist_ok=True)
+        (tmp_path / "tools" / "uv").write_bytes(b"")
+        argv, error = tl.resolve_eqasim_argv([plain, "run"], None,
+                                             {"PATH": ""})
+        assert argv == [plain, "run"]
+        assert error == ""
+
+
+def test_stored_y_save_eqasim_uv_roundtrip(tmp_path):
+    settings = FakeSettings()
+    assert tl.stored_eqasim_uv(settings) == ""
+    assert tl.KEY_EQASIM_UV == "QGIS2MATSim/eqasim/uv"
+
+    exe = tmp_path / "tools" / "uv.exe"
+    saved = tl.save_eqasim_uv(settings, f"  {exe}  ")
+    assert saved == tl.norm_path(str(exe))
+    assert settings.values[tl.KEY_EQASIM_UV] == saved
+    assert tl.stored_eqasim_uv(settings) == saved
+
+    # Vacío es válido (resolver por PATH/rutas típicas) y solo toca su clave.
+    assert tl.save_eqasim_uv(settings, "   ") == ""
+    assert tl.stored_eqasim_uv(settings) == ""
+    assert tl.KEY_EQASIM_DIR not in settings.values
+    assert tl.KEY_EQASIM_COMMAND not in settings.values
+
+
+def test_keys_to_strip_son_las_del_entorno_heredado():
+    assert tl.PYTHON_ENV_KEYS_TO_STRIP == ("PYTHONHOME", "PYTHONPATH")

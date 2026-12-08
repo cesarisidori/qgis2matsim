@@ -26,7 +26,9 @@ import importlib
 import importlib.metadata
 import importlib.util
 import os
+import shutil
 import sys
+import sysconfig
 import zipfile
 from dataclasses import dataclass
 
@@ -56,6 +58,10 @@ KEY_OSM_NETCONVERT = "QGIS2MATSim/osm/netconvert"
 #: el `config.xml`/`.jar` que su pipeline deje en la carpeta de salida.
 KEY_EQASIM_DIR = "QGIS2MATSim/eqasim/dir"
 KEY_EQASIM_COMMAND = "QGIS2MATSim/eqasim/command"
+#: Ruta OPCIONAL del ejecutable `uv` (el comando por defecto lo necesita).
+#: Se configura en el asistente y la usa el lanzador para arrancar el proceso
+#: con una ruta absoluta; vacío = resolverlo por PATH y rutas típicas.
+KEY_EQASIM_UV = "QGIS2MATSim/eqasim/uv"
 
 #: Comando por defecto (EDITABLE): el pipeline de synpp habitual. El plugin lo
 #: ejecuta tal cual, con `cwd` = carpeta de Eqasim; no inyecta nada.
@@ -64,7 +70,9 @@ DEFAULT_EQASIM_COMMAND = "uv run -m synpp config.yml"
 #: Aclaración OBLIGATORIA de la sección: el plugin es un lanzador genérico.
 EQASIM_NOTE = (
     "El plugin lanza el comando tal cual; no genera población ni toca tu "
-    "pipeline.")
+    "pipeline. Si «uv» no está en el PATH, indica aquí su ejecutable: el "
+    "lanzador lo busca en las rutas típicas y avisa con instrucciones si "
+    "falta.")
 
 #: Patrón de archivos para los selectores de JAR (Qt no interviene: es texto).
 JAR_FILTER = "Java archive (*.jar);;Todos los archivos (*)"
@@ -527,6 +535,178 @@ def save_eqasim_settings(settings, directory, command) -> tuple[str, str]:
     return saved_dir, saved_command
 
 
+def stored_eqasim_uv(settings) -> str:
+    """Ruta opcional del ejecutable de `uv` guardada (``""`` si falta).
+
+    Expande ``~`` al leer (un valor editado a mano en el perfil puede venir
+    con atajo de usuario).
+    """
+    value = settings.value(KEY_EQASIM_UV, "", type=str)
+    text = str(value).strip() if value else ""
+    return norm_path(text) if text else ""
+
+
+def save_eqasim_uv(settings, path) -> str:
+    """Persiste la ruta opcional de `uv` y devuelve lo guardado.
+
+    Vacío es válido: significa «resuélvelo tú» (PATH y rutas típicas). Solo se
+    toca `KEY_EQASIM_UV`, así el asistente y el diálogo de lanzamiento pueden
+    persistir sus campos sin pisarse.
+    """
+    text = str(path) if path is not None else ""
+    saved = norm_path(text.strip()) if text.strip() else ""
+    settings.setValue(KEY_EQASIM_UV, saved)
+    return saved
+
+
+# ------------------------------------------------------ resolución de `uv`
+
+#: Nombres con los que el comando puede arrancar `uv` (Windows añade `.exe`).
+UV_EXECUTABLE_NAMES = ("uv", "uv.exe")
+
+#: Variables que QGIS exporta de SU Python y que NO deben heredar los procesos
+#: de Eqasim: `uv run` lanzaría el Python del venv con el PYTHONHOME de QGIS y
+#: cargaría módulos de la instalación de QGIS → ``ImportError: SRE module
+#: mismatch``. Solo estas dos: el resto del entorno se hereda como siempre.
+PYTHON_ENV_KEYS_TO_STRIP = ("PYTHONHOME", "PYTHONPATH")
+
+
+def _env(env) -> dict:
+    """Entorno inyectable desde los tests (por defecto el del proceso)."""
+    return os.environ if env is None else env
+
+
+def _path_value(environment) -> str:
+    """PATH del entorno, tolerando la capitalización de Windows."""
+    return environment.get("PATH") or environment.get("Path") or ""
+
+
+def _uv_exe_name() -> str:
+    """Nombre del ejecutable de `uv` según la plataforma."""
+    return "uv.exe" if os.name == "nt" else "uv"
+
+
+def uv_search_dirs(env=None) -> list[str]:
+    """Carpetas típicas del ejecutable `uv`, en orden de prioridad.
+
+    ``%USERPROFILE%\\.local\\bin`` (o ``~/.local/bin``) es donde instala el
+    instalador oficial de astral; ``%APPDATA%\\uv\\bin`` otros instaladores;
+    el ``Scripts`` del Python activo (base y de usuario) es donde deja el
+    binario ``pip install uv``; y ``~/.cargo/bin`` la instalación desde Rust.
+    Sin home en el env inyectado NO se consulta el real (hermetismo de
+    tests): se devuelven solo las carpetas derivables del env.
+    """
+    environment = _env(env)
+    directories = []
+    home = (environment.get("USERPROFILE")
+            or environment.get("HOME") or "").strip()
+    if home:
+        directories.append(os.path.join(home, ".local", "bin"))
+    if os.name == "nt":
+        appdata = (environment.get("APPDATA") or "").strip()
+        if appdata:
+            directories.append(os.path.join(appdata, "uv", "bin"))
+    for scheme in (None, f"{os.name}_user"):
+        try:
+            scripts = (sysconfig.get_path("scripts") if scheme is None
+                       else sysconfig.get_path("scripts", scheme))
+        except (KeyError, ValueError):  # esquema ausente: se sigue con los demás
+            continue
+        if scripts:
+            directories.append(scripts)
+    if home:
+        directories.append(os.path.join(home, ".cargo", "bin"))
+    return directories
+
+
+def _uv_searchable(path: str) -> bool:
+    """El candidato existe y (en POSIX) tiene permiso de ejecución."""
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def find_uv(explicit=None, env=None) -> str | None:
+    """Localiza el ejecutable de `uv` (explícito → PATH → rutas típicas).
+
+    Una ruta explícita es del usuario: si no apunta a un archivo devuelve
+    ``None`` y NO cae en silencio a otra instalación (mismo contrato que
+    ``matsimkit.osm_import.find_netconvert``), para que el error diga qué ruta
+    configuró y ya no existe. Sin ruta explícita se busca ``uv``/``uv.exe`` en
+    el PATH y después en `uv_search_dirs` (que cubre también el ``Scripts``
+    de ``pip install uv``).
+    """
+    candidate = str(explicit).strip() if explicit is not None else ""
+    if candidate:
+        path = norm_path(candidate)
+        return path if os.path.isfile(path) else None
+    environment = _env(env)
+    path_value = _path_value(environment)
+    for name in UV_EXECUTABLE_NAMES:
+        found = shutil.which(name, path=path_value)
+        if found:
+            return norm_path(found)
+    name = _uv_exe_name()
+    for directory in uv_search_dirs(environment):
+        path = os.path.join(directory, name)
+        if _uv_searchable(path):
+            return norm_path(path)
+    return None
+
+
+def uv_missing_message(program: str) -> str:
+    """Error accionable cuando el comando necesita `uv` y no se encontró.
+
+    Fuente única del texto: lo usa `resolve_eqasim_argv` y lo muestra el
+    lanzador de Eqasim, con las tres salidas posibles (instalarlo, ponerlo en
+    el PATH o indicar la ruta en el asistente).
+    """
+    name = str(program or "").strip()
+    hint = ""
+    if name and name.lower() not in UV_EXECUTABLE_NAMES:
+        hint = f" (el comando arranca con «{name}»)"
+    return (
+        "No se encontró el ejecutable 'uv'" + hint + ". Instálalo con el "
+        "instalador oficial de astral "
+        "(https://docs.astral.sh/uv/getting-started/installation/) o "
+        "`pip install uv`, añádelo al PATH, o configura su ruta en "
+        "«Configurar herramientas…» (sección Eqasim).")
+
+
+def resolve_eqasim_argv(argv, uv_exe=None, env=None) -> tuple[list[str], str]:
+    """Sustituye el `uv` del comando por su ruta absoluta resuelta.
+
+    Devuelve ``(argv, error)``. Si el comando no arranca con `uv`/`uv.exe` no
+    se toca (el plugin es un lanzador genérico y no impone programa). Cuando
+    sí lo necesita y no se encuentra, ``argv`` vuelve intacto y ``error``
+    explica qué hacer; una ruta explícita configurada que ya no existe se
+    nombra en el error, que es más útil que el genérico.
+    """
+    items = [str(item) for item in (argv or [])]
+    if not items:
+        return items, ""
+    program = items[0]
+    if os.path.basename(program).lower() not in UV_EXECUTABLE_NAMES:
+        return items, ""
+    if os.path.isabs(program):
+        # Ruta del usuario DENTRO del comando: se respeta si existe (Windows
+        # añade .exe al lanzar) y si no, error nombrándola — nunca se sustituye
+        # por otra instalación sin avisar.
+        if os.path.isfile(program) or (
+                os.name == "nt" and os.path.isfile(program + ".exe")):
+            return items, ""
+        return items, (f"El comando usa una ruta de uv que no existe: "
+                       f"{program}.")
+    resolved = find_uv(uv_exe or None, env)
+    if resolved:
+        return [resolved] + items[1:], ""
+    explicit = str(uv_exe).strip() if uv_exe is not None else ""
+    if explicit:
+        return items, (
+            f"La ruta de uv configurada no existe: {norm_path(explicit)}. "
+            "Corrígela o bórrala en «Configurar herramientas…» (sección "
+            "Eqasim) para que se busque en el PATH.")
+    return items, uv_missing_message(program)
+
+
 def _manifest_attributes(text) -> dict[str, str]:
     """Atributos del manifiesto JAR (nombre en minúsculas; une continuaciones).
 
@@ -833,6 +1013,7 @@ __all__ = [
     "MATSIM_JAR_INSTRUCTIONS",
     "KEY_EQASIM_COMMAND",
     "KEY_EQASIM_DIR",
+    "KEY_EQASIM_UV",
     "KEY_OSM_JAR",
     "KEY_OSM_JAVA",
     "KEY_OSM_NETCONVERT",
@@ -846,16 +1027,20 @@ __all__ = [
     "OSMNX_NOTE",
     "OSMNX_NOT_INSTALLED",
     "OSMNX_PACKAGE",
+    "PYTHON_ENV_KEYS_TO_STRIP",
     "SIMWRAPPER_EXTERNAL_NOTE",
     "SIMWRAPPER_NOT_INSTALLED",
     "SIMWRAPPER_PACKAGE",
     "SUMO_NOTE",
     "SUMO_PACKAGE",
     "UNSET",
+    "UV_EXECUTABLE_NAMES",
+    "uv_search_dirs",
     "check_jar_static",
     "detect_eqasim_outputs",
     "entries_contain",
     "file_storage_mode",
+    "find_uv",
     "interpret_jar_check",
     "interpret_pip_result",
     "jar_check_command",
@@ -873,8 +1058,10 @@ __all__ = [
     "package_version",
     "pip_install_command",
     "qgis_python_interpreter",
+    "resolve_eqasim_argv",
     "runner_class_entry",
     "save_eqasim_settings",
+    "save_eqasim_uv",
     "save_pt2matsim_jar",
     "simwrapper_available",
     "simwrapper_state",
@@ -882,9 +1069,11 @@ __all__ = [
     "split_command",
     "stored_eqasim_command",
     "stored_eqasim_dir",
+    "stored_eqasim_uv",
     "stored_pt2matsim_jar",
     "stored_pt2matsim_java",
     "toolchain_summary",
     "unclosed_quote",
+    "uv_missing_message",
     "validate_eqasim_inputs",
 ]

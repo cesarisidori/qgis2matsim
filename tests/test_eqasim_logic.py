@@ -49,6 +49,7 @@ def _jar(path, entries=(), main_class=None, folded=False):
 def test_claves_eqasim_de_fuente_unica_sin_colisiones():
     assert tl.KEY_EQASIM_DIR == "QGIS2MATSim/eqasim/dir"
     assert tl.KEY_EQASIM_COMMAND == "QGIS2MATSim/eqasim/command"
+    assert tl.KEY_EQASIM_UV == "QGIS2MATSim/eqasim/uv"
     known = {
         tl.KEY_OSM_JAR, tl.KEY_OSM_JAVA,
         "QGIS2MATSim/matsim/java", "QGIS2MATSim/matsim/jar",
@@ -59,7 +60,9 @@ def test_claves_eqasim_de_fuente_unica_sin_colisiones():
     }
     assert tl.KEY_EQASIM_DIR not in known
     assert tl.KEY_EQASIM_COMMAND not in known
+    assert tl.KEY_EQASIM_UV not in known
     assert tl.KEY_EQASIM_DIR != tl.KEY_EQASIM_COMMAND
+    assert tl.KEY_EQASIM_UV not in (tl.KEY_EQASIM_DIR, tl.KEY_EQASIM_COMMAND)
     assert tl.DEFAULT_EQASIM_COMMAND == "uv run -m synpp config.yml"
     assert "tal cual" in tl.EQASIM_NOTE
     assert "no genera población" in tl.EQASIM_NOTE
