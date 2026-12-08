@@ -587,14 +587,16 @@ def _uv_exe_name() -> str:
 
 
 def uv_search_dirs(env=None) -> list[str]:
-    """Carpetas típicas del ejecutable `uv`, en orden de prioridad.
+    """Carpetas típicas del ejecutable `uv`, en orden de prioridad, sin duplicar.
 
     ``%USERPROFILE%\\.local\\bin`` (o ``~/.local/bin``) es donde instala el
     instalador oficial de astral; ``%APPDATA%\\uv\\bin`` otros instaladores;
     el ``Scripts`` del Python activo (base y de usuario) es donde deja el
     binario ``pip install uv``; y ``~/.cargo/bin`` la instalación desde Rust.
-    Sin home en el env inyectado NO se consulta el real (hermetismo de
-    tests): se devuelven solo las carpetas derivables del env.
+
+    Los ``Scripts`` viajan por `sysconfig` (el del intérprete REAL) y solo se
+    consultan con ``env=None``: con env inyectado (tests) no se resuelven
+    rutas de la máquina — hermetismo.
     """
     environment = _env(env)
     directories = []
@@ -606,17 +608,25 @@ def uv_search_dirs(env=None) -> list[str]:
         appdata = (environment.get("APPDATA") or "").strip()
         if appdata:
             directories.append(os.path.join(appdata, "uv", "bin"))
-    for scheme in (None, f"{os.name}_user"):
-        try:
-            scripts = (sysconfig.get_path("scripts") if scheme is None
-                       else sysconfig.get_path("scripts", scheme))
-        except (KeyError, ValueError):  # esquema ausente: se sigue con los demás
-            continue
-        if scripts:
-            directories.append(scripts)
+    if env is None:
+        for scheme in (None, f"{os.name}_user"):
+            try:
+                scripts = (sysconfig.get_path("scripts") if scheme is None
+                           else sysconfig.get_path("scripts", scheme))
+            except (KeyError, ValueError):
+                continue  # esquema ausente: se sigue con los demás
+            if scripts:
+                directories.append(scripts)
     if home:
         directories.append(os.path.join(home, ".cargo", "bin"))
-    return directories
+    seen = set()
+    unique = []
+    for directory in directories:
+        norm = os.path.normcase(os.path.normpath(directory))
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(directory)
+    return unique
 
 
 def _uv_searchable(path: str) -> bool:

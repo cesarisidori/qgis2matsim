@@ -698,21 +698,21 @@ def test_uv_search_dirs_ordena_instalador_appdata_cargo(tmp_path):
     dirs = tl.uv_search_dirs(env)
     assert dirs[0] == os.path.join(str(tmp_path / "home"), ".local", "bin")
     assert dirs[-1] == os.path.join(str(tmp_path / "home"), ".cargo", "bin")
+    # Sin duplicados: en POSIX el user-scripts de sysconfig es ~/.local/bin,
+    # la MISMA carpeta que la del instalador oficial.
+    norms = [os.path.normcase(os.path.normpath(d)) for d in dirs]
+    assert len(norms) == len(set(norms))
     if os.name == "nt":
         assert dirs[1] == os.path.join(str(tmp_path / "appdata"), "uv", "bin")
-        # `pip install uv` deja el binario en el Scripts del Python: la
-        # carpeta base y la de usuario también se consultan.
-        assert any("Scripts" in d for d in dirs)
-    else:
-        assert len(dirs) == 2
 
 
 def test_uv_search_dirs_sin_home_no_consulta_el_real():
-    """Hermetismo: sin USERPROFILE/HOME en el env NO se usa expanduser."""
-    dirs = tl.uv_search_dirs({})
-    # El Scripts del intérprete es legítimo (no depende del home del env);
-    # lo que no puede filtrarse son las carpetas de usuario reales.
-    assert not any(".local" in d or ".cargo" in d for d in dirs)
+    """Hermetismo: env inyectado no resuelve rutas de la máquina real.
+
+    Los Scripts de sysconfig solo se consultan con ``env=None`` (producción);
+    con env inyectado solo aparecen carpetas derivables del propio env.
+    """
+    assert tl.uv_search_dirs({}) == []
 
 
 def test_resolve_eqasim_argv_sustituye_uv_por_su_ruta(tmp_path):
