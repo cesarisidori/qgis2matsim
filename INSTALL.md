@@ -11,9 +11,10 @@ con los escenarios de `examples/`. Tiempo estimado: 15-20 min.
 | Python | el que trae QGIS (3.12) | ejecuta el núcleo `matsimkit` |
 | Java | 21 o mayor (probado con 25) | motor de simulación MATSim |
 | MATSim | 2026.0 (release ZIP) | jar del motor |
-| matsimkit | ≥ 0.9.0 | núcleo Python del plugin (sin él no carga) |
+| matsimkit | ≥ 0.2.3 | núcleo Python del plugin (sin él no carga) |
 | SUMO (netconvert) | paquete pip `eclipse-sumo` (opcional) | convertir redes viales de OSM a `network.xml`; instalación con un clic desde el asistente |
 | OSMnx | paquete pip `osmnx` (opcional) | descargar la red vial directamente de OpenStreetMap por lugar, extensión del mapa o polígono; instalación con un clic desde el asistente |
+| pt2matsim | `-shaded.jar` 26.12.1 (opcional) | convertir el `.osm` en red MATSim; descarga con un clic desde el asistente |
 
 Las demás dependencias son opcionales: SUMO/netconvert solo para importar
 red desde OSM (la vía pt2matsim no lo necesita), OSMnx solo para la descarga
@@ -141,6 +142,22 @@ auto-importación de la casilla. El log muestra las fases (importar OSMnx,
 descargar el grafo, guardar el XML) y los errores son accionables (sin
 conexión, Overpass sin responder, área demasiado grande, polígono inválido,
 OSMnx ausente). La descarga se puede cancelar con «Cancelar».
+
+### pt2matsim: el JAR oficial con un clic
+
+La vía pt2matsim necesita su `-shaded.jar`, pero ya no hace falta Maven ni
+buscarlo a mano. En **Simulación → Configurar herramientas…**, sección
+«pt2matsim», pulsa **«Descargar JAR oficial (26.12.1)»**: el asistente baja
+el JAR de la versión fijada desde el repositorio oficial de MATSim
+(<https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/>),
+comprueba el sha1 publicado por el publisher y deja la ruta configurada (la
+misma que usa «Importar red desde OSM…»). Si el archivo ya existe, avisa y
+solo configura la ruta: para reemplazarlo, bórralo a mano. El progreso y los
+errores aparecen en el log de la sección, y la descarga se cancela al cerrar
+el asistente.
+
+El JDK sigue siendo obligatorio (paso 1): el plugin solo descarga el JAR, no
+Java.
 
 ## 6. Problemas frecuentes
 

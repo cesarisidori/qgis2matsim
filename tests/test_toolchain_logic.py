@@ -237,13 +237,15 @@ def test_toolchain_summary_muestra_estado_y_vacios():
 # ------------------------------------------------------- mensajes del repo
 
 
-def test_mensaje_pt2matsim_incluye_mvn_y_releases():
+def test_mensaje_pt2matsim_incluye_mvn_y_repositorio_oficial():
     text = oi.tool_missing_message("pt2matsim")
     assert "Clona https://github.com/matsim-org/pt2matsim.git" in text
     assert "`mvn clean package`" in text
     assert "El .jar está en target/" in text
     assert "shaded.jar" in text
-    assert "https://github.com/matsim-org/pt2matsim/releases" in text
+    assert ("https://repo.matsim.org/repository/matsim/org/matsim/"
+            "pt2matsim/") in text
+    assert "releases" not in text.lower()
 
 
 def test_mensaje_pt2matsim_alias_jar_es_el_mismo():
@@ -430,12 +432,13 @@ def test_interpret_pip_result_exito_pese_a_salida_ruidosa():
 
 def test_matsimkit_paquete_y_specs_sin_pyproj():
     assert tl.MATSIMKIT_PACKAGE == "matsimkit"
-    # `>=0.2.1`: es la primera versión con `crs.set_backend` (el registro osr
+    # `>=0.2.3`: primera versión con `crs.set_backend` y con la URL oficial
+# del JAR de pt2matsim en el núcleo (registro osr
     # del plugin); una 0.2.0 instalada dejaría el fix del doble PROJ inerte.
-    assert tl.MATSIMKIT_INSTALL_SPECS == ("matsimkit>=0.2.1", "lxml",
+    assert tl.MATSIMKIT_INSTALL_SPECS == ("matsimkit>=0.2.3", "lxml",
                                           "zstandard")
     assert "pyproj" not in tl.MATSIMKIT_INSTALL_SPECS
-    assert tl.MATSIMKIT_INSTALL_TEXT == "matsimkit>=0.2.1 lxml zstandard"
+    assert tl.MATSIMKIT_INSTALL_TEXT == "matsimkit>=0.2.3 lxml zstandard"
 
 
 def test_nota_matsimkit_aclara_carga_reinicio_y_sin_pyproj():
@@ -450,7 +453,7 @@ def test_pip_install_command_matsimkit_usa_el_pip_de_qgis(monkeypatch):
                         lambda: "C:/QGIS/python.exe")
     assert tl.pip_install_command(tl.MATSIMKIT_INSTALL_SPECS) == [
         "C:/QGIS/python.exe", "-m", "pip", "install",
-        "matsimkit>=0.2.1", "lxml", "zstandard"]
+        "matsimkit>=0.2.3", "lxml", "zstandard"]
 
 
 def test_pip_install_command_sin_argumento_sigue_siendo_simwrapper():
@@ -555,7 +558,7 @@ def test_interpret_pip_result_matsimkit_timeout():
         tl.EXIT_TIMEOUT, "", tl.EXIT_TIMEOUT, package_label="matsimkit",
         manual_spec=tl.MATSIMKIT_INSTALL_TEXT)
     assert ok is False
-    assert "pip install matsimkit>=0.2.1 lxml zstandard" in message
+    assert "pip install matsimkit>=0.2.3 lxml zstandard" in message
 
 
 def test_interpret_pip_result_timeout_sin_manual_spec_usa_el_label():
@@ -578,7 +581,7 @@ def test_interpret_pip_result_matsimkit_permisos():
         manual_spec=tl.MATSIMKIT_INSTALL_TEXT)
     assert ok is False
     assert "La instalación de matsimkit falló" in message
-    assert "--user matsimkit>=0.2.1 lxml zstandard" in message
+    assert "--user matsimkit>=0.2.3 lxml zstandard" in message
 
 
 def test_interpret_pip_result_matsimkit_sin_red():

@@ -20,7 +20,7 @@ for _path in (REPO / "src", REPO / "plugin" / "qgis2matsim"):
         sys.path.insert(0, str(_path))
 
 from qgis2matsim import qt_compat  # noqa: E402
-from qgis.PyQt.QtCore import QPoint  # noqa: E402
+from qgis.PyQt.QtCore import QObject, QPoint, pyqtSignal  # noqa: E402
 from qgis.PyQt.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 MAIN = "org.matsim.core.controler.Controler"
@@ -1038,7 +1038,7 @@ def test_asistente_instala_matsimkit_con_su_spec(qgis_app, monkeypatch):
         process = fake.instances[0]
         assert process.program == tl.qgis_python_interpreter()
         assert process.args == ["-m", "pip", "install",
-                                "matsimkit>=0.2.1", "lxml", "zstandard"]
+                                "matsimkit>=0.2.3", "lxml", "zstandard"]
         assert dialog.matsimkitInstallButton.isEnabled() is False
         assert "Ejecutando: " in dialog.matsimkitLog.toPlainText()
         assert dialog.simwrapperLog.toPlainText() == ""
@@ -1174,7 +1174,7 @@ def test_asistente_timeout_de_matsimkit_cancela_y_avisa(qgis_app, monkeypatch):
         assert dialog._pip_timer.isActive() is False
         log = dialog.matsimkitLog.toPlainText()
         assert "Tiempo de espera agotado" in log
-        assert "pip install matsimkit>=0.2.1 lxml zstandard" in log
+        assert "pip install matsimkit>=0.2.3 lxml zstandard" in log
         assert any(kind == "warning" for kind, _ in iface.bar.calls)
     finally:
         dialog.done(0)
@@ -1643,4 +1643,223 @@ def test_asistente_persiste_la_ruta_opcional_de_uv(qgis_app, tmp_path):
         dialog.done(0)
         assert settings.values[tl.KEY_EQASIM_UV] == tl.norm_path(str(other))
     finally:
+        dialog.deleteLater()
+
+
+# ------------------------------------------- descarga del JAR (Hito 15.5)
+
+
+class _FakePt2matsimTask(QObject):
+    """Doble de `Pt2matsimDownloadTask`: no descarga, emite sus señales."""
+
+    log_line = pyqtSignal(str)
+    progressChanged = pyqtSignal(float)
+    taskCompleted = pyqtSignal()
+    taskTerminated = pyqtSignal()
+
+    instances = []
+
+    def __init__(self, target_path, feedback=None):
+        super().__init__()
+        self.target_path = str(target_path)
+        self.feedback = feedback
+        self.jar_path = ""
+        self.error_msg = ""
+        self.cancelled = False
+        _FakePt2matsimTask.instances.append(self)
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class _FakeTaskManager:
+    def __init__(self, tasks):
+        self.tasks = tasks
+
+    def addTask(self, task):
+        self.tasks.append(task)
+
+
+class _FakeQgsApplication:
+    """Sustituto con solo lo que usa la descarga: perfil y task manager."""
+
+    def __init__(self, settings_dir, tasks):
+        self._settings_dir = str(settings_dir)
+        self._tasks = tasks
+
+    def qgisSettingsDirPath(self):
+        return self._settings_dir
+
+    def taskManager(self):
+        return _FakeTaskManager(self._tasks)
+
+
+def _download_assistant(monkeypatch, tmp_path, iface=None):
+    """Asistente con la tarea y el task manager falseados (sin red)."""
+    from qgis2matsim import toolchain_assistant as ta
+
+    _FakePt2matsimTask.instances = []
+    tasks = []
+    monkeypatch.setattr(ta, "Pt2matsimDownloadTask", _FakePt2matsimTask)
+    monkeypatch.setattr(ta, "QgsApplication",
+                        _FakeQgsApplication(tmp_path / "perfil", tasks))
+    _ta, dialog, _fake, _state = _assistant(monkeypatch, iface=iface)
+    return ta, dialog, tasks
+
+
+def test_asistente_boton_de_descarga_visible_y_destino_por_defecto(
+        qgis_app, monkeypatch, tmp_path):
+    _ta, dialog, _tasks = _download_assistant(monkeypatch, tmp_path)
+    try:
+        button = dialog.pt2matsimDownloadButton
+        assert button.objectName() == "pt2matsimDownloadButton"
+        assert button.text() == "Descargar JAR oficial (26.12.1)"
+        assert button.isHidden() is False
+        assert button.isEnabled() is True
+        assert "maven" in button.toolTip()
+        assert "JDK" in button.toolTip()
+        assert dialog.pt2matsimLog.isReadOnly() is True
+        assert dialog.pt2matsimLog.objectName() == "pt2matsimLog"
+
+        target = dialog._pt2matsim_target()
+        expected = os.path.join(str(tmp_path / "perfil"), "pt2matsim",
+                                "pt2matsim-26.12.1-shaded.jar")
+        assert os.path.normcase(target) == os.path.normcase(expected)
+        assert os.path.isdir(os.path.dirname(target))
+
+        jar = tmp_path / "mis_jars" / "custom.jar"
+        dialog.jarWidget.setFilePath(str(jar))
+        junto_al_jar = dialog._pt2matsim_target()
+        assert os.path.normcase(os.path.dirname(junto_al_jar)) == (
+            os.path.normcase(str(tmp_path / "mis_jars")))
+        assert os.path.basename(junto_al_jar) == (
+            "pt2matsim-26.12.1-shaded.jar")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_descarga_exitosa_deja_la_ruta_configurada(
+        qgis_app, monkeypatch, tmp_path):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, tasks = _download_assistant(monkeypatch, tmp_path,
+                                             iface=iface)
+    try:
+        dialog.pt2matsimDownloadButton.click()
+        assert len(tasks) == 1
+        task = tasks[0]
+        assert task.feedback is not None
+        target = Path(task.target_path)
+        target.write_bytes(b"PK\x03\x04jar oficial")
+        task.jar_path = str(target)
+        assert dialog.pt2matsimDownloadButton.isEnabled() is False
+        assert dialog.verifyButton.isEnabled() is False
+
+        task.taskCompleted.emit()
+
+        assert dialog._pt2matsim_task is None
+        assert os.path.normcase(os.path.normpath(
+            dialog.jarWidget.filePath())) == os.path.normcase(
+                os.path.normpath(str(target)))
+        assert dialog._settings.values[tl.KEY_OSM_JAR] == tl.norm_path(
+            str(target))
+        assert any(kind == "success"
+                   and "Java sigue siendo requisito" in message
+                   for kind, message in iface.bar.calls)
+        assert "pt2matsim listo" in dialog.pt2matsimLog.toPlainText()
+        assert dialog.pt2matsimDownloadButton.isEnabled() is True
+        assert dialog.pt2matsimDownloadButton.text() == (
+            "Descargar JAR oficial (26.12.1)")
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_fallo_de_descarga_avisa_sin_cambiar_el_jar(
+        qgis_app, monkeypatch, tmp_path):
+    iface = _Iface()
+    _ta, dialog, tasks = _download_assistant(monkeypatch, tmp_path,
+                                             iface=iface)
+    try:
+        dialog.pt2matsimDownloadButton.click()
+        task = tasks[0]
+        task.error_msg = "El checksum del .jar descargado no coincide."
+        task.taskTerminated.emit()
+
+        assert dialog.jarWidget.filePath() == ""
+        assert dialog._pt2matsim_task is None
+        assert dialog.pt2matsimDownloadButton.isEnabled() is True
+        assert any(kind == "warning" and "checksum" in message
+                   for kind, message in iface.bar.calls)
+        assert "checksum" in dialog.pt2matsimLog.toPlainText()
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_jar_ya_descargado_avisa_y_no_descarga(
+        qgis_app, monkeypatch, tmp_path):
+    from qgis2matsim import toolchain_logic as tl
+
+    iface = _Iface()
+    _ta, dialog, tasks = _download_assistant(monkeypatch, tmp_path,
+                                             iface=iface)
+    try:
+        target = Path(dialog._pt2matsim_target())
+        target.write_bytes(b"PK\x03\x04ya descargado")
+        dialog._download_pt2matsim()
+
+        assert tasks == []
+        assert os.path.normcase(os.path.normpath(
+            dialog.jarWidget.filePath())) == os.path.normcase(
+                os.path.normpath(str(target)))
+        assert dialog._settings.values[tl.KEY_OSM_JAR] == tl.norm_path(
+            str(target))
+        assert "ya está descargado" in dialog.pt2matsimLog.toPlainText()
+        assert any(kind == "warning" and "ya está descargado" in message
+                   for kind, message in iface.bar.calls)
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_doble_clic_lanza_una_sola_descarga(
+        qgis_app, monkeypatch, tmp_path):
+    _ta, dialog, tasks = _download_assistant(monkeypatch, tmp_path)
+    try:
+        dialog._download_pt2matsim()
+        dialog._download_pt2matsim()
+        dialog.pt2matsimDownloadButton.click()
+
+        assert len(tasks) == 1
+    finally:
+        dialog.done(0)
+        dialog.deleteLater()
+
+
+def test_asistente_cierre_suelta_la_descarga_en_vuelo(qgis_app, monkeypatch,
+                                                      tmp_path):
+    from qgis2matsim import dialogs
+
+    _ta, dialog, tasks = _download_assistant(monkeypatch, tmp_path)
+    task = None
+    try:
+        dialog._download_pt2matsim()
+        task = tasks[0]
+        feedback = task.feedback
+
+        dialog.done(0)
+
+        assert task.cancelled is True
+        assert feedback.isCanceled() is True
+        assert task in dialogs._ORPHAN_TASKS
+        assert dialog._pt2matsim_task is None
+        assert dialog.pt2matsimDownloadButton.isEnabled() is True
+    finally:
+        if task is not None:
+            # Fin real de la tarea huérfana: `_detach_task` la saca del set.
+            task.taskCompleted.emit()
+            assert task not in dialogs._ORPHAN_TASKS
         dialog.deleteLater()

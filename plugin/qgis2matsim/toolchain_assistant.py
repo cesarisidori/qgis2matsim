@@ -12,6 +12,9 @@ Una sola superficie para las dependencias externas del plugin:
 - **pt2matsim**: JAR bajo `KEY_OSM_JAR` (el MISMO ajuste que usa
   `osm_dialog.py`), instrucciones oficiales del proyecto y verificación con
   `matsimkit.osm_import.check_pt2matsim`, que ya valida java, existencia y ZIP.
+  «Descargar JAR oficial» baja el `-shaded.jar` de la versión fijada desde el
+  repositorio maven de MATSim en un `QgsTask` con progreso, verifica el sha1
+  publicado y deja la ruta configurada; el JDK sigue siendo requisito.
 - **netconvert (SUMO)**: paquete pip `eclipse-sumo` (wheel oficial con los
   binarios incluidos). Tras instalarlo, `matsimkit.osm_import.find_netconvert`
   lo localiza y la ruta se guarda bajo `KEY_OSM_NETCONVERT`, la misma clave
@@ -38,9 +41,12 @@ y ejecuta pip sin bloquear el hilo de Qt.
 
 from __future__ import annotations
 
-from qgis.core import Qgis, QgsMessageLog, QgsSettings
+import os
+
+from qgis.core import (Qgis, QgsApplication, QgsFeedback, QgsMessageLog,
+                       QgsSettings)
 from qgis.gui import QgsFileWidget
-from qgis.PyQt.QtCore import QProcess, Qt, QTimer
+from qgis.PyQt.QtCore import QObject, QProcess, Qt, QTimer
 from qgis.PyQt.QtGui import QGuiApplication
 from qgis.PyQt.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout,
                                  QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -57,6 +63,17 @@ except ImportError:
     PT2MATSIM_BUILD_INSTRUCTIONS = None
     PT2MATSIM_RELEASE_HINT = None
     check_pt2matsim = None
+
+#: Versión fijada y URL del JAR oficial. Van en un `try` aparte: un núcleo
+#: antiguo (sin estas constantes) solo deshabilita la descarga, no degrada la
+#: verificación de pt2matsim ni la sección matsimkit.
+try:
+    from matsimkit.osm_import import PT2MATSIM_JAR_URL, PT2MATSIM_RELEASE
+except ImportError:
+    PT2MATSIM_JAR_URL = ""
+    PT2MATSIM_RELEASE = ""
+
+from .pt2matsim_download import Pt2matsimDownloadTask
 
 #: Detector de netconvert. Se importa PEREZOSAMENTE en `_detect_netconvert`:
 #: un núcleo antiguo sin esta función no debe tumbar la verificación de
@@ -118,6 +135,28 @@ def _warn_pip_survivor(process, pid):
             "termínalo manualmente si persiste.", LOG_TAG, Qgis.Warning)
 
 
+class _Pt2matsimDownloadSlots(QObject):
+    """Receptor de las señales de `Pt2matsimDownloadTask` en el hilo GUI.
+
+    Los métodos usan los nombres que espera `dialogs._detach_task`
+    (``_on_task_completed/_on_task_terminated/_on_progress``): al cerrar el
+    asistente se desconectan todos, no solo los tres estándar de pip.
+    """
+
+    def __init__(self, dialog):
+        super().__init__()
+        self._dialog = dialog
+
+    def _on_task_completed(self):
+        self._dialog._on_pt2matsim_finished()
+
+    def _on_task_terminated(self):
+        self._dialog._on_pt2matsim_finished()
+
+    def _on_progress(self, value):
+        self._dialog._on_pt2matsim_progress(value)
+
+
 class ToolchainAssistantDialog(QDialog):
     """matsimkit + Motor MATSim + pt2matsim + netconvert + OSMnx + Eqasim +
     SimWrapper."""
@@ -156,6 +195,10 @@ class ToolchainAssistantDialog(QDialog):
         self._netconvert_core_missing = False
         #: OSMnx es opcional: solo habilita la descarga directa de OSM.
         self._osmnx_installed = False
+        #: Descarga del JAR de pt2matsim en vuelo (una sola, patrón pip).
+        self._pt2matsim_task = None
+        self._pt2matsim_feedback = None
+        self._pt2matsim_slots = None
         self._pip_timer = QTimer(self)
         self._pip_timer.setSingleShot(True)
         self._pip_timer.timeout.connect(self._on_pip_timeout)
@@ -176,6 +219,7 @@ class ToolchainAssistantDialog(QDialog):
         self._refresh_matsimkit()
         self._refresh_netconvert()
         self._refresh_osmnx()
+        self._update_pt2matsim_buttons()
 
     # ------------------------------------------------------------- UI
 
@@ -260,10 +304,22 @@ class ToolchainAssistantDialog(QDialog):
         self.jarWidget.setStorageMode(file_storage_mode(QgsFileWidget))
         self.jarWidget.setFilter(JAR_FILTER)
         self.jarWidget.setToolTip(
-            "Ruta al .jar de pt2matsim: `mvn clean package` lo deja en "
-            "target/, o descarga el -shaded.jar de las releases.")
+            "Ruta al .jar de pt2matsim: usa «Descargar JAR oficial» (repo "
+            "maven de MATSim) o compila con `mvn clean package` (target/).")
         form.addRow("JAR de pt2matsim", self.jarWidget)
         pt_layout.addLayout(form)
+
+        self.pt2matsimDownloadButton = QPushButton(
+            self._pt2matsim_download_text())
+        self.pt2matsimDownloadButton.setObjectName("pt2matsimDownloadButton")
+        self.pt2matsimDownloadButton.setToolTip(
+            "Descarga el -shaded oficial del repositorio maven de MATSim "
+            f"(versión fijada {PT2MATSIM_RELEASE or 'actual'}), comprueba el "
+            "sha1 publicado por el publisher y deja la ruta configurada. "
+            "Sigue haciendo falta el JDK (paso 1 de INSTALL.md).")
+        self.pt2matsimDownloadButton.clicked.connect(self._download_pt2matsim)
+        self.pt2matsimDownloadButton.setEnabled(bool(PT2MATSIM_JAR_URL))
+        pt_layout.addWidget(self.pt2matsimDownloadButton)
 
         help_text = MATSIMKIT_MISSING_HELP
         if check_pt2matsim is not None:
@@ -286,6 +342,15 @@ class ToolchainAssistantDialog(QDialog):
         self.resultLabel.setWordWrap(True)
         row.addWidget(self.resultLabel, 1)
         pt_layout.addLayout(row)
+
+        self.pt2matsimLog = QPlainTextEdit()
+        self.pt2matsimLog.setObjectName("pt2matsimLog")
+        self.pt2matsimLog.setReadOnly(True)
+        self.pt2matsimLog.setMaximumBlockCount(2000)
+        self.pt2matsimLog.setMinimumHeight(70)
+        self.pt2matsimLog.setPlaceholderText(
+            "La descarga del JAR aparecerá aquí.")
+        pt_layout.addWidget(self.pt2matsimLog)
         content_layout.addWidget(pt)
 
         netconvert = QGroupBox("netconvert (SUMO)")
@@ -537,6 +602,168 @@ class ToolchainAssistantDialog(QDialog):
                 LOG_TAG, Qgis.Critical)
             self._show_result(
                 f"No se pudo verificar pt2matsim: {exc}", ok=False)
+
+    # ---------------------------------- JAR oficial de pt2matsim (Hito 15.5)
+
+    def _pt2matsim_download_text(self) -> str:
+        release = str(PT2MATSIM_RELEASE or "").strip()
+        return (f"Descargar JAR oficial ({release})" if release
+                else "Descargar JAR oficial")
+
+    def _pt2matsim_jar_name(self) -> str:
+        # Fuente única: el nombre del artefacto es el basename de la URL
+        # oficial (si el núcleo cambia release/patrón, no diverge).
+        name = os.path.basename(str(PT2MATSIM_JAR_URL or ""))
+        return name or "pt2matsim-shaded.jar"
+
+    def _pt2matsim_target(self) -> str:
+        """Destino del JAR: carpeta del jarWidget o perfil de QGIS.
+
+        Si el jarWidget ya trae una ruta, el JAR se descarga junto a ella (el
+        usuario eligió dónde vive el suyo); si está vacío, va a una subcarpeta
+        ``pt2matsim`` del perfil, que se crea aquí. Lanza `ValueError` si no
+        hay carpeta determinable (perfil sin inicializar): nunca una ruta
+        relativa al CWD del proceso.
+        """
+        current = self._jar_path()
+        folder = os.path.dirname(os.path.abspath(current)) if current else ""
+        if not folder:
+            profile = QgsApplication.qgisSettingsDirPath()
+            if not str(profile or "").strip():
+                raise ValueError(
+                    "No se pudo determinar la carpeta del perfil de QGIS "
+                    "para descargar el JAR: elige antes una carpeta en el "
+                    "campo «JAR de pt2matsim».")
+            folder = os.path.join(profile, "pt2matsim")
+        os.makedirs(folder, exist_ok=True)
+        return os.path.join(folder, self._pt2matsim_jar_name())
+
+    def _download_pt2matsim(self):
+        """Slot del botón: nunca deja escapar una excepción a Qt."""
+        try:
+            self._start_pt2matsim_download()
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            message = f"No se pudo iniciar la descarga del JAR: {exc}"
+            QgsMessageLog.logMessage(message, LOG_TAG, Qgis.Critical)
+            self._pt2matsim_log(message)
+            self._push_message("pushWarning", message)
+            self._release_pt2matsim_download()
+
+    def _start_pt2matsim_download(self):
+        """Destino, aviso de «ya descargado» o lanzamiento de una sola tarea."""
+        if self._pt2matsim_task is not None:
+            return
+        if not PT2MATSIM_JAR_URL:
+            message = ("No hay URL oficial del JAR de pt2matsim: instala o "
+                       "actualiza matsimkit en la sección de arriba.")
+            self._pt2matsim_log(message)
+            self._push_message("pushWarning", message)
+            return
+        target = self._pt2matsim_target()
+        if os.path.exists(target):
+            message = (
+                f"El JAR de pt2matsim ya está descargado en '{target}': se "
+                "configura esa ruta sin volver a descargarlo (bórralo a mano "
+                "si quieres reemplazarlo).")
+            self._pt2matsim_log(message)
+            self.jarWidget.setFilePath(target)
+            self._persist(target)
+            self._push_message("pushWarning", message)
+            return
+        self._pt2matsim_log(
+            f"Descargando {self._pt2matsim_jar_name()} desde "
+            f"{PT2MATSIM_JAR_URL}")
+        self._pt2matsim_log(f"Destino: {target}")
+        self._pt2matsim_feedback = QgsFeedback()
+        task = Pt2matsimDownloadTask(
+            target, feedback=self._pt2matsim_feedback)
+        self._pt2matsim_task = task
+        self._pt2matsim_slots = _Pt2matsimDownloadSlots(self)
+        task.log_line.connect(self._pt2matsim_log)
+        task.progressChanged.connect(self._pt2matsim_slots._on_progress)
+        task.taskCompleted.connect(self._pt2matsim_slots._on_task_completed)
+        task.taskTerminated.connect(self._pt2matsim_slots._on_task_terminated)
+        self._update_pt2matsim_buttons()
+        QgsApplication.taskManager().addTask(task)
+
+    def _pt2matsim_log(self, text):
+        line = str(text or "").rstrip("\r")
+        if line.strip():
+            self.pt2matsimLog.appendPlainText(line)
+
+    def _update_pt2matsim_buttons(self):
+        """Un solo JAR en vuelo: «Descargar» y «Verificar» se apagan juntos."""
+        busy = self._pt2matsim_task is not None
+        self.pt2matsimDownloadButton.setText(self._pt2matsim_download_text())
+        self.pt2matsimDownloadButton.setEnabled(
+            not busy and bool(PT2MATSIM_JAR_URL))
+        self.verifyButton.setEnabled(not busy)
+
+    def _on_pt2matsim_progress(self, value):
+        try:
+            percent = int(value)
+        except (TypeError, ValueError):
+            return
+        self.pt2matsimDownloadButton.setText(f"Descargando… {percent} %")
+
+    def _on_pt2matsim_finished(self):
+        """Hilo GUI: configura la ruta o avisa del fallo."""
+        task, self._pt2matsim_task = self._pt2matsim_task, None
+        self._pt2matsim_slots = None
+        self._pt2matsim_feedback = None
+        self._update_pt2matsim_buttons()
+        if task is None:
+            return
+        try:
+            path = str(getattr(task, "jar_path", "") or "").strip()
+            if path and os.path.isfile(path):
+                self.jarWidget.setFilePath(path)
+                saved = self._persist(path)
+                message = (
+                    f"pt2matsim listo: {saved or path}. Java sigue siendo "
+                    "requisito (JDK).")
+                self._pt2matsim_log(message)
+                self._push_message("pushSuccess", message)
+                return
+            error = str(getattr(task, "error_msg", "") or "").strip() or (
+                "La descarga del JAR de pt2matsim falló.")
+            self._pt2matsim_log(f"[error] {error}")
+            self._push_message("pushWarning", error)
+        except Exception as exc:  # noqa: BLE001 - nunca desde un slot Qt
+            QgsMessageLog.logMessage(
+                f"No se pudo configurar el JAR de pt2matsim: {exc}",
+                LOG_TAG, Qgis.Critical)
+            self._push_message(
+                "pushWarning",
+                f"No se pudo configurar el JAR de pt2matsim: {exc}")
+
+    def _release_pt2matsim_download(self):
+        """Suelta la descarga en vuelo sin matar su hilo (patrón `_detach_task`)."""
+        task, self._pt2matsim_task = self._pt2matsim_task, None
+        slots, self._pt2matsim_slots = self._pt2matsim_slots, None
+        feedback, self._pt2matsim_feedback = self._pt2matsim_feedback, None
+        if feedback is not None:
+            feedback.cancel()
+        self._update_pt2matsim_buttons()
+        if task is None:
+            return
+        try:
+            # El log de la tarea no lo desconecta `_detach_task`: sin esto,
+            # una línea tardía escribiría en el log de un diálogo ya cerrado.
+            task.log_line.disconnect(self._pt2matsim_log)
+        except (TypeError, RuntimeError):
+            pass
+        try:
+            from .dialogs import _detach_task
+
+            if slots is not None:
+                _detach_task(slots, task)
+            else:
+                task.cancel()
+        except Exception as exc:  # noqa: BLE001 - el cierre nunca propaga
+            QgsMessageLog.logMessage(
+                f"No se pudo soltar la descarga del JAR de pt2matsim: {exc}",
+                LOG_TAG, Qgis.Warning)
 
     # ---------------------------------------------- paquetes pip (Hitos 8/12)
 
@@ -1000,6 +1227,7 @@ class ToolchainAssistantDialog(QDialog):
                 f"Se canceló la instalación de {label} al cerrar el "
                 "asistente.")
             self._safe_release_pip()
+        self._release_pt2matsim_download()
         self._persist(self._jar_path())
         self._persist_eqasim()
         super().done(result)

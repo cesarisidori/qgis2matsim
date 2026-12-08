@@ -82,6 +82,17 @@ PT2MATSIM_GTFS_MAIN = "org.matsim.pt2matsim.run.Gtfs2TransitSchedule"
 #: propio proyecto): toma el día con más viajes del feed.
 GTFS_SAMPLE_DAY = "dayWithMostTrips"
 
+#: Versión FIJA del -shaded.jar oficial que el asistente ofrece descargar.
+#: Las releases de GitHub de matsim-org/pt2matsim NO publican assets: el JAR
+#: vive en el repositorio maven oficial (junto a su .sha1 y .md5).
+PT2MATSIM_RELEASE = "26.12.1"
+
+#: URL del -shaded.jar oficial de la versión fijada (repositorio maven de
+#: MATSim). Es la fuente que usa el asistente para descargarlo con un clic.
+PT2MATSIM_JAR_URL = (
+    "https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/"
+    f"{PT2MATSIM_RELEASE}/pt2matsim-{PT2MATSIM_RELEASE}-shaded.jar")
+
 #: Códigos EPSG geográficos habituales (lat/lon). Un CRS geográfico en MATSim
 #: produce longitudes/velocidades sin sentido; se rechaza antes de lanzar.
 _GEOGRAPHIC_EPSG = {4326, 4258, 4269, 4277, 4283, 4171, 4322, 4979}
@@ -348,10 +359,12 @@ def find_netconvert(netconvert_exe: str | None = None,
 PT2MATSIM_BUILD_INSTRUCTIONS = (
     "Clona https://github.com/matsim-org/pt2matsim.git y ejecuta "
     "`mvn clean package`. El .jar está en target/.")
-#: Alternativa oficial (JAR ya compilado) que se conserva en el mensaje.
+#: Alternativa oficial (JAR ya compilado) que se conserva en el mensaje. Las
+#: releases de GitHub no traen assets: el JAR se publica en maven.
 PT2MATSIM_RELEASE_HINT = (
-    "Alternativa: descarga el -shaded.jar de sus releases "
-    "(https://github.com/matsim-org/pt2matsim/releases).")
+    "Descarga el -shaded.jar del repositorio oficial de MATSim: "
+    "https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/ "
+    "(el asistente puede descargarlo por ti).")
 
 
 def tool_missing_message(tool: str) -> str:
@@ -383,7 +396,8 @@ def tool_missing_message(tool: str) -> str:
     return (
         "Elige pt2matsim (jar de Java) o netconvert (SUMO). Para pt2matsim "
         "necesitas Java y el -shaded.jar de "
-        "https://github.com/matsim-org/pt2matsim; para netconvert, instala "
+        "https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/; "
+        "para netconvert, instala "
         "SUMO y añade <SUMO_HOME>/bin al PATH "
         "(https://sumo.dlr.de/docs/Downloads.php).")
 

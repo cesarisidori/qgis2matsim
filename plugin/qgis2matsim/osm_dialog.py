@@ -220,7 +220,8 @@ class OsmImportDialog(QDialog):
 
         self.jarWidget = _file_widget("GetFile", JAR_FILTER)
         self.jarWidget.setToolTip(
-            "Ruta al -shaded.jar de pt2matsim (releases de matsim-org).")
+            "Ruta al -shaded.jar de pt2matsim (repositorio maven oficial de "
+            "MATSim; el asistente puede descargarlo).")
         form.addRow("Jar de pt2matsim", self.jarWidget)
 
         self.assistantButton = QPushButton(

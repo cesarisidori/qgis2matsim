@@ -83,14 +83,16 @@ def _contains(text: str, markers) -> bool:
     return any(marker in text for marker in markers)
 
 
-def classify_download_error(message) -> str:
-    """Mensaje accionable a partir del texto de una excepción de OSMnx.
+def classify_download_error(message, subject: str = "de OSM") -> str:
+    """Mensaje accionable a partir del texto de una excepción de descarga.
 
     El orden importa: un ``ImportError`` de OSMnx no debe confundirse con un
     fallo de red, y un ``HTTP 504`` de Overpass tampoco (el texto suele traer
     además ``timeout``). Por eso se comprueban primero el import y los códigos
     HTTP explícitos, después la red, y solo al final la palabra «overpass»
-    suelta.
+    suelta. ``subject`` (default «de OSM») solo se usa en la rama genérica:
+    la descarga del JAR de pt2matsim reutiliza el clasificador con
+    ``subject="del JAR de pt2matsim"``.
     """
     text = str(message or "").lower()
     if _contains(text, _IMPORT_MARKERS):
@@ -112,8 +114,8 @@ def classify_download_error(message) -> str:
     tail = " ".join(str(message or "").split())
     if len(tail) > 300:
         tail = "…" + tail[-300:]
-    return ("La descarga de OSM falló: " + tail) if tail \
-        else "La descarga de OSM falló sin un mensaje del servidor."
+    return (f"La descarga {subject} falló: " + tail) if tail \
+        else f"La descarga {subject} falló sin un mensaje del servidor."
 
 
 def slugify_source(text) -> str:

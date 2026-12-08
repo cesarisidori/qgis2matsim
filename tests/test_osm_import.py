@@ -579,3 +579,22 @@ def test_prepare_gtfs_folder_rechaza_ruta_con_unidad(tmp_path):
         feed.writestr("C:/evil.txt", "x")
     with pytest.raises(oi.OsmImportError, match="insegura"):
         oi.prepare_gtfs_folder(str(archive), str(tmp_path / "trabajo"))
+
+
+# ---------------------------------------- JAR oficial (Hito 15.5)
+
+
+def test_release_y_url_del_jar_oficial_estan_fijadas():
+    assert oi.PT2MATSIM_RELEASE == "26.12.1"
+    assert oi.PT2MATSIM_JAR_URL == (
+        "https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/"
+        "26.12.1/pt2matsim-26.12.1-shaded.jar")
+    assert oi.PT2MATSIM_JAR_URL.startswith("https://repo.matsim.org/")
+    assert oi.PT2MATSIM_JAR_URL.endswith("pt2matsim-26.12.1-shaded.jar")
+
+
+def test_hint_apunta_al_repositorio_maven_y_ya_no_a_releases():
+    hint = oi.PT2MATSIM_RELEASE_HINT
+    assert "repo.matsim.org/repository/matsim/org/matsim/pt2matsim/" in hint
+    assert "asistente" in hint
+    assert "releases" not in hint.lower()

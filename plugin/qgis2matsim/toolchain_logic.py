@@ -120,7 +120,7 @@ NETCONVERT_CORE_MISSING = (
 #: Paquetes que instala el botón «Instalar matsimkit». NO incluye pyproj:
 #: QGIS ya trae PROJ (GDAL/osr) y un segundo PROJ en el proceso termina en
 #: ``access violation``; el plugin usa ese PROJ vía ``crs_backend``.
-MATSIMKIT_INSTALL_SPECS = ("matsimkit>=0.2.1", "lxml", "zstandard")
+MATSIMKIT_INSTALL_SPECS = ("matsimkit>=0.2.3", "lxml", "zstandard")
 
 #: Texto de esos paquetes para los mensajes de «ejecuta a mano».
 MATSIMKIT_INSTALL_TEXT = " ".join(MATSIMKIT_INSTALL_SPECS)
