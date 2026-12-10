@@ -51,7 +51,7 @@ from .osm_actions import (DIALOG_ATTRS as OSM_DIALOG_ATTRS,
 from .panel import ValidationPanel
 from .panel_quick_adjust import QuickAdjustmentPanel
 from .plugin_tasks import TaskHost
-from .project_actions import (DIALOG_ATTRS as PROJECT_DIALOG_ATTRS,
+from .project_actions import (DEMO_ACTION, DIALOG_ATTRS as PROJECT_DIALOG_ATTRS,
                               NEW_PROJECT_ACTION, ProjectSetupActions,
                               action_specs as project_action_specs)
 from .results_actions import ResultsActions
@@ -93,8 +93,8 @@ TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
-    ("Datos", (NEW_PROJECT_ACTION, IMPORT_ACTION, IMPORT_OSM_ACTION,
-               EQASIM_ACTION, EXPORT_ACTION)),
+    ("Datos", (NEW_PROJECT_ACTION, DEMO_ACTION, IMPORT_ACTION,
+               IMPORT_OSM_ACTION, EQASIM_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION,
                   SIMWRAPPER_ACTION)),
@@ -722,12 +722,18 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         dock = self._ensure_quick_adjust_dock()
         dock.show_for_feature(layer, feature)
 
-    def _open_import_dialog(self, _checked=False):
-        """Abre el formulario de importación y espera a que se cierre."""
+    def _open_import_dialog(self, _checked=False, scenario_dir: str = ""):
+        """Abre el formulario de importación y espera a que se cierre.
+
+        `scenario_dir` preselecciona el escenario (la acción del demo lo usa
+        con la carpeta incluida `demo_berlin/`); vacío, el diálogo restaura el
+        último escenario de los settings, como siempre.
+        """
         if self.import_dialog is not None:
             return
         try:
-            dialog = ImportDialog(self.iface, self.iface.mainWindow())
+            dialog = ImportDialog(self.iface, self.iface.mainWindow(),
+                                  scenario_dir=scenario_dir)
             self.import_dialog = dialog
             dialog.exec()
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt

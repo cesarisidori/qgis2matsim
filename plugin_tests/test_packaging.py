@@ -71,6 +71,13 @@ def test_zip_con_carpeta_en_la_raiz_y_manifiesto_completo(tmp_path):
     assert packaged == expected
     assert set(packager.REQUIRED_FILES) <= packaged
     assert "qgis2matsim/src/matsimkit/config_enrich.py" in names
+    # El escenario demo viaja como datos del plugin (acción «Cargar escenario
+    # de demostración…»).
+    demo_members = [
+        f"qgis2matsim/{packager.DEMO_DIR_NAME}/{name}"
+        for name in packager.DEMO_FILES
+    ]
+    assert all(member in names for member in demo_members)
     assert output.name == ZIP_NAME
 
 

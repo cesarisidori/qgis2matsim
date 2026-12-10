@@ -141,7 +141,7 @@ class ImportDialog(QDialog, FORM_CLASS):
     tarea termina).
     """
 
-    def __init__(self, iface, parent=None):
+    def __init__(self, iface, parent=None, scenario_dir: str = ""):
         super().__init__(parent)
         self.setupUi(self)
         self.iface = iface
@@ -149,6 +149,10 @@ class ImportDialog(QDialog, FORM_CLASS):
         self._feedback = None
         self._task = None
         self._restore_settings()
+        # Escenario preseleccionado (demo): se aplica DESPUÉS de restaurar los
+        # settings, exactamente como si el usuario lo hubiera elegido.
+        if scenario_dir:
+            self.scenarioDirWidget.setFilePath(scenario_dir)
         self.scenarioDirWidget.fileChanged.connect(self._update_controls)
         self.gpkgWidget.fileChanged.connect(self._update_controls)
         self.overwriteCheck.toggled.connect(self._update_controls)

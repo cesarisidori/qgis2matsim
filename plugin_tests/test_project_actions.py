@@ -74,13 +74,17 @@ def test_action_specs_expone_slot_bound_y_va_primera_en_datos():
     plugin = _FakePlugin()
     specs = project_actions.action_specs(plugin)
 
-    assert len(specs) == 1
+    assert len(specs) == 2
     spec = specs[0]
     assert spec["title"] == "Nuevo Proyecto QGIS2MATSim…"
     assert spec["object_name"] == "qgis2matsimNewProject"
     assert spec["checkable"] is False
     assert spec["slot"] == plugin._new_project
     assert spec["slot"].__self__ is plugin
+    # Segunda acción de «Datos»: la demo (ver test_demo_scenario.py).
+    demo_spec = specs[1]
+    assert demo_spec["object_name"] == project_actions.DEMO_ACTION
+    assert demo_spec["slot"] == plugin._load_demo_scenario
 
 
 def test_project_request_es_inmutable_y_tiene_defaults():

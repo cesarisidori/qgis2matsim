@@ -170,6 +170,8 @@ def _jar(tmp_path, entries=(ENTRY,), name="matsim.jar"):
 def _fake_java(tmp_path, name="java.exe"):
     path = tmp_path / name
     path.write_text("", encoding="utf-8")
+    # validate_toolchain exige X_OK en POSIX (ver test_run_logic._fake_java).
+    os.chmod(path, 0o755)
     return path
 
 

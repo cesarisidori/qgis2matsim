@@ -42,6 +42,26 @@ NEW_PROJECT_TITLE = "Nuevo Proyecto QGIS2MATSim…"
 #: procesos ni timers, así que no necesita `shutdown()`.
 DIALOG_ATTRS = ("new_project_dialog",)
 
+#: objectName de la QAction «Cargar escenario de demostración…».
+DEMO_ACTION = "qgis2matsimLoadDemo"
+#: Título exacto de la acción en el menú «Datos».
+DEMO_TITLE = "Cargar escenario de demostración…"
+#: Carpeta del escenario demo, dentro del directorio del plugin (viaja en el
+#: ZIP empaquetado; ver `scripts/package_plugin.py`). En un checkout de
+#: desarrollo existe porque el árbol del plugin la incluye.
+DEMO_DIR_NAME = "demo_berlin"
+
+
+def demo_scenario_dir(plugin_dir: str | None = None) -> str:
+    """Ruta absoluta del escenario demo incluido con el plugin.
+
+    `plugin_dir` es ``MatsimPlugin.plugin_dir``; si no llega (mixin instanciado
+    suelto en tests), cae al directorio de este módulo, que vive en el plugin.
+    """
+    base = plugin_dir or os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, DEMO_DIR_NAME)
+
+
 DEFAULT_PROJECT_NAME = "Proyecto MATSim"
 LAST_PROJECT_DIR_SETTING = "QGIS2MATSim/lastProjectDir"
 
@@ -514,17 +534,52 @@ class ProjectSetupActions:
         level = Qgis.Success if loaded and not missing else Qgis.Warning
         self._notify_project(message, level)
 
+    def _load_demo_scenario(self, _checked=False):
+        """«Cargar escenario de demostración…»: abre la importación pre-cargada.
+
+        Resuelve la carpeta ``demo_berlin/`` incluida con el plugin y lanza el
+        MISMO camino que la importación manual (`_open_import_dialog`), con el
+        campo del escenario ya relleno: el usuario ve el formulario de siempre
+        (GPKG destino, CRS, límite de población) y confirma con OK. Si la
+        carpeta no existe (instalación sin los datos del demo) avisa y no
+        crashea.
+        """
+        from qgis.core import Qgis
+
+        demo_dir = demo_scenario_dir(
+            getattr(self, "plugin_dir", None))
+        if not os.path.isdir(demo_dir):
+            self._notify_project(
+                f"No se encontró el escenario de demostración: falta la "
+                f"carpeta '{demo_dir}'. Reinstala el plugin desde el ZIP "
+                "oficial (scripts/package_plugin.py) para tenerla.",
+                Qgis.Warning)
+            return
+        opener = getattr(self, "_open_import_dialog", None)
+        if opener is None:  # pragma: no cover - MatsimPlugin siempre la tiene
+            self._notify_project(
+                "No se pudo abrir la importación del escenario de "
+                "demostración.", Qgis.Critical)
+            return
+        opener(scenario_dir=demo_dir)
+
 
 def action_specs(plugin) -> list[dict]:
     """Especificaciones de acción para que `mainPlugin` cree la QAction.
 
     `slot` es el bound method (listo para `action.triggered.connect`); el
-    dueño del menú decide icono y agrupación. Esta acción va primera en
-    «Datos».
+    dueño del menú decide icono y agrupación. «Nuevo Proyecto» va primera en
+    «Datos»; la demo de demostración va segunda, justo antes de la
+    importación manual.
     """
     return [{
         "title": NEW_PROJECT_TITLE,
         "object_name": NEW_PROJECT_ACTION,
         "slot": plugin._new_project,
+        "checkable": False,
+    }, {
+        "title": DEMO_TITLE,
+        "object_name": DEMO_ACTION,
+        "slot": plugin._load_demo_scenario,
         "checkable": False,
     }]

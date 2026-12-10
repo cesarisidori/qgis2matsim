@@ -10,7 +10,9 @@ la raíz (``qgis2matsim/``), no los archivos sueltos::
 El contenido se deriva de ``plugin/qgis2matsim/`` (todos los archivos de
 distribución) menos los patrones excluidos, más el núcleo ``src/matsimkit/**``
 que se publica bajo ``qgis2matsim/src/matsimkit/`` (así viaja
-``config_enrich.py``, el post-proceso del config que Hannover exigió).
+``config_enrich.py``, el post-proceso del config que Hannover exigió), más el
+escenario de demostración ``plugin/qgis2matsim/demo_berlin/`` que viaja como
+datos del plugin (``qgis2matsim/demo_berlin/``).
 ``REQUIRED_FILES`` fija el manifiesto mínimo que el repositorio y la carga del
 plugin necesitan. No viajan ``__pycache__``, ``*.pyc``, tests, notas ni
 archivos ocultos.
@@ -63,6 +65,18 @@ GPL_TEXT_MARKERS = (
     "END OF TERMS AND CONDITIONS",
 )
 
+#: Escenario de demostración que viaja como datos del plugin (lo usa la acción
+#: «Cargar escenario de demostración…»; se resuelve relativo al plugin ya
+#: instalado, no a la raíz del repo).
+DEMO_DIR_NAME = "demo_berlin"
+DEMO_FILES = (
+    "config.xml",
+    "counts_ejemplo.xml",
+    "network.xml",
+    "population.xml",
+    "vehicles.xml",
+)
+
 #: Archivos que deben estar sí o sí en el ZIP (rutas relativas al plugin).
 REQUIRED_FILES = (
     "__init__.py",
@@ -91,6 +105,7 @@ REQUIRED_FILES = (
     "LICENSE",
     MIT_LICENSE_NAME,
     f"{CORE_ZIP_PREFIX}/config_enrich.py",
+    *(f"{DEMO_DIR_NAME}/{name}" for name in DEMO_FILES),
 )
 
 #: Campos de ``[general]`` que plugins.qgis.org exige en metadata.txt.
