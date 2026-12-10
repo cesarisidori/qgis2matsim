@@ -98,3 +98,92 @@ def test_open_simwrapper_sin_salida_no_arranca(qgis_app, monkeypatch):
     finally:
         dock.shutdown()
         dock.deleteLater()
+
+
+# ------------------------------------------------ toggle del dock en mainPlugin
+
+class _Bar:
+    def __init__(self):
+        self.calls = []
+
+    def pushCritical(self, title, message):
+        self.calls.append(("critical", title, message))
+
+
+class _DockIface:
+    """Iface mínimo que añade los docks a una ventana real de Qt."""
+
+    def __init__(self, window):
+        self._window = window
+        self.bar = _Bar()
+        self.docks = []
+
+    def mainWindow(self):
+        return self._window
+
+    def messageBar(self):
+        return self.bar
+
+    def addDockWidget(self, area, dock):
+        self._window.addDockWidget(area, dock)
+        self.docks.append(dock)
+
+    def removeDockWidget(self, dock):
+        pass
+
+
+def _plugin_with_window(monkeypatch):
+    from qgis2matsim import mainPlugin
+    from qgis2matsim import run_panel as run_module
+
+    monkeypatch.setattr(run_module.RunPanel, "_restore_settings",
+                        lambda self: None)
+    from qgis2matsim.run_logic import RunConfig
+    monkeypatch.setattr(run_module, "load_toolchain", lambda _s: RunConfig())
+
+    from qgis.PyQt.QtWidgets import QMainWindow
+    window = QMainWindow()
+    window.show()  # sin padre visible, isVisible() de un hijo es siempre False
+    plugin = mainPlugin.MatsimPlugin(_DockIface(window))
+    return plugin, window
+
+
+def test_toggle_run_panel_muestra_y_eleva_el_dock(qgis_app, monkeypatch):
+    plugin, window = _plugin_with_window(monkeypatch)
+    from qgis.PyQt.QtWidgets import QDockWidget
+
+    raised = []
+    monkeypatch.setattr(QDockWidget, "raise_",
+                        lambda self: raised.append(self))
+    try:
+        plugin._toggle_run_panel(True)
+        dock = plugin.run_dock
+        assert dock is not None
+        assert dock.window() is window
+        assert dock in window.findChildren(QDockWidget)
+        assert dock.isVisible()
+        # La pestaña del dock tabificado queda delante.
+        assert raised == [dock]
+
+        plugin._toggle_run_panel(False)
+        assert dock.isVisible() is False
+        assert raised == [dock]  # checked=False no eleva
+    finally:
+        plugin.unload()
+        window.deleteLater()
+
+
+def test_toggle_run_panel_dos_veces_no_crea_dos_docks(qgis_app, monkeypatch):
+    plugin, window = _plugin_with_window(monkeypatch)
+    from qgis.PyQt.QtWidgets import QDockWidget
+    try:
+        plugin._toggle_run_panel(True)
+        first = plugin.run_dock
+        plugin._toggle_run_panel(False)
+        plugin._toggle_run_panel(True)
+        assert plugin.run_dock is first
+        assert plugin.iface.docks == [first]
+        assert len(window.findChildren(QDockWidget)) == 1
+    finally:
+        plugin.unload()
+        window.deleteLater()

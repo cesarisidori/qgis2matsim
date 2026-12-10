@@ -639,6 +639,11 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         try:
             dock = self._ensure_run_dock()
             dock.setVisible(bool(checked))
+            if checked:
+                # Al tabificar QGIS el dock puede quedar detrás de otra
+                # pestaña: show()/raise_() ponen su pestaña delante.
+                dock.show()
+                dock.raise_()
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
             QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Critical)
             self.iface.messageBar().pushCritical(
