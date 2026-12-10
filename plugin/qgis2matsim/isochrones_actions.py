@@ -5,7 +5,8 @@ sobre la tupla de links); este módulo aporta la parte de sesión y la UI
 (siguiendo el patrón de `changesets_actions`):
 
 - extracción de links/nodos desde las capas del proyecto
-  («MATSim links»/«MATSim nodes», que reconoce `session_layers._layer_table`);
+  (capas de sesión reconocidas por su fuente mk_nodes/mk_links o, por
+  fallback, por sus campos);
 - `IsochroneDialog` (Qt a demanda, programático como `ChangesetsDialog`) y
   `IsochroneActions`, el mixin que abre el diálogo desde el menú «Análisis»;
 - materialización en el proyecto de la capa de puntos alcanzables y su
@@ -17,8 +18,9 @@ cargándose sin el núcleo."""
 
 from __future__ import annotations
 
+import re
+
 from .qt_compat import ACCEPTED
-from . import session_layers
 
 ISOCHRONE_ACTION = "qgis2matsimIsochrone"
 ISOCHRONE_TITLE = "Calcular Isócrona…"
@@ -30,6 +32,24 @@ DEFAULT_MINUTES = 15
 MIN_MINUTES = 5
 MAX_MINUTES = 120
 
+#: Fuente OGR de las tablas de sesión: ``ruta.gpkg|layername=mk_nodes``.
+#: El NOMBRE de la capa en el proyecto es irrelevante (puede ser
+#: «Resultados», «Output Network», …); lo que cuenta es el GPKG y su
+#: tabla interna.
+_SOURCE_TABLE_RE = re.compile(
+    r"(.+\.gpkg)\|[^|]*layername=(mk_nodes|mk_links)\b", re.IGNORECASE)
+
+#: Cualquier tabla mk_* del GPKG de sesión en la fuente (para excluir
+#: mk_stops/mk_facilities del fallback por campos).
+_SESSION_TABLE_RE = re.compile(r"[^|]*layername=(mk_\w+)\b", re.IGNORECASE)
+
+#: Mensaje crítico cuando no hay red en el proyecto.
+NO_SESSION_NETWORK_MESSAGE = (
+    "No encontré capas de la red MATSim (tabla mk_nodes/mk_links del "
+    "GeoPackage de sesión, o capas con campos id/x/y y from_id/to_id). "
+    "Abre el GeoPackage de la sesión o carga un escenario de "
+    "demostración (menú Datos).")
+
 #: Nombres alternativos aceptados por campo (mk_links usa id/from_id/to_id).
 _LINK_FIELDS = {
     "id": ("id", "link_id"),
@@ -38,6 +58,13 @@ _LINK_FIELDS = {
     "length": ("length",),
     "freespeed": ("freespeed",),
 }
+
+#: Campos mínimos que debe tener una capa para usarse por fallback
+#: (sin match por fuente): nodos = id + x + y; links = id/from_id/to_id
+#: (con las variantes de `_LINK_FIELDS`).
+_NODE_REQUIRED_FIELDS = (("id",), ("x",), ("y",))
+_LINK_REQUIRED_FIELDS = (_LINK_FIELDS["id"], _LINK_FIELDS["from"],
+                         _LINK_FIELDS["to"])
 
 
 try:
@@ -252,19 +279,102 @@ def create_isochrone_layers(project, reachable, nodes, node_id: str,
     return {"points": points, "polygon": polygon}
 
 
+def _nodes_from_links(links_layer) -> dict:
+    """``{node_id: (x, y)}`` derivado de los EXTREMOS de los links.
+
+    Cuando solo hay capa de links (p. ej. la red de resultados
+    «Resultados» con id/from_id/to_id y geometría de línea), las
+    coordenadas de los nodos salen del primer y último vértice de cada
+    link. El primer seen gana (``setdefault``); los links sin from/to o
+    sin geometría válida se saltan.
+    """
+    if links_layer is None or not links_layer.isValid():
+        return {}
+    names = {f.name(): i for i, f in enumerate(links_layer.fields())}
+    idx = {}
+    for key in ("id", "from", "to"):
+        found = next((names[c] for c in _LINK_FIELDS[key] if c in names),
+                     None)
+        if found is None:
+            return {}  # sin id/from/to no se pueden identificar extremos
+        idx[key] = found
+    out: dict = {}
+    for feature in links_layer.getFeatures():
+        attrs = feature.attributes()
+        from_id = attrs[idx["from"]]
+        to_id = attrs[idx["to"]]
+        if from_id in (None, "") or to_id in (None, ""):
+            continue
+        geom = feature.geometry()
+        if geom is None or geom.isNull() or geom.isEmpty():
+            continue
+        points = geom.asPolyline()
+        if not points and geom.isMultipart():
+            parts = geom.asMultiPolyline()
+            points = parts[0] if parts else []
+        if len(points) < 2:
+            continue
+        out.setdefault(str(from_id), (points[0].x(), points[0].y()))
+        out.setdefault(str(to_id), (points[-1].x(), points[-1].y()))
+    return out
+
+
+def _layer_source_table(layer) -> str | None:
+    """Tabla mk_* del GPKG de sesión desde la FUENTE de la capa, o ``None``.
+
+    Las capas de resultados de simulación aparecen con nombres arbitrarios
+    («Resultados», «Output Network», …), pero su source lleva
+    ``ruta.gpkg|layername=mk_nodes``/``mk_links``: se reconoce por el
+    GeoPackage y la tabla interna, ignorando el nombre de la capa.
+    """
+    match = _SOURCE_TABLE_RE.match(layer.source() or "")
+    return match.group(2) if match else None
+
+
+def _layer_has_fields(layer, required) -> bool:
+    """``True`` si la capa trae los `required` (tupla de slots con alias)."""
+    present = {f.name().lower() for f in layer.fields()}
+    return all(any(alias.lower() in present for alias in options)
+               for options in required)
+
+
 def _session_layers():
-    """(nodes_layer, links_layer) del GPKG de sesión en el proyecto."""
+    """(nodes_layer, links_layer) de la red de sesión en el proyecto.
+
+    Se reconoce en primer lugar por FUENTE: capas OGR cuyo source apunta a
+    la tabla interna ``mk_nodes``/``mk_links`` de un GeoPackage de sesión
+    (con cualquier nombre de capa). Si no hay match por fuente, acepta por
+    CAMPOS: cualquier capa vectorial con id/x/y (nodos) o
+    id/from_id/to_id (links). Preferencia: fuente mk_* > campos.
+
+    El fallback de campos acepta INTENCIONALMENTE la capa de red de
+    resultados de simulación («Resultados», con id/capacity/from_id/to_id
+    y los nodos con id/x/y): calcular isócronas sobre la red simulada es
+    el objetivo. En cambio, las tablas `mk_stops`/`mk_facilities` (que
+    también traen id/x/y) quedan EXCLUIDAS por fuente negativa: no son
+    nodos de red.
+    """
     from qgis.core import QgsProject
 
-    nodes_layer = links_layer = None
+    by_source: dict = {}
+    by_fields: dict = {}
     for layer in QgsProject.instance().mapLayers().values():
         if not hasattr(layer, "fields"):
             continue
-        table = session_layers._layer_table(layer)
-        if table == "mk_nodes" and nodes_layer is None:
-            nodes_layer = layer
-        elif table == "mk_links" and links_layer is None:
-            links_layer = layer
+        table = _layer_source_table(layer)
+        if table is not None:
+            by_source.setdefault(table, layer)
+            continue
+        match = _SESSION_TABLE_RE.search(layer.source() or "")
+        if match and match.group(1).lower() in ("mk_stops",
+                                                "mk_facilities"):
+            continue  # id/x/y de paradas/instalaciones no son nodos de red
+        if _layer_has_fields(layer, _NODE_REQUIRED_FIELDS):
+            by_fields.setdefault("nodes", layer)
+        if _layer_has_fields(layer, _LINK_REQUIRED_FIELDS):
+            by_fields.setdefault("links", layer)
+    nodes_layer = by_source.get("mk_nodes") or by_fields.get("nodes")
+    links_layer = by_source.get("mk_links") or by_fields.get("links")
     return nodes_layer, links_layer
 
 
@@ -341,21 +451,34 @@ class IsochroneActions:
         iface = self.iface
         try:
             nodes_layer, links_layer = _session_layers()
-            if nodes_layer is None or links_layer is None:
+            if links_layer is None:
                 iface.messageBar().pushCritical(
-                    "QGIS2MATSim",
-                    "Carga una sesión con las capas «MATSim nodes» "
-                    "(mk_nodes) y «MATSim links» (mk_links) antes de "
-                    "calcular una isócrona (no se encontraron en el "
-                    "proyecto).")
+                    "QGIS2MATSim", NO_SESSION_NETWORK_MESSAGE)
                 return
-            nodes = _collect_nodes(nodes_layer)
+            nodes = _collect_nodes(nodes_layer) \
+                if nodes_layer is not None else {}
+            if not nodes:
+                # Sin capa de nodos (o vacía): deriva las coordenadas de
+                # los EXTREMOS de la geometría de los links (red simulada
+                # «Resultados» sin mk_nodes).
+                nodes = _nodes_from_links(links_layer)
             links = _collect_links(links_layer)
             if not nodes:
-                iface.messageBar().pushCritical(
-                    "QGIS2MATSim",
-                    "La capa «MATSim nodes» no tiene nodos con id/x/y: "
-                    "importa la red antes de calcular una isócrona.")
+                if nodes_layer is None:
+                    iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        "No hay capa de nodos y los links no traen "
+                        "coordenadas en sus extremos (geometría de línea "
+                        "ausente o vacía): las isócronas necesitan las "
+                        "coordenadas de los extremos de los links. Abre "
+                        "el GeoPackage de la sesión o carga un escenario "
+                        "de demostración (menú Datos).")
+                else:
+                    iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        "La capa «MATSim nodes» no tiene nodos con id/x/y "
+                        "y los links no traen coordenadas en sus extremos: "
+                        "importa la red antes de calcular una isócrona.")
                 return
             dialog = create_isochrone_dialog(
                 iface, sorted(nodes))
@@ -369,12 +492,14 @@ class IsochroneActions:
             created = create_isochrone_layers(
                 QgsProject.instance(),
                 reachable, nodes, source, minutes, mode,
-                nodes_layer.crs())
+                nodes_layer.crs() if nodes_layer is not None
+                else links_layer.crs())
             if created["polygon"] is None:
                 iface.messageBar().pushWarning(
                     "QGIS2MATSim",
                     f"Isócrona: menos de 3 nodos alcanzables con "
-                    f"coordenada en «MATSim nodes» desde «{source}» en "
+                    f"coordenada (capa de nodos o extremos de los links) "
+                    f"desde «{source}» en "
                     f"{minutes} min ({mode}); solo se creó la capa de "
                     "puntos, sin polígono.")
             else:

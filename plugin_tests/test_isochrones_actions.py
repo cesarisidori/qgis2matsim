@@ -305,3 +305,216 @@ def test_collect_links_acepta_campos_alternativos(qgis_app):
 
     links = isochrones_actions._collect_links(layer)
     assert links == [("k1", "a", "b", 100.0, 10.0)]
+
+
+# ------------------------------------------ reconocimiento por fuente/campos
+
+def _write_gpkg_network(gpkg_path, nodes, links):
+    """Escribe mk_nodes/mk_links en un GPKG nuevo y devuelve su ruta."""
+    from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY,
+                           QgsVectorFileWriter, QgsVectorLayer)
+
+    nodes_layer = QgsVectorLayer(
+        "Point?field=id:string&field=x:double&field=y:double",
+        "nodes", "memory")
+    features = []
+    for node_id, (x, y) in nodes.items():
+        feature = QgsFeature(nodes_layer.fields())
+        feature.setAttributes([node_id, x, y])
+        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, y)))
+        features.append(feature)
+    nodes_layer.dataProvider().addFeatures(features)
+
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "mk_nodes"
+    QgsVectorFileWriter.writeAsVectorFormatV3(
+        nodes_layer, gpkg_path,
+        nodes_layer.transformContext(), options)
+
+    links_layer = QgsVectorLayer(
+        "LineString?field=id:string&field=from_id:string&field=to_id:string"
+        "&field=length:double&field=freespeed:double", "links", "memory")
+    features = []
+    for link_id, src, dst, length, freespeed in links:
+        feature = QgsFeature(links_layer.fields())
+        feature.setAttributes([link_id, src, dst, length, freespeed])
+        p1 = QgsPointXY(*nodes[src])
+        p2 = QgsPointXY(*nodes[dst])
+        feature.setGeometry(QgsGeometry.fromPolylineXY([p1, p2]))
+        features.append(feature)
+    links_layer.dataProvider().addFeatures(features)
+
+    options = QgsVectorFileWriter.SaveVectorOptions()
+    options.driverName = "GPKG"
+    options.layerName = "mk_links"
+    options.actionOnExistingFile = \
+        QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    QgsVectorFileWriter.writeAsVectorFormatV3(
+        links_layer, gpkg_path,
+        links_layer.transformContext(), options)
+    return gpkg_path
+
+
+def test_session_layers_encuentra_capas_por_fuente_con_nombres_alterados(
+        qgis_app, tmp_path):
+    from qgis.core import QgsProject, QgsVectorLayer
+
+    gpkg = _write_gpkg_network(str(tmp_path / "sesion.gpkg"), NODES, LINKS)
+    project = QgsProject.instance()
+    try:
+        nodes_layer = QgsVectorLayer(gpkg + "|layername=mk_nodes",
+                                     "Resultados", "ogr")
+        links_layer = QgsVectorLayer(gpkg + "|layername=mk_links",
+                                     "Output Network", "ogr")
+        assert nodes_layer.isValid() and links_layer.isValid()
+        project.addMapLayer(nodes_layer)
+        project.addMapLayer(links_layer)
+
+        found_nodes, found_links = isochrones_actions._session_layers()
+        assert found_nodes is nodes_layer
+        assert found_links is links_layer
+    finally:
+        for layer in list(project.mapLayers().values()):
+            if layer.source().startswith(gpkg):
+                project.removeMapLayer(layer.id())
+
+
+def test_session_layers_encuentra_capas_memory_por_campos(qgis_app):
+    # Sin nombres especiales («MATSim nodes»/«MATSim links») ni fuente
+    # mk_*: se reconocen por los campos id/x/y e id/from_id/to_id.
+    from qgis.core import (QgsFeature, QgsPointXY, QgsProject, QgsGeometry,
+                           QgsVectorLayer)
+
+    project = QgsProject.instance()
+    nodes_layer = QgsVectorLayer(
+        "Point?field=id:string&field=x:double&field=y:double",
+        "Resultados", "memory")
+    feature = QgsFeature(nodes_layer.fields())
+    feature.setAttributes(["a", 0.0, 0.0])
+    feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.0, 0.0)))
+    nodes_layer.dataProvider().addFeature(feature)
+    links_layer = QgsVectorLayer(
+        "LineString?field=id:string&field=from_id:string&field=to_id:string"
+        "&field=length:double&field=freespeed:double",
+        "Output Network", "memory")
+    feature = QgsFeature(links_layer.fields())
+    feature.setAttributes(["l1", "a", "b", 100.0, 10.0])
+    links_layer.dataProvider().addFeature(feature)
+    project.addMapLayer(nodes_layer)
+    project.addMapLayer(links_layer)
+    try:
+        found_nodes, found_links = isochrones_actions._session_layers()
+        assert found_nodes is nodes_layer
+        assert found_links is links_layer
+    finally:
+        project.removeMapLayer(nodes_layer.id())
+        project.removeMapLayer(links_layer.id())
+
+
+def test_session_layers_prefiere_fuente_sobre_campos(qgis_app, tmp_path):
+    # Orden de preferencia: fuente mk_* > campos (el caso antiguo con
+    # capas «MATSim nodes/links» de memoria sigue resolviéndose).
+    from qgis.core import QgsProject, QgsVectorLayer
+
+    gpkg = _write_gpkg_network(str(tmp_path / "sesion.gpkg"), NODES, LINKS)
+    project = QgsProject.instance()
+    ogr_nodes = QgsVectorLayer(gpkg + "|layername=mk_nodes",
+                               "Resultados", "ogr")
+    ogr_links = QgsVectorLayer(gpkg + "|layername=mk_links",
+                               "Output Network", "ogr")
+    mem_nodes = _add_nodes_layer(project, NODES)
+    mem_links = _add_links_layer(project, LINKS)
+    try:
+        project.addMapLayer(ogr_nodes)
+        project.addMapLayer(ogr_links)
+        assert ogr_nodes.isValid() and ogr_links.isValid()
+
+        found_nodes, found_links = isochrones_actions._session_layers()
+        assert found_nodes is ogr_nodes
+        assert found_links is ogr_links
+    finally:
+        for layer in list(project.mapLayers().values()):
+            if layer.source().startswith(gpkg) \
+                    or layer in (mem_nodes, mem_links):
+                project.removeMapLayer(layer.id())
+
+
+def _add_links_layer_with_geometry(project, links, nodes):
+    """Capa memory de links CON geometría de línea (extremos reales)."""
+    from qgis.core import (QgsFeature, QgsGeometry, QgsPointXY,
+                           QgsVectorLayer)
+
+    layer = QgsVectorLayer(
+        "LineString?field=id:string&field=from_id:string"
+        "&field=to_id:string&field=length:double&field=freespeed:double",
+        "Output Network", "memory")
+    features = []
+    for link_id, src, dst, length, freespeed in links:
+        feature = QgsFeature(layer.fields())
+        feature.setAttributes([link_id, src, dst, length, freespeed])
+        p1 = QgsPointXY(*nodes[src])
+        p2 = QgsPointXY(*nodes[dst])
+        feature.setGeometry(QgsGeometry.fromPolylineXY([p1, p2]))
+        features.append(feature)
+    layer.dataProvider().addFeatures(features)
+    layer.updateExtents()
+    project.addMapLayer(layer)
+    return layer
+
+
+def test_isocrona_con_solo_capa_de_links_con_geometria(qgis_app,
+                                                      monkeypatch):
+    # Solo la capa de links («Output Network», memory, con polilíneas
+    # reales): los nodos se derivan de los EXTREMOS de los links.
+    from qgis.core import QgsProject
+
+    project = QgsProject.instance()
+    links_layer = _add_links_layer_with_geometry(project, LINKS, NODES)
+    try:
+        found_nodes, found_links = isochrones_actions._session_layers()
+        assert found_nodes is None
+        assert found_links is links_layer
+
+        calls = []
+        monkeypatch.setattr(
+            isochrones_actions, "create_isochrone_dialog",
+            lambda iface, ids: _fake_dialog("a", 15, "car", calls))
+        plugin = _fake_plugin()
+        plugin._open_isochrone()
+
+        assert calls == [("a", 15, "car")]
+        assert not plugin.iface.bar.critical
+        assert "4 nodos alcanzables" in plugin.iface.bar.info[0]
+        points = project.mapLayersByName(
+            "Isócrona (a, 15 min, car): nodos")
+        assert len(points) == 1
+        coords = {f["id"]: (f.geometry().asPoint().x(),
+                            f.geometry().asPoint().y())
+                  for f in points[0].getFeatures()}
+        # Coordenadas de los EXTREMOS de los links (primer seen gana).
+        assert coords == {"a": (0.0, 0.0), "b": (100.0, 0.0),
+                          "c": (0.0, 100.0), "d": (200.0, 0.0)}
+    finally:
+        project.removeMapLayer(links_layer.id())
+        for layer in list(project.mapLayers().values()):
+            if layer.name().startswith("Isócrona ("):
+                project.removeMapLayer(layer.id())
+
+
+def test_sin_capas_de_sesion_mensaje_explica_como_cargar(qgis_app,
+                                                        monkeypatch):
+    from qgis.core import QgsProject
+
+    project = QgsProject.instance()
+    for layer in list(project.mapLayers().values()):
+        name = getattr(layer, "name", lambda: "")()
+        if name in ("MATSim nodes", "MATSim links"):
+            project.removeMapLayer(layer.id())
+    plugin = _fake_plugin()
+    plugin._open_isochrone()
+    assert plugin.iface.bar.critical
+    assert "GeoPackage de la sesión" in plugin.iface.bar.critical[0]
+    assert "mk_nodes/mk_links" in plugin.iface.bar.critical[0]
+    assert plugin.iface.bar.critical[0] \
+        == isochrones_actions.NO_SESSION_NETWORK_MESSAGE

@@ -133,3 +133,85 @@ def test_hora_pico_seleccionada_o_por_mayor_volumen():
     selected, hour = vc_logic.volumes_for_hour(hourly, hour=1)
     assert hour == 1
     assert selected == {"l1": 100, "l2": 500}
+
+
+# ------------------------------------------------- escalera V/C → LOS HCM
+
+
+def test_diario_volumen_alto_capacidad_baja_escalera_los():
+    """Escalera de letras HCM con volumen alto y capacidad baja.
+
+    Umbrales (exclusivos por debajo): A < 0.4, B < 0.6, C < 0.7,
+    D < 0.9, E < 1.0, y ≥ 1.0 es F. Base diaria, k=0.1, fcf=1.0:
+    ratio = (volume × 0.1) / 600.
+    """
+    # (3000 × 0.1) / 600 = 0.500 → LOS B (≥ 0.4; el caso A con 0.333 es
+    # correcto por HCM y lo cubre test_umbrales_hcm_compartidos).
+    ratio = vc_logic.vc_ratio(
+        3000, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(0.5, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "B"
+
+    # (3900 × 0.1) / 600 = 0.650 → LOS C.
+    ratio = vc_logic.vc_ratio(
+        3900, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(0.65, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "C"
+
+    # (4800 × 0.1) / 600 = 0.800 → LOS D.
+    ratio = vc_logic.vc_ratio(
+        4800, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(0.8, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "D"
+
+    # (7000 × 0.1) / 600 = 1.167 ≥ 1.0 → LOS F (por encima del umbral de E).
+    ratio = vc_logic.vc_ratio(
+        7000, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(1.1667, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "F"
+
+    # (8000 × 0.1) / 600 = 1.333 → LOS F.
+    ratio = vc_logic.vc_ratio(
+        8000, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(1.3333, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "F"
+
+    # Volumen ajustado para caer dentro del rango E [0.9, 1.0):
+    # (5700 × 0.1) / 600 = 0.95 → LOS E.
+    ratio = vc_logic.vc_ratio(
+        5700, 600, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert ratio == pytest.approx(0.95)
+    assert vc_logic.los_class(ratio) == "E"
+
+
+def test_diario_flow_capacity_factor_anula_la_muestra_de_demanda():
+    """Con flowCapacityFactor=0.1 (muestra del 10 %, como la corrida real)
+    qsim escala capacidad Y demanda por igual: el fcf se divide dentro de
+    la capacidad y el k_factor ya reduce la demanda, así que el ratio se
+    dispara: (2000 × 0.1) / (600 × 0.1) = 200/60 ≈ 3.33 → LOS F.
+    (Un V/C > 1 sólo es coherente si la demanda supera la capacidad
+    efectiva de la hora; aquí el fcf NO debe anularse con la muestra.)"""
+    ratio = vc_logic.vc_ratio(
+        2000, 600, basis=vc_logic.BASIS_DAILY,
+        k_factor=0.1, flow_capacity_factor=0.1)
+    assert ratio == pytest.approx(3.3333, abs=1e-3)
+    assert vc_logic.los_class(ratio) == "F"
+
+
+def test_diario_sample_scale_divide_la_capacidad():
+    """`sample_scale` se aplica a la capacidad, no al volumen: la demanda
+    de una corrida muestreada YA viene escalada al 100 % en linkstats, así
+    que dividir la capacidad por la muestra (× 100) no debe tocarse al
+    volumen. (2000 × 0.1) / (600 × 100) = 200/60000 ≈ 0.0033 → LOS A."""
+    ratio = vc_logic.vc_ratio(
+        2000, 600, basis=vc_logic.BASIS_DAILY,
+        k_factor=0.1, sample_scale=100)
+    assert ratio == pytest.approx(0.003333, abs=1e-6)
+    assert vc_logic.los_class(ratio) == "A"
+
+
+def test_capacidad_cero_o_negativa_es_sin_dato():
+    """capacidad ≤ 0 no puede dar V/C: None y '' (sin dato), nunca crash."""
+    assert vc_logic.vc_ratio(2000, 0, basis=vc_logic.BASIS_DAILY) is None
+    assert vc_logic.vc_ratio(2000, -600, basis=vc_logic.BASIS_DAILY) is None
+    assert vc_logic.los_class(None) == vc_logic.LOS_NONE == ""
