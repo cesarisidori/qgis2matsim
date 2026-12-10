@@ -42,6 +42,7 @@ from .eqasim_actions import (DIALOG_ATTRS as EQASIM_DIALOG_ATTRS,
                              EQASIM_ACTION, EqasimActions,
                              action_specs as eqasim_action_specs)
 from .import_logic import warmup_pyproj
+from .isochrones_actions import ISOCHRONE_ACTION, IsochroneActions
 from .network_edits import NetworkEdits
 from .network_edits_tools import NetworkEditsTools
 from .network_tools_actions import NetworkToolsActions
@@ -96,8 +97,8 @@ MENU_GROUPS = (
     ("Datos", (NEW_PROJECT_ACTION, DEMO_ACTION, IMPORT_ACTION,
                IMPORT_OSM_ACTION, EQASIM_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
-                  CALIBRATE_ACTION, REPORT_ACTION, LOAD_RESULTS_ACTION,
-                  SIMWRAPPER_ACTION)),
+                  CALIBRATE_ACTION, REPORT_ACTION, ISOCHRONE_ACTION,
+                  LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
     ("Simulación", (RUN_ACTION, TOOLCHAIN_ASSISTANT_ACTION)),
     ("Edición", (EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
                  BIDIRECTIONAL_ACTION, REVERSE_LINK_ACTION,
@@ -108,7 +109,8 @@ MENU_GROUPS = (
 class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                    ProjectSetupActions, OsmImportActions, EqasimActions,
                    TransitActions, ChangesetsActions, ResultsActions,
-                   NetworkEdits, NetworkEditsTools, CalibrationActions):
+                   NetworkEdits, NetworkEditsTools, CalibrationActions,
+                   IsochroneActions):
     """Ciclo de vida del plugin: alta de GUI en initGui y limpieza en unload.
 
     `TaskHost` aporta `_submit_task`/`_run_background`; los demás mixins, los
@@ -257,6 +259,12 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 "Cargar resultados de simulación…",
                 LOAD_RESULTS_ACTION,
                 self._load_simulation_results,
+                icon_path,
+            ),
+            self._create_action(
+                "Calcular Isócrona…",
+                ISOCHRONE_ACTION,
+                self._open_isochrone,
                 icon_path,
             ),
             self._create_action(
