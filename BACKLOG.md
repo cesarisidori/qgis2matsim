@@ -22,12 +22,12 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 - **DTD del config no validado**: la inyección de `outputDirectory` verifica
   XML bien formado + `ConfigDoc.param`, pero no valida contra
   `config_v1/v2.dtd` (no está en el checkout). (`docs/notas-f3.md`)
-- **Resultados como capas (F3.3)**: la detección y carga automática de
-  `output_network`/`output_trips` como capas de QGIS tras la corrida sigue
-  pendiente. (`docs/notas-f3.md`)
-- **SimWrapper directo**: abrir `simwrapper.app` con la carpeta cargada exige
-  servirla (SimWrapper no abre `file://` arbitrario) o usar su API; hoy solo
-  se abre la carpeta con el navegador/SO. (`docs/notas-f3.md`)
+- **SimWrapper directo**: resuelto en lo esencial con el servidor HTTP local
+  de solo lectura (`plugin/qgis2matsim/simwrapper_server.py`, verificado
+  contra el cliente real simwrapper.app). Queda como caveats: el acceso a
+  `http://localhost:<puerto>` puede requerir aceptar el aviso de
+  Local Network Access del navegador, y SimWrapper no abre `file://`
+  arbitrario. (`docs/notas-f3.md`)
 - **Compatibilidad con MATSim real**: el DoD «MATSim parsea sin warnings
   nuevos» se aproxima con reparseo propio y diff canónico R2; el parseo con
   JAR real (`matsimkit doctor --matsim-jar`) sigue `[SUPUESTO]`, y el clone
@@ -50,8 +50,11 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 ## Calibración (F4)
 
-- **Conteos v2 multi-modo**: una estación con varios modos de volumen se
-  reduce a uno (`car` > `any_vehicle` > primero). (`docs/notas-f4.md`)
+- **Conteos v2 multi-modo (EN CURSO)**: una estación con varios modos de
+  volumen se reduce a uno (`car` > `any_vehicle` > primero,
+  `matsimkit/counts.py`); la corrección está en marcha — la comparación por
+  modo contra `output_links.csv` ya existe, falta respetar el modo en la
+  reducción del grupo de volúmenes. (`docs/notas-f4.md`)
 - **Bin de overflow (hora 25)**: con conteos de 24 h y eventos con tráfico
   >24 h, el GEH diario incluye el bin de overflow que el conteo no contiene:
   sesgo conocido, documentado y testeado. (`docs/notas-f4.md`)
@@ -64,15 +67,15 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 - **Topología de entidades EXISTENTES parcialmente editable**: `id` se
   sigue rechazando al editar (el journal localiza entidades por id;
-  renombrar en sitio no tiene semántica de replay). Las ALTAS están
-  soportadas desde 0.9.3 (`Scenario.add_node`/`add_link`) y el CORTE de
-  links desde 0.9.5 (`Scenario.delete_link`/`split_link`: borrar un link
-  preexistente ya journaliza con before/after=None y el undo lo re-crea
-  byte-identical). Borrar NODOS usados y recablear links existentes
-  siguen pendientes (delete explícito de nodos).
-- Corte de link (F5.4) ENTREGADO en 0.9.5: acción «Dividir link en un
-  punto» (menú Edición) parte un link existente en dos mitades sobre un
-  nodo nuevo en el punto del clic (o un nodo interior a ≤1 m; los
+  renombrar en sitio no tiene semántica de replay). Entregado y verificado:
+  altas desde 0.9.3 (`Scenario.add_node`/`add_link`), corte de links desde
+  0.9.5 (`Scenario.delete_link`/`split_link`) y borrado de nodos usados con
+  recableo en cascada + undo R0 (Hito 1 del dictamen del Revisor,
+  `delete_node`). Lo que sigue pendiente es el recableo manual de links
+  hacia un nodo distinto (reconectar sin borrar).
+- Corte de link (F5.4) ENTREGADO en 0.9.5 (nota histórica): acción «Dividir
+  link en un punto» (menú Edición) parte un link existente en dos mitades
+  sobre un nodo nuevo en el punto del clic (o un nodo interior a ≤1 m; los
   extremos del propio link se excluyen para no crear self-loops), con
   journal atómico de las 4 operaciones en el grupo «edit», longitudes
   proporcionales a la DECLARADA, `sync_nodes_table`, confirmación previa

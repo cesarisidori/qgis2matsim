@@ -1,35 +1,47 @@
 # 📝 Borrador — próximos pasos (sesión pendiente de retomar)
 
-Estado (2026-11-19): **0.9.3 en `origin/main`** — el límite de altas del journal quedó resuelto (dibujar nodos/links → «Registrar ediciones de red» → export los añade al XML; undo/redo incluidos). El
-punto 1 original (undo/redo del journal + `permlanes`) quedó entregado en
-0.9.0 y F5.2 está completa con altas de red (0.9.3). Objetivo de fondo: un «MobilityStudio»
-dentro de QGIS.
+Estado (2026-12): **0.10.15 en `origin/main`** — entregados y verificados el
+editor de transporte público (F5.3), los changesets con comparación A vs B
+(F5.4) y la carga automática de resultados como capas (F3.3): el editor TP
+edita paradas/líneas de `transitSchedule.xml` y exporta el schedule con merge
+(`plugin/qgis2matsim/transit_actions.py`, `plugin_tests/test_transit_actions.py`);
+los changesets guardan variantes por grupo del journal y el algoritmo
+Processing «Comparar escenarios A vs B» las contrasta
+(`changesets_actions.py`, `compare_logic.py`, `processing_provider.py`); tras
+cada corrida se detectan `output_network`/`output_trips` y se cargan como
+capas (`run_logic.find_output_network`, `plugin_tests/test_load_results.py`).
+Objetivo de fondo sigue siendo un «MobilityStudio» dentro de QGIS.
 
 ## Puntos siguientes (por prioridad)
 
-1. **Editor de Transporte Público** (F5.3)
-   - Gestión visual de paradas/líneas de `transitSchedule.xml`.
-   - La base ya existe: `TransitScheduleDoc` es editable vía journal y
-     `edit_session` se generaliza pasando los formats que toca.
+1. **Conteos v2 multi-modo** (en curso)
+   - Hoy una estación con volúmenes de varios modos se reduce a uno
+     (`PREFERRED_MODES`: `car` > `any_vehicle` > primero, en
+     `matsimkit/counts.py`). La corrección está en marcha: comparar contra
+     `output_links.csv` por modo ya existe (`calibration.py`,
+     `compare_logic.py`); falta que la reducción del grupo de volúmenes
+     respete el modo en vez de descartar los demás.
 
-2. **Changesets** (F5.4)
-   - Guardar «estados» de edición («Base» vs «Con nueva línea de bus») y
-     comparar resultados entre corridas; natural sobre el journal.
+2. **Load Demo District (Cargar escenario de prueba)** (en curso)
+   - Botón que cargue el escenario `equil` (o uno propio preempaquetado) para
+     probar el flujo completo sin buscar archivos en disco. Sin código aún en
+     el plugin; es el siguiente ítem de UX.
 
-3. **F3.3 — resultados como capas**
-   - Carga automática de `output_network`/`output_trips` tras la corrida;
-   - lado «análisis» del studio (QGIS ya pinta bien los volúmenes).
+3. **Generación de isochronas**
+   - Calcular áreas de accesibilidad a partir de los resultados de MATSim
+     (red + tiempos de viaje). Sin implementación; requiere decidir el motor
+     (grafo propio de `matsimkit/graph.py` vs. herramienta externa).
 
-4. **Publicación de la 0.9.0** (acción del usuario)
-   - Empaquetar `dist/qgis2matsim-0.9.0.zip` (§9 del checklist) y subirlo a
-     <https://plugins.qgis.org> con el OSGeo ID; queda pendiente de
-     aprobación del staff.
+4. **Asignación estática (F4.4)**
+   - Módulo rápido de flujos sin lanzar la simulación completa; sigue
+     pendiente (`docs/notas-f4.md`).
 
 ## Notas de contexto
 
-- Eqasim queda como **proyecto separado** (ver ROADMAP.md); nada del plugin
+- **Eqasim queda como proyecto separado** (ver ROADMAP.md): generador de
+  escenarios base fuera de alcance para este plugin; nada de la publicación
   depende de él.
 - El resto de deuda técnica consolidada: `BACKLOG.md`.
-- Flujo F5.2 para probar a mano: importar escenario → capa «MATSim links» →
-  «Conmutar edición» → cambiar `capacity` → «Registrar ediciones de red» → «Deshacer/Rehacer ediciones de red» →
-  exportar: el XML lleva solo ese cambio (R2).
+- Siguiente acción de publicación (usuario): empaquetar el ZIP de `dist/` y
+  subirlo a <https://plugins.qgis.org> (metadatos, capturas, revisión del
+  repositorio).

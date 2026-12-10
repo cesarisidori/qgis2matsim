@@ -1,4 +1,4 @@
-VERSION 0.9.9 — Hitos 1–4 entregados; Fase 2 entregada; siguiente: publicación
+VERSION 0.10.15 — Hitos 1–5 entregados; Fase 2 entregada; siguiente: publicación
 
 # 🗺️ Roadmap y Backlog de QGIS2MATSim
 
