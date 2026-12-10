@@ -29,7 +29,8 @@ _SPEC.loader.exec_module(counts_logic)
 
 from matsimkit.calibration import (CalibrationResult, calibrate,  # noqa: E402
                                    geh)
-from matsimkit.counts import CountStation, CountsData  # noqa: E402
+from matsimkit.counts import (CountStation, CountsData,  # noqa: E402
+                              CountsError)
 
 
 def _touch(path: Path) -> Path:
@@ -165,7 +166,7 @@ def test_counts_rows_informa_links_ausentes():
     assert missing == ["l2"]  # se lista una vez, no se descarta en silencio
     assert rows == [{
         "link_id": "l1", "volumen_observado": 100.0, "hora": 1,
-        "x": 1.0, "y": 2.0,
+        "modo": "", "x": 1.0, "y": 2.0,
     }]
 
 
@@ -187,7 +188,7 @@ def test_counts_rows_expande_una_fila_por_hora():
     assert all((row["x"], row["y"]) == (1.0, 2.0) for row in horarias)
     assert [row for row in rows if row["link_id"] == "l2"] == [{
         "link_id": "l2", "volumen_observado": 50.0, "hora": 0,
-        "x": 3.0, "y": 4.0,
+        "modo": "", "x": 3.0, "y": 4.0,
     }]
 
 
@@ -209,7 +210,7 @@ def test_geh_rows_redondea_a_flotantes():
     rows = counts_logic.geh_rows(results)
     assert rows[0] == {"link_id": "l1", "observado": 100.0,
                        "modelado": 120.0, "geh": 1.9069,
-                       "geh_max_hora": None}
+                       "geh_max_hora": None, "modo": ""}
     assert rows[1]["modelado"] is None and rows[1]["geh"] is None
 
 
@@ -222,6 +223,77 @@ def test_geh_rows_emite_el_link_id_canonico():
     ]
     rows = counts_logic.geh_rows(results)
     assert [row["link_id"] for row in rows] == ["1", "2", "3"]
+
+
+def test_geh_rows_expone_el_modo_y_las_excluidas_al_final():
+    """counts_v2 multimodo: la fila lleva ``modo`` y la sin GEH va al final."""
+    results = [
+        CalibrationResult("l1", 30.0, None, None, mode="bus",
+                          mode_note="sin vol_bus"),
+        CalibrationResult("l1", 100, 120.0, 1.9069, mode="car"),
+    ]
+    rows = counts_logic.geh_rows(results)
+    assert [row["modo"] for row in rows] == ["car", "bus"]
+    assert rows[0]["geh"] == 1.9069
+    assert rows[1]["geh"] is None
+
+
+def test_counts_rows_lleva_el_modo_de_la_estacion():
+    counts = CountsData(stations=(
+        CountStation(link_id="l1", total=100.0, volumes={1: 100.0},
+                     mode="car"),
+        CountStation(link_id="l1", total=10.0, volumes={1: 10.0},
+                     mode="bus"),
+    ))
+    rows, missing = counts_logic.counts_rows(counts, {"l1": (1.0, 2.0)})
+    assert missing == []
+    assert sorted(row["modo"] for row in rows) == ["bus", "car"]
+    by_mode = {row["modo"]: row["volumen_observado"] for row in rows}
+    assert by_mode == {"car": 100.0, "bus": 10.0}
+
+
+def test_export_multimodo_car_y_bus_en_el_mismo_link():
+    """car+bus en el mismo link: dos estaciones con su modo, sin error de hora."""
+    rows = [
+        {"link_id": "l1", "hora": 1, "volumen_observado": 100.0,
+         "modo": "car", "x": 1.0, "y": 2.0},
+        {"link_id": "l1", "hora": 1, "volumen_observado": 10.0,
+         "modo": "bus", "x": 1.0, "y": 2.0},
+    ]
+    stations, warnings = counts_logic.counts_export_from_rows(rows)
+    # Con 1 hora cubierta el aviso de cobertura es inherente; NO hay error de
+    # hora repetida: car y bus conviven en el mismo link.
+    assert len(warnings) == 1 and "menos de 24" in warnings[0]
+    by_mode = {station.mode: station for station in stations}
+    assert sorted(by_mode) == ["bus", "car"]
+    assert by_mode["car"].volumes == {1: 100.0}
+    assert by_mode["bus"].volumes == {1: 10.0}
+    assert by_mode["car"].total == 100.0 and by_mode["bus"].total == 10.0
+
+
+def test_export_multimodo_rechaza_mismo_link_y_modo():
+    rows = [
+        {"link_id": "l1", "hora": 1, "volumen_observado": 100.0,
+         "modo": "car", "x": 1.0, "y": 2.0},
+        {"link_id": "l1", "hora": 1, "volumen_observado": 120.0,
+         "modo": "car", "x": 1.0, "y": 2.0},
+    ]
+    with pytest.raises(CountsError) as info:
+        counts_logic.counts_export_from_rows(rows)
+    # _long_plan agrupa por (link, modo): car+car repite la hora del link.
+    assert "repite la hora" in str(info.value)
+    assert "modo" in str(info.value)
+
+
+def test_export_multimodo_normaliza_el_caso_del_modo():
+    rows = [
+        {"link_id": "l1", "hora": 1, "volumen_observado": 100.0,
+         "modo": "Car", "x": 1.0, "y": 2.0},
+        {"link_id": "l1", "hora": 1, "volumen_observado": 10.0,
+         "modo": "BUS", "x": 1.0, "y": 2.0},
+    ]
+    stations, _warnings = counts_logic.counts_export_from_rows(rows)
+    assert sorted(station.mode for station in stations) == ["bus", "car"]
 
 
 # --------------------------------------------------------------- mensajes

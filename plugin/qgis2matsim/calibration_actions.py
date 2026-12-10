@@ -441,6 +441,13 @@ class CalibrationActions:
                         f"{report['unmatched']} link(s) del conteo no están en "
                         f"{os.path.basename(volume_source)}: quedan en gris "
                         "(sin GEH).")
+                if report.get("mode_excluded"):
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"{report['mode_excluded']} estación(es) de modos sin "
+                        "volúmenes simulados de su modo (p. ej. counts_v2 de "
+                        "bus contra vol_car): quedan sin GEH en vez de "
+                        "compararse contra otro modo.")
 
             def fail(exc):
                 report_action_error(self.iface, exc,

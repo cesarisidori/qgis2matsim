@@ -325,6 +325,7 @@ def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]])
                     "link_id": link_id,
                     "volumen_observado": float(station.volumes[hour]),
                     "hora": int(hour),
+                    "modo": str(station.mode or ""),
                     "x": point[0],
                     "y": point[1],
                 })
@@ -333,6 +334,7 @@ def counts_rows(counts: "CountsData", midpoints: dict[str, tuple[float, float]])
             "link_id": link_id,
             "volumen_observado": float(station.total),
             "hora": int(station.hour) if station.hour is not None else 0,
+            "modo": str(station.mode or ""),
             "x": point[0],
             "y": point[1],
         })
@@ -345,9 +347,15 @@ def geh_rows(results) -> list[dict]:
     El ``link_id`` sale CANÓNICO (``"1.0"`` → ``"1"``) para que el join de la
     tabla GEH contra la capa de red compare los mismos ids que la capa
     «Conteos» (que también pasa por `canonical_link_id`).
+
+    El campo ``modo`` identifica la estación (counts_v2 multimodo produce una
+    fila por modo). Las estaciones excluidas del GEH por su modo (sin
+    volúmenes simulados propios, ``mode_note``) van AL FINAL: el join de QGIS
+    toma la primera fila que casa, así que una fila sin GEH no tapa a la del
+    modo comparable.
     """
     rows = []
-    for result in results:
+    for result in sorted(results, key=lambda item: bool(item.mode_note)):
         rows.append({
             "link_id": canonical_link_id(result.link_id),
             "observado": float(result.observed),
@@ -355,6 +363,7 @@ def geh_rows(results) -> list[dict]:
             "geh": None if result.geh is None else float(result.geh),
             "geh_max_hora": (None if result.max_hourly_geh is None
                              else float(result.max_hourly_geh)),
+            "modo": str(result.mode or ""),
         })
     return rows
 
@@ -511,6 +520,19 @@ def _row_coord(value):
     return number if math.isfinite(number) else None
 
 
+def _row_mode(row) -> str:
+    """Modo declarado en la fila (columna ``modo``), normalizado.
+
+    Misma normalización que ``matsimkit.counts._check_duplicate_links``:
+    minúsculas y sin espacios; una capa sin columna ``modo`` es el modo
+    heredado (""), legal con cualquier fuente.
+    """
+    mode = row.get("modo")
+    if mode is None:
+        return ""
+    return str(mode).strip().lower()
+
+
 def _wide_plan(rows, schema, link_field, station_field):
     """Estaciones del formato ANCHO (una fila por estación)."""
     from matsimkit.counts import CountsError, CountStation
@@ -549,6 +571,7 @@ def _wide_plan(rows, schema, link_field, station_field):
             volumes=volumes,
             station_id=("" if _is_empty(station_id)
                         else str(station_id).strip()),
+            mode=_row_mode(row),
             x=_row_coord(row.get("x")),
             y=_row_coord(row.get("y")),
         ))
@@ -562,7 +585,7 @@ def _long_plan(rows, schema, link_field, station_field):
 
     hour_field = schema["hour"]
     volume_field = schema["volume"]
-    grouped: dict[str, dict] = {}
+    grouped: dict[tuple[str, str], dict] = {}
     skipped = without = 0
     examples: list[str] = []
     for index, row in enumerate(rows, 1):
@@ -595,7 +618,8 @@ def _long_plan(rows, schema, link_field, station_field):
         if _is_empty(raw_volume):
             skipped += 1
             continue
-        bucket = grouped.setdefault(link, {
+        mode = _row_mode(row)
+        bucket = grouped.setdefault((link, mode), {
             "volumes": {},
             "station_id": "",
             "row": index,
@@ -603,9 +627,12 @@ def _long_plan(rows, schema, link_field, station_field):
             "y": _row_coord(row.get("y")),
         })
         if hour in bucket["volumes"]:
+            detail = f" del modo {mode!r}" if mode else ""
             raise CountsError(
-                f"fila {index}: el link {link!r} repite la hora {hour}; "
-                "counts.xml admite un único volumen por hora y link")
+                f"fila {index}: el link {link!r}{detail} repite la hora "
+                f"{hour}; counts.xml admite un único volumen por hora, link "
+                "y modo (para varios modos del mismo link cada fila debe "
+                "declarar su columna «modo»)")
         bucket["volumes"][hour] = _row_number(
             raw_volume, f"fila {index} ({link!r}): «{volume_field}»")
         if not bucket["station_id"] and not _is_empty(station_id):
@@ -621,39 +648,45 @@ def _long_plan(rows, schema, link_field, station_field):
             total=sum(bucket["volumes"].values()),
             volumes=bucket["volumes"],
             station_id=bucket["station_id"],
+            mode=mode,
             x=bucket["x"],
             y=bucket["y"],
         )
-        for link, bucket in grouped.items()
+        for (link, mode), bucket in grouped.items()
     ]
     origins = [bucket["row"] for bucket in grouped.values()]
     return stations, origins, skipped, without, examples
 
 
 def _check_duplicate_stations(stations, origins) -> None:
-    """Un ``loc_id`` repetido es error accionable (MATSim lo rechaza).
+    """Un par ``(link, modo)`` repetido es error accionable (MATSim lo rechaza).
 
-    Lista cada link repetido con sus pares ``N_Inv``/fila para que el usuario
-    pueda corregir la asignación (típico tras un snapping ambiguo).
+    Varios modos del mismo link son estaciones distintas y legales; repetir el
+    MISMO link y modo no. Lista cada repetido con sus pares ``N_Inv``/fila
+    para que el usuario pueda corregir la asignación (típico tras un snapping
+    ambiguo).
     """
     from matsimkit.counts import CountsError
 
-    grouped: dict[str, list[tuple[int, str]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[int, str]]] = {}
     for station, origin in zip(stations, origins):
-        grouped.setdefault(station.link_id, []).append(
+        mode = (station.mode or "").strip().lower()
+        grouped.setdefault((station.link_id, mode), []).append(
             (origin, station.station_id))
-    duplicates = [link for link, pairs in grouped.items() if len(pairs) > 1]
+    duplicates = [key for key, pairs in grouped.items() if len(pairs) > 1]
     if duplicates:
         parts = []
-        for link in duplicates:
+        for link, mode in duplicates:
+            label = f" (modo {mode!r})" if mode else ""
             pairs = "; ".join(
                 f"{station_id or 'sin N_Inv'} (fila {origin})"
-                for origin, station_id in grouped[link])
-            parts.append(f"{link!r}: {pairs}")
+                for origin, station_id in grouped[(link, mode)])
+            parts.append(f"{link!r}{label}: {pairs}")
         raise CountsError(
             "counts.xml no admite loc_id duplicados: dos estaciones caen en "
-            f"el mismo link: {' | '.join(parts)}. Revisa la asignación de "
-            "links (¿el snapping puso dos puntos en el mismo link?)")
+            f"el mismo link y modo: {' | '.join(parts)}. Revisa la asignación "
+            "de links (¿el snapping puso dos puntos en el mismo link? o dos "
+            "estaciones del mismo modo comparten link)")
 
 
 def _export_plan(rows):
@@ -861,6 +894,9 @@ def format_calibration_message(summary: dict, volume_source: str,
     if summary.get("partial"):
         text += (f" {summary['partial']} link(s) con cobertura parcial (sin "
                  "GEH diario).")
+    if summary.get("mode_excluded"):
+        text += (f" {summary['mode_excluded']} estación(es) de modos sin "
+                 "volúmenes simulados de su modo quedan sin GEH.")
     return text
 
 

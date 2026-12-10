@@ -68,23 +68,27 @@ def test_counts_v1_suma_horas_y_coordenadas(tmp_path):
     assert data.name == "n"
 
 
-def test_counts_v2_elige_modo_car_y_convierte_t(tmp_path):
+def test_counts_v2_emite_una_estacion_por_grupo_de_modo(tmp_path):
+    """Cada grupo ``<measurements type="volumes">`` es una estación propia."""
     path = tmp_path / "counts_v2.xml"
     path.write_text(COUNTS_V2, encoding="utf-8")
     data = read_counts(str(path))
     assert data.fmt == "counts_v2"
     assert data.name == "v2"
-    first = data.stations[0]
-    assert first.mode == "car"
-    assert first.volumes == {1: 100.0, 2: 200.0}
-    assert first.total == 300.0
-    assert first.station_id == "s1"
-    assert (first.x, first.y) == (10.5, 20.25)
+    truck, car, daily = data.stations
+    assert truck.mode == "truck"
+    assert truck.volumes == {1: 5.0}
+    assert truck.total == 5.0
+    assert car.mode == "car"
+    assert car.volumes == {1: 100.0, 2: 200.0}
+    assert car.total == 300.0
+    assert car.station_id == "s1"
+    assert (car.x, car.y) == (10.5, 20.25)
     # intervalo diario: un único valor sin desglose horario
-    second = data.stations[1]
-    assert second.volumes == {}
-    assert second.total == 1234.0
-    assert second.interval_s == 86400
+    assert daily.mode == "car"
+    assert daily.volumes == {}
+    assert daily.total == 1234.0
+    assert daily.interval_s == 86400
 
 
 def test_counts_v2_intervalo_de_15_minutos_se_agrega_por_hora(tmp_path):
@@ -126,7 +130,7 @@ def test_counts_xml_zst(tmp_path):
     path = tmp_path / "counts.xml.zst"
     path.write_bytes(zstandard.ZstdCompressor().compress(COUNTS_V2.encode("utf-8")))
     data = read_counts(str(path))
-    assert len(data) == 2
+    assert len(data) == 3
 
 
 @pytest.mark.parametrize("content, message", [

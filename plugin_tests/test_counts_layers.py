@@ -129,7 +129,8 @@ def test_capa_de_conteos_en_memoria(project, qgis_app):
         project, rows, _line_layer().crs())
     assert layer is not None and layer.isValid()
     assert layer.name() == "Conteos"
-    assert layer.fields().names() == ["link_id", "volumen_observado", "hora"]
+    assert layer.fields().names() == [
+        "link_id", "volumen_observado", "hora", "modo"]
     assert layer.crs().authid() == "EPSG:25830"
     features = list(layer.getFeatures())
     assert len(features) == 1
@@ -159,7 +160,7 @@ def test_join_y_renderer_por_reglas(project, qgis_app):
     _table = counts_layers.create_geh_layer(project, rows)
     assert _table is not None and _table.isValid()
     assert _table.fields().names() == [
-        "link_id", "observado", "modelado", "geh", "geh_max_hora"]
+        "link_id", "observado", "modelado", "geh", "geh_max_hora", "modo"]
     assert _table.featureCount() == 2
 
     assert counts_layers.join_geh_layer(network, _table, "id") is True

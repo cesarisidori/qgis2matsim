@@ -43,9 +43,10 @@ Formatos verificados contra matsim-libs master (2026.0):
   1..24 y también se aceptan etiquetas 0..23 de inicio de hora (ver
   `normalize_hour_labels`).
 
-Los conteos se indexan por link igual que ``Counts`` de MATSim
-(``createAndAddMeasureLocation`` lanza si el link ya existe): un link
-repetido es un error accionable, nunca se suma en silencio.
+Los conteos se indexan por ``(link, modo)`` igual que las estaciones de
+counts_v2 (cada ``networkMode`` es una estación propia): un par
+link/modo repetido es un error accionable, nunca se suma en silencio;
+varios modos del mismo link son legales.
 
 Compresión: ``compress.open_binary`` (.gz/.bz2 y .zst con ``zstandard``).
 """
@@ -85,8 +86,8 @@ SECONDS_PER_DAY = 86400
 #: Tipos de ``<measurements>`` que representan volumen (``Measurable.VOLUMES``).
 VOLUME_TYPES = ("volumes", "volume")
 
-#: Modos preferidos al elegir el grupo de medición de counts_v2.
-PREFERRED_MODES = ("car", "any_vehicle")
+#: Modos que cuentan como coche al casar estación contra volúmenes simulados.
+CAR_MODES = frozenset(("car", "any_vehicle"))
 
 #: Prioridad de encabezados CSV para el id del link. El orden importa: "id"
 #: solo se usa si no hay un nombre más específico.
@@ -181,12 +182,42 @@ class CountsData:
         return totals
 
     def hourly_by_link(self) -> dict[str, dict[int, float]]:
-        """Volúmenes por hora y link; vacío si la fuente no es horaria."""
+        """Volúmenes por hora y link; vacío si la fuente no es horaria.
+
+        Suma TODAS las estaciones del link, sea cual sea su modo: es la vista
+        heredada de una fuente de un solo modo. Para comparar por modo usa
+        `hourly_by_mode`.
+        """
         hourly: dict[str, dict[int, float]] = {}
         for station in self.stations:
             if not station.volumes:
                 continue
             bucket = hourly.setdefault(station.link_id, {})
+            for hour, value in station.volumes.items():
+                bucket[hour] = bucket.get(hour, 0.0) + value
+        return hourly
+
+    def observed_by_mode(self) -> dict[tuple[str, str], float]:
+        """Volumen observado por ``(link_id, modo)`` (suma de sus estaciones).
+
+        El modo vacío (CSV, counts_v1) agrupa igual que antes; una fuente
+        counts_v2 multimodo mantiene ``car`` y ``bus`` como entradas separadas
+        para que el GEH compare cada una contra su propio volumen simulado.
+        """
+        totals: dict[tuple[str, str], float] = {}
+        for station in self.stations:
+            key = (station.link_id, (station.mode or "").strip().lower())
+            totals[key] = totals.get(key, 0.0) + station.total
+        return totals
+
+    def hourly_by_mode(self) -> dict[tuple[str, str], dict[int, float]]:
+        """Volúmenes por hora, link y modo; vacío si la fuente no es horaria."""
+        hourly: dict[tuple[str, str], dict[int, float]] = {}
+        for station in self.stations:
+            if not station.volumes:
+                continue
+            bucket = hourly.setdefault(
+                (station.link_id, (station.mode or "").strip().lower()), {})
             for hour, value in station.volumes.items():
                 bucket[hour] = bucket.get(hour, 0.0) + value
         return hourly
@@ -379,9 +410,13 @@ def _stations_v1(elements, path: str):
 def _stations_v2(elements, path: str):
     """Estaciones v2 y avisos de las que se omiten por no tener volúmenes.
 
-    MATSim admite ``counts_v2`` con ``velocities``/``passengers``; una estación
-    así no aporta al GEH y se OMITE con aviso (antes abortaba el archivo
-    entero). Solo es error que no quede ninguna estación con volúmenes.
+    UNA estación POR GRUPO ``<measurements type="volumes">``: cada
+    ``networkMode`` (car, bus, bike, ...) produce su propia `CountStation`
+    para que el GEH compare cada modo contra su volumen simulado. MATSim
+    admite ``counts_v2`` con ``velocities``/``passengers``; una ``<location>``
+    sin NINGÚN grupo de volúmenes se OMITE con aviso (antes abortaba el
+    archivo entero), y un grupo de volúmenes sin ``<value>`` también se
+    omite con aviso. Solo es error que no quede ninguna estación.
     """
     stations: list[CountStation] = []
     warnings: list[str] = []
@@ -392,20 +427,25 @@ def _stations_v2(elements, path: str):
         if not link_id:
             raise CountsError(
                 f"{path}: <location> sin refId (obligatorio en counts_v2)")
-        measurement = _pick_volume_measurement(loc, path, link_id)
-        if measurement is None:
+        groups = [
+            measurement for measurement in loc.find_all("measurements")
+            if ((measurement.get("type") or "").strip().lower()
+                in VOLUME_TYPES)
+        ]
+        if not groups:
             warnings.append(
                 f"{path}: estación {link_id!r} omitida: no tiene "
                 '<measurements type="volumes">')
             continue
-        pairs.append((measurement, loc, link_id))
-        for value in measurement.find_all("value"):
-            raw_t = (value.get("t") or "").strip()
-            try:
-                t = int(raw_t)
-            except ValueError:
-                continue
-            min_t = t if min_t is None else min(min_t, t)
+        for measurement in groups:
+            pairs.append((measurement, loc, link_id))
+            for value in measurement.find_all("value"):
+                raw_t = (value.get("t") or "").strip()
+                try:
+                    t = int(raw_t)
+                except ValueError:
+                    continue
+                min_t = t if min_t is None else min(min_t, t)
     # Convención de etiquetas del archivo: si ningún bin abre en t=0, las
     # etiquetas son de FIN de intervalo (pipelines tipo BASt: t=3600 es la
     # hora 1, 00:00–01:00; t=86400 la 24). Si algún t=0 existe, es el dialecto
@@ -415,8 +455,10 @@ def _stations_v2(elements, path: str):
         station = _station_from_measurement(measurement, loc, path, link_id,
                                             end_labels=end_labels)
         if station is None:
+            mode = (measurement.get("networkMode") or "").strip()
+            suffix = f" (modo {mode!r})" if mode else ""
             warnings.append(
-                f"{path}: estación {link_id!r} omitida: "
+                f"{path}: estación {link_id!r}{suffix} omitida: "
                 '<measurements type="volumes"> sin <value>')
             continue
         stations.append(station)
@@ -425,24 +467,6 @@ def _stations_v2(elements, path: str):
             f"{path}: ninguna estación de counts_v2 tiene "
             '<measurements type="volumes"> con <value>')
     return stations, warnings
-
-
-def _pick_volume_measurement(loc, path: str, link_id: str):
-    """Elige el grupo de volúmenes: prefiere car y luego any_vehicle."""
-    candidates = []
-    for measurement in loc.find_all("measurements"):
-        kind = (measurement.get("type") or "").strip().lower()
-        if kind in VOLUME_TYPES:
-            candidates.append(measurement)
-    if not candidates:
-        return None
-
-    def rank(node) -> tuple[int, int]:
-        mode = (node.get("networkMode") or "").strip().lower()
-        preferred = PREFERRED_MODES.index(mode) if mode in PREFERRED_MODES else len(PREFERRED_MODES)
-        return (preferred, candidates.index(node))
-
-    return min(candidates, key=rank)
 
 
 def _station_from_measurement(measurement, loc, path: str,
@@ -533,15 +557,24 @@ def _station_from_measurement(measurement, loc, path: str,
 
 
 def _check_duplicate_links(stations: list[CountStation], path: str) -> None:
-    """Un link repetido por estación es error (``Counts`` de MATSim lo lanza)."""
-    seen: set[str] = set()
+    """Un par ``(link, modo)`` repetido es error; modos distintos son legales.
+
+    counts_v2 multimodo pone ``car`` y ``bus`` sobre el mismo link como
+    estaciones independientes: eso pasa. Dos estaciones del MISMO link y
+    MISMO modo (``Counts`` de MATSim indexa por link) siguen siendo error.
+    """
+    seen: set[tuple[str, str]] = set()
     for station in stations:
-        if station.link_id in seen:
+        key = (station.link_id, (station.mode or "").strip().lower())
+        if key in seen:
+            mode = (station.mode or "").strip()
             raise CountsError(
-                f"{path}: el link {station.link_id!r} aparece en más de una "
-                "estación; MATSim indexa las estaciones por link y rechaza "
-                "duplicados")
-        seen.add(station.link_id)
+                f"{path}: el par (link, modo) ({station.link_id!r}, "
+                f"{mode!r}) aparece en más de una estación; MATSim indexa "
+                "las estaciones por link y rechaza duplicados del mismo "
+                "link en el mismo modo (varios MODOS del mismo link sí son "
+                "legales)")
+        seen.add(key)
 
 
 # ------------------------------------------------------------------ escritura
@@ -607,19 +640,50 @@ def _checked_station(station: CountStation) -> CountStation:
     )
 
 
-def _check_duplicate_loc_ids(stations: list[CountStation]) -> None:
-    """Todos los ``loc_id`` repetidos son error (MATSim los rechaza)."""
-    grouped: dict[str, int] = {}
+def _check_v1_multimode_links(stations: list[CountStation]) -> None:
+    """counts_v1 no admite varios modos del mismo link (una sola estación).
+
+    Fusionar los volúmenes de ``car`` y ``bus`` en un `<count>` cambiaría el
+    dato (el lector no puede separarlos de nuevo), así que se rechaza con un
+    mensaje accionable: escribe counts_v2 multimodo o parte los modos en
+    archivos distintos.
+    """
+    modes_by_link: dict[str, set[str]] = {}
     for station in stations:
-        grouped[station.link_id] = grouped.get(station.link_id, 0) + 1
-    duplicates = [link for link, count in grouped.items() if count > 1]
-    if duplicates:
-        detail = ", ".join(f"{link!r} ({grouped[link]})"
-                           for link in duplicates)
+        modes_by_link.setdefault(station.link_id, set()).add(
+            (station.mode or "").strip().lower())
+    multimode = {link: modes for link, modes in modes_by_link.items()
+                 if len(modes) > 1}
+    if multimode:
+        detail = ", ".join(
+            f"{link!r} (modos {', '.join(sorted(modes))})"
+            for link, modes in sorted(multimode.items()))
         raise CountsError(
-            "counts.xml no admite loc_id duplicados: estos links aparecen en "
-            f"más de una estación: {detail}. Corrige el link_id o une esas "
-            "filas en una sola estación")
+            "counts_v1 no admite varios modos del mismo link (una sola "
+            f"estación por loc_id): {detail}. Escribe counts_v2 multimodo o "
+            "separa cada modo en un archivo de conteos distinto")
+
+
+def _check_duplicate_loc_ids(stations: list[CountStation]) -> None:
+    """Un par ``(loc_id, modo)`` repetido es error (MATSim los rechaza).
+
+    Varios modos del mismo link son estaciones distintas y legales; repetir
+    el MISMO link y modo (o el mismo link sin modo) no.
+    """
+    grouped: dict[tuple[str, str], int] = {}
+    for station in stations:
+        key = (station.link_id, (station.mode or "").strip().lower())
+        grouped[key] = grouped.get(key, 0) + 1
+    duplicates = [key for key, count in grouped.items() if count > 1]
+    if duplicates:
+        detail = ", ".join(
+            f"{link!r} (modo {mode!r}, {grouped[(link, mode)]})".replace(
+                "modo ''", "sin modo")
+            for link, mode in duplicates)
+        raise CountsError(
+            "counts.xml no admite loc_id duplicados: estos pares link/modo "
+            f"aparecen en más de una estación: {detail}. Corrige el link_id "
+            "o une esas filas en una sola estación")
 
 
 def _counts_tree(stations, name: str, desc: str, year: int):
@@ -668,8 +732,12 @@ def write_counts_xml(path: str, stations, name: str = "", desc: str = "",
     heredan ``name``/``year`` si no se indican). Cada estación necesita
     ``link_id`` y al menos un volumen; las horas deben ser 1..24 y los valores
     no negativos. Un ``loc_id`` repetido es error (``Counts`` de MATSim indexa
-    por link). ``year`` por defecto es el año actual. Escribe UTF-8 con
-    indentación y el ``xsi:noNamespaceSchemaLocation`` de la plantilla.
+    por link). El esquema v1 solo declara UNA estación por link: varias
+    estaciones con modos distintos sobre el mismo link (counts_v2 multimodo)
+    se rechazan con error en vez de fusionarse (la fusión cambiaría el dato);
+    escribe counts_v2 o separa cada modo en un archivo distinto. ``year`` por
+    defecto es el año actual. Escribe UTF-8 con indentación y el
+    ``xsi:noNamespaceSchemaLocation`` de la plantilla.
     """
     if isinstance(stations, CountsData):
         data = stations
@@ -681,6 +749,7 @@ def write_counts_xml(path: str, stations, name: str = "", desc: str = "",
         raise CountsError(
             "counts.xml necesita al menos una estación con volúmenes por hora")
     _check_duplicate_loc_ids(validated)
+    _check_v1_multimode_links(validated)
     if year is None:
         year = date.today().year
     else:

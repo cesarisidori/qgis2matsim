@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 
 from . import compress
 from .counts import (
+    CAR_MODES,
     CountsData,
     CountsError,
     SECONDS_PER_HOUR,
@@ -601,6 +602,11 @@ class CalibrationResult:
     geh: float | None
     hourly: tuple[tuple[int, float], ...] = ()
     coverage: int = 24
+    #: Modo de la estación de conteo (``""`` en CSV/counts_v1).
+    mode: str = ""
+    #: Motivo por el que la estación queda SIN GEH por su modo (vacío si se
+    #: comparó o quedó fuera por otra razón conocida, como cobertura parcial).
+    mode_note: str = ""
 
     @property
     def matched(self) -> bool:
@@ -627,7 +633,8 @@ class CalibrationResult:
 
 def _coverage_error(partial: dict[str, dict[int, float]]) -> CalibrationError:
     """Error accionable de conteo parcial sin fuente horaria."""
-    first_link, hours = next(iter(partial.items()))
+    first_key, hours = next(iter(partial.items()))
+    first_link = first_key[0] if isinstance(first_key, tuple) else first_key
     extra = len(partial) - 1
     suffix = f" y {extra} link(s) más" if extra else ""
     return CalibrationError(
@@ -680,6 +687,43 @@ def _scale_factor(value) -> float:
     return factor
 
 
+def _mode_compatible(count_mode: str, volume_mode: str) -> bool:
+    """True si el volumen simulado es DEL MODO de la estación de conteo.
+
+    - estación sin modo (CSV, counts_v1): comparable con cualquier fuente
+      (comportamiento heredado);
+    - ``car`` y ``any_vehicle`` cuentan como el mismo modo de red;
+    - una fuente que mezcla modos (``linkstats``/eventos, ``volume_mode``
+      vacío) no tiene volúmenes DE NINGÚN modo concreto: solo la estación sin
+      modo se compara (comportamiento heredado), las demás se excluyen.
+    """
+    if not count_mode:
+        return True
+    if not volume_mode:
+        return False
+    if count_mode in CAR_MODES and volume_mode in CAR_MODES:
+        return True
+    return count_mode == volume_mode
+
+
+def _mode_note(count_mode: str, volume_mode: str) -> str:
+    """Motivo accionable por el que el modo queda fuera del GEH.
+
+    El nombre del modo se escribe siempre en minúsculas (misma convención que
+    ``vol_<modo>``), sea cual sea su caso en la fuente.
+    """
+    count_mode = (count_mode or "").strip().lower()
+    volume_mode = (volume_mode or "").strip().lower()
+    if not volume_mode:
+        return (f"la fuente de volúmenes mezcla modos (linkstats/eventos) y "
+                f"no trae volúmenes del modo {count_mode!r}: el GEH del modo "
+                f"{count_mode!r} se omite en vez de comparar contra el total "
+                "de todos los modos")
+    return (f"la fuente trae vol_{volume_mode} y no vol_{count_mode}: el GEH "
+            f"del modo {count_mode!r} se omite en vez de comparar contra "
+            f"vol_{volume_mode}")
+
+
 def calibrate(counts: CountsData, volumes: LinkVolumes,
               scale: float = 1.0) -> list[CalibrationResult]:
     """Compara cada link con conteo contra su volumen simulado.
@@ -707,26 +751,39 @@ def calibrate(counts: CountsData, volumes: LinkVolumes,
 
     Los links del conteo ausentes en ``volumes`` se conservan con
     ``modelled=None`` y ``geh=None``: nunca se descartan en silencio.
+
+    La comparación es POR MODO: cada estación de conteo (counts_v2 trae una
+    por ``networkMode``) solo se compara contra volúmenes simulados DE SU
+    modo (``vol_car`` contra car/any_vehicle, ``vol_bus`` contra bus...). El
+    modo vacío (CSV, counts_v1) mantiene el comportamiento heredado. Una
+    estación de un modo sin volúmenes propios en la fuente (típico: solo
+    ``vol_car``) SE CONSERVA con ``geh=None`` y ``mode_note`` que dice qué
+    falta, en vez de comparar en silencio contra el volumen de otro modo
+    (``summary`` los cuenta en ``mode_excluded``).
     """
     factor = _scale_factor(scale)
-    observed = counts.observed_by_link()
-    observed_hourly = counts.hourly_by_link()
+    observed = counts.observed_by_mode()
+    observed_hourly = counts.hourly_by_mode()
     hourly_source = bool(volumes.hourly)
     # Un solo índice canónico de los volúmenes: "1.0" (conteo/CSV/QGIS double)
     # casa con "1" (red) y viceversa, también en las claves del desglose
     # horario. El resultado conserva el link_id original del conteo.
     daily_keys = {canonical_link_id(key): key for key in volumes.daily}
     hourly_keys = {canonical_link_id(key): key for key in volumes.hourly}
+    volume_mode = (volumes.mode or "").strip().lower()
 
     results: list[CalibrationResult] = []
     partial_comparable: dict[str, dict[int, float]] = {}
-    for link_id, total in observed.items():
+    for (link_id, mode), total in observed.items():
         canonical = canonical_link_id(link_id)
-        hours = observed_hourly.get(link_id)
+        hours = observed_hourly.get((link_id, mode))
         coverage = len(hours) if hours else 24
         complete = hours is None or coverage == 24
+        mode_key = (mode or "").strip().lower()
+        note = ("" if _mode_compatible(mode_key, volume_mode)
+                else _mode_note(mode_key, volume_mode))
         daily_key = daily_keys.get(canonical)
-        modelled = (None if daily_key is None
+        modelled = (None if (daily_key is None or note)
                     else volumes.daily[daily_key] * factor)
         daily = None
         if modelled is not None and complete:
@@ -735,7 +792,7 @@ def calibrate(counts: CountsData, volumes: LinkVolumes,
                 daily = geh(modelled, total)
         hourly: list[tuple[int, float]] = []
         hourly_key = hourly_keys.get(canonical)
-        simulated_hours = ({} if hourly_key is None
+        simulated_hours = ({} if hourly_key is None or note
                            else volumes.hourly[hourly_key])
         if hours and simulated_hours:
             for hour in sorted(hours):
@@ -747,7 +804,7 @@ def calibrate(counts: CountsData, volumes: LinkVolumes,
                     continue
                 hourly.append((hour, geh(simulated, counted)))
         if modelled is not None and not complete:
-            partial_comparable[link_id] = hours
+            partial_comparable[(link_id, mode)] = hours
         results.append(CalibrationResult(
             link_id=link_id,
             observed=total,
@@ -755,6 +812,8 @@ def calibrate(counts: CountsData, volumes: LinkVolumes,
             geh=daily,
             hourly=tuple(hourly),
             coverage=coverage,
+            mode=mode,
+            mode_note=note,
         ))
 
     if partial_comparable and not hourly_source:
@@ -772,16 +831,22 @@ def summary(results: list[CalibrationResult], scale: float = 1.0) -> dict:
     etiqueta diario/horario/sin_dato).
 
     ``matched`` cuenta links CON volumen simulado (``modelled is not None``);
-    ``unmatched`` es lo contrario. ``evaluated`` son los que tienen GEH diario
+    ``unmatched`` es lo contrario salvo los excluidos por modo, que ya están
+    en ``mode_excluded`` y no se repiten. ``evaluated`` son los que tienen GEH diario
     y es el denominador de ``pct_ok``/media/clases. ``partial`` cuenta links
     comparables con cobertura < 24 h. Así los avisos «sin volumen» solo
     aparecen cuando de verdad falta el modelado (no en el flujo horario).
     """
     factor = _scale_factor(scale)
     with_volume = [item for item in results if item.modelled is not None]
+    # Los excluidos por modo (``mode_note``) tienen ``modelled=None`` pero ya
+    # se cuentan en ``mode_excluded``: no repetirlos en ``unmatched``.
+    unmatched = [item for item in results
+                 if item.modelled is None and not item.mode_note]
     evaluated = [item for item in with_volume if item.geh is not None]
     hourly_links = [item for item in results if item.hourly]
     partial = [item for item in with_volume if item.coverage < 24]
+    mode_excluded = [item for item in results if item.mode_note]
     classes = {"ok": 0, "revisar": 0, "malo": 0}
     for item in evaluated:
         classes[item.geh_class] += 1
@@ -800,9 +865,10 @@ def summary(results: list[CalibrationResult], scale: float = 1.0) -> dict:
     return {
         "links": len(results),
         "matched": len(with_volume),
-        "unmatched": len(results) - len(with_volume),
+        "unmatched": len(unmatched),
         "evaluated": len(evaluated),
         "partial": len(partial),
+        "mode_excluded": len(mode_excluded),
         "ok": classes["ok"],
         "revisar": classes["revisar"],
         "malo": classes["malo"],

@@ -58,12 +58,14 @@ GEH_STYLE_NAME = "qgis2matsim_geh"
 RESTORED_STYLE_NAME = "qgis2matsim_restored"
 GEH_STYLE_PROPERTY = "qgis2matsim_geh_style"
 
-#: Campos del punto de conteo: id de link, volumen observado y hora
-#: (0 = total diario; con CSV horario es la hora de la fila, 1..24).
+#: Campos del punto de conteo: id de link, volumen observado, hora y modo
+#: (0 = total diario; con CSV horario es la hora de la fila, 1..24). El modo
+#: (``networkMode`` de counts_v2) queda vacío en fuentes sin modo.
 COUNTS_FIELDS = (
     ("link_id", "string(80)"),
     ("volumen_observado", "double"),
     ("hora", "integer"),
+    ("modo", "string(20)"),
 )
 
 #: Campos de la tabla de calibración que se une a la red.
@@ -73,6 +75,7 @@ GEH_FIELDS = (
     ("modelado", "double"),
     ("geh", "double"),
     ("geh_max_hora", "double"),
+    ("modo", "string(20)"),
 )
 
 #: Campos de la red que pueden contener el id del link (mk_links usa ``id``).
@@ -467,6 +470,7 @@ def create_counts_layer(project, rows, crs, name: str = COUNTS_LAYER_NAME):
             row["link_id"],
             float(row["volumen_observado"]),
             int(row.get("hora") or 0),
+            str(row.get("modo") or ""),
         ])
         feature.setGeometry(QgsGeometry.fromPointXY(
             QgsPointXY(float(row["x"]), float(row["y"]))))
@@ -541,6 +545,7 @@ def create_geh_layer(project, rows, name: str = GEH_LAYER_NAME,
             row.get("modelado"),
             row.get("geh"),
             row.get("geh_max_hora"),
+            str(row.get("modo") or ""),
         ])
         features.append(feature)
     if not provider.addFeatures(features):
