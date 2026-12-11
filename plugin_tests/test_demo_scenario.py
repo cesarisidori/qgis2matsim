@@ -130,6 +130,7 @@ def test_click_lanza_el_flujo_de_importacion_con_la_carpeta_demo():
 
 
 def test_click_sin_carpeta_demo_avisa_y_no_lanza_importacion(tmp_path):
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
     plugin = _FakePlugin(plugin_dir=str(tmp_path))
 
     plugin._load_demo_scenario()

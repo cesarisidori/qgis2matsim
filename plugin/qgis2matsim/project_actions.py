@@ -544,11 +544,11 @@ class ProjectSetupActions:
         carpeta no existe (instalación sin los datos del demo) avisa y no
         crashea.
         """
-        from qgis.core import Qgis
-
         demo_dir = demo_scenario_dir(
             getattr(self, "plugin_dir", None))
         if not os.path.isdir(demo_dir):
+            from qgis.core import Qgis
+
             self._notify_project(
                 f"No se encontró el escenario de demostración: falta la "
                 f"carpeta '{demo_dir}'. Reinstala el plugin desde el ZIP "
@@ -557,6 +557,8 @@ class ProjectSetupActions:
             return
         opener = getattr(self, "_open_import_dialog", None)
         if opener is None:  # pragma: no cover - MatsimPlugin siempre la tiene
+            from qgis.core import Qgis
+
             self._notify_project(
                 "No se pudo abrir la importación del escenario de "
                 "demostración.", Qgis.Critical)
