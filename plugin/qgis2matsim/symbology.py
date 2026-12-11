@@ -126,7 +126,8 @@ def _apply_vc_ratio_symbology(layer):
 
 
 def _document_vc_fields(layer, *, basis, k_factor, flow_capacity_factor,
-                        sample_scale, capacity_period_s):
+                        sample_scale, capacity_period_s,
+                        sample_percentage=None):
     """Alias/tooltip y custom properties del V/C y del LOS.
 
     El alias es lo que ve el usuario en la tabla de atributos: declara si el
@@ -138,7 +139,7 @@ def _document_vc_fields(layer, *, basis, k_factor, flow_capacity_factor,
     comment = vc_logic.vc_field_comment(
         basis, k_factor=k_factor,
         flow_capacity_factor=flow_capacity_factor,
-        sample_scale=sample_scale,
+        sample_scale=sample_scale, sample_percentage=sample_percentage,
         capacity_period_s=capacity_period_s)
     for name, field_alias in (("v_c_ratio", alias), ("LOS", los_alias)):
         index = layer.fields().indexFromName(name)
@@ -150,8 +151,12 @@ def _document_vc_fields(layer, *, basis, k_factor, flow_capacity_factor,
     layer.setCustomProperty("qgis2matsim/vc_k_factor", float(k_factor))
     layer.setCustomProperty("qgis2matsim/vc_flow_capacity_factor",
                             float(flow_capacity_factor))
-    layer.setCustomProperty("qgis2matsim/vc_sample_scale",
-                            float(sample_scale))
+    effective_scale = (vc_logic.sample_scale_from_percentage(sample_percentage)
+                       if sample_percentage is not None
+                       else float(sample_scale))
+    layer.setCustomProperty("qgis2matsim/vc_sample_scale", effective_scale)
+    layer.setCustomProperty("qgis2matsim/vc_sample_percentage",
+                            effective_scale * 100.0)
     layer.setCustomProperty("qgis2matsim/vc_capacity_period_s",
                             float(capacity_period_s))
 
@@ -161,6 +166,7 @@ def _add_vc_ratio_and_los_fields(
         k_factor=vc_logic.DEFAULT_K_FACTOR,
         flow_capacity_factor=vc_logic.DEFAULT_FLOW_CAPACITY_FACTOR,
         sample_scale=vc_logic.DEFAULT_SAMPLE_SCALE,
+        sample_percentage=None,
         capacity_period_s=vc_logic.DEFAULT_CAPACITY_PERIOD_S,
         volume_field="vol_car", capacity_field="capacity") -> bool:
     """Añade campos virtuales ``v_c_ratio`` y ``LOS`` a una tabla de links.
@@ -183,7 +189,8 @@ def _add_vc_ratio_and_los_fields(
         volume_field=volume_field, capacity_field=capacity_field,
         basis=basis, k_factor=k_factor,
         flow_capacity_factor=flow_capacity_factor,
-        sample_scale=sample_scale, capacity_period_s=capacity_period_s)
+        sample_scale=sample_scale, sample_percentage=sample_percentage,
+        capacity_period_s=capacity_period_s)
     los_sql = vc_logic.los_expression(vc_sql, capacity_field=capacity_field)
 
     if "v_c_ratio" not in field_names:
@@ -192,7 +199,7 @@ def _add_vc_ratio_and_los_fields(
         field.setComment(vc_logic.vc_field_comment(
             basis, k_factor=k_factor,
             flow_capacity_factor=flow_capacity_factor,
-            sample_scale=sample_scale,
+            sample_scale=sample_scale, sample_percentage=sample_percentage,
             capacity_period_s=capacity_period_s))
         if not layer.addExpressionField(vc_sql, field):
             raise Exception("Error añadiendo campo virtual v_c_ratio")
@@ -207,5 +214,6 @@ def _add_vc_ratio_and_los_fields(
     _document_vc_fields(
         layer, basis=basis, k_factor=k_factor,
         flow_capacity_factor=flow_capacity_factor,
-        sample_scale=sample_scale, capacity_period_s=capacity_period_s)
+        sample_scale=sample_scale, sample_percentage=sample_percentage,
+        capacity_period_s=capacity_period_s)
     return True

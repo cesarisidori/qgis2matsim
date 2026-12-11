@@ -42,6 +42,10 @@ DEFAULT_K_FACTOR = 0.10
 DEFAULT_FLOW_CAPACITY_FACTOR = 1.0
 #: Escala de la muestra por defecto (1.0 = corrida completa).
 DEFAULT_SAMPLE_SCALE = 1.0
+#: Porcentajes de muestra ofrecidos en la UI («muestra» de la corrida).
+SAMPLE_PERCENTAGES = (1.0, 5.0, 10.0, 25.0, 50.0, 100.0)
+#: Porcentaje de muestra por defecto (corrida completa, factor 1.0).
+DEFAULT_SAMPLE_PERCENTAGE = 100.0
 #: ``capperiod`` por defecto de ``network.xml`` (``01:00:00``).
 DEFAULT_CAPACITY_PERIOD_S = 3600.0
 
@@ -107,6 +111,81 @@ def num(value: float) -> str:
     return f"{float(value):.12g}"
 
 
+def _valid_percentage(value) -> float:
+    """Porcentaje válido (> 0, finito, no bool); si no, `ValueError`."""
+    number = _number(value)
+    if number is None or number <= 0:
+        raise ValueError(
+            f"el porcentaje de muestra debe ser > 0 (recibido {value!r})")
+    return number
+
+
+def sample_factor(percentage) -> float:
+    """Factor que lleva el simulado de una muestra al 100 % de la demanda.
+
+    ``factor = 100 / porcentaje``: una corrida al 10 % necesita ×10 y una
+    al 1 %, ×100; al 100 %, ×1 (sin escalar). Acepta cualquier porcentaje
+    > 0 (la UI solo ofrece `SAMPLE_PERCENTAGES`); <= 0 o no numérico lanza
+    `ValueError`.
+    """
+    return 100.0 / _valid_percentage(percentage)
+
+
+def sample_scale_from_percentage(percentage) -> float:
+    """Fracción de muestra (`sample_scale` de V/C) desde un porcentaje.
+
+    10 % → 0.1, 100 % → 1.0. Es el recíproco de `sample_factor`: multiplicar
+    el volumen por el factor equivale a multiplicar la capacidad por esta
+    fracción, así que ambas rutas dan el mismo V/C.
+    """
+    return _valid_percentage(percentage) / 100.0
+
+
+def percentage_from_sample_factor(factor) -> float:
+    """Porcentaje de muestra desde un factor (p. ej. la escala guardada).
+
+    ``100 / factor``: un factor 10 guardado por la UI antigua («escala del
+    simulado») se muestra como 10 %. Factor <= 0/no numérico: `ValueError`.
+    """
+    return 100.0 / _valid_percentage(factor)
+
+
+def nearest_sample_percentage(value) -> float:
+    """Porcentaje de `SAMPLE_PERCENTAGES` más cercano a `value`.
+
+    Un valor inválido (<= 0, no numérico) cae a `DEFAULT_SAMPLE_PERCENTAGE`:
+    es la migración suave de ajustes viejos a las opciones del combo.
+    """
+    number = _number(value)
+    if number is None or number <= 0:
+        return DEFAULT_SAMPLE_PERCENTAGE
+    return min(SAMPLE_PERCENTAGES, key=lambda option: abs(option - number))
+
+
+def sample_percentage_from_factor(factor) -> float:
+    """Opción del combo equivalente a un factor antiguo, ya ajustada.
+
+    Factor 10 → 10 %; un factor sin opción exacta (×4 = 25 %) cae a la más
+    cercana; uno inválido, al 100 %.
+    """
+    number = _number(factor)
+    if number is None or number <= 0:
+        return DEFAULT_SAMPLE_PERCENTAGE
+    return nearest_sample_percentage(100.0 / number)
+
+
+def scaled_volume(volume, percentage):
+    """Volumen simulado escalado al 100 % de la demanda, o `None` sin dato.
+
+    ``volume × sample_factor(percentage)``; un volumen nulo/no numérico se
+    conserva como `None` («sin dato», nunca 0 inventado).
+    """
+    value = _number(volume)
+    if value is None:
+        return None
+    return value * sample_factor(percentage)
+
+
 def los_class(ratio) -> str:
     """Letra HCM (A-F) del V/C, o ``""`` sin dato."""
     value = _number(ratio)
@@ -123,10 +202,22 @@ def hour_factor(capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> float:
     return 3600.0 / _positive(capacity_period_s, DEFAULT_CAPACITY_PERIOD_S)
 
 
+def _effective_sample_scale(sample_scale, sample_percentage) -> float:
+    """Fracción de muestra efectiva: manda el porcentaje si viene dado.
+
+    ``sample_percentage=10`` equivale a ``sample_scale=0.1`` (y a multiplicar
+    el volumen diario por `sample_factor(10)` = 10 antes del V/C).
+    """
+    if sample_percentage is not None:
+        return sample_scale_from_percentage(sample_percentage)
+    return _positive(sample_scale, DEFAULT_SAMPLE_SCALE)
+
+
 def vc_ratio(volume, capacity, *, basis=BASIS_DAILY,
              k_factor=DEFAULT_K_FACTOR,
              flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
              sample_scale=DEFAULT_SAMPLE_SCALE,
+             sample_percentage=None,
              capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> float | None:
     """V/C de un link con la escala de MATSim.
 
@@ -134,9 +225,16 @@ def vc_ratio(volume, capacity, *, basis=BASIS_DAILY,
     resto de factores no se aplican ("V/C directo"). ``basis=BASIS_DAILY``
     estima la hora pico (``volume * k_factor``) y escala la capacidad como lo
     hace ``qsim``: periodo de capacidad, ``flowCapacityFactor`` y muestra.
+    La muestra puede darse como fracción (``sample_scale``, histórico) o
+    como porcentaje (``sample_percentage``, lo que muestra la UI): ambos
+    dan el mismo V/C, porque multiplicar el volumen diario por
+    ``sample_factor(percentage)`` equivale a multiplicar la capacidad por
+    la fracción ``percentage / 100``.
 
     Devuelve ``None`` si volumen o capacidad son nulos/no numéricos, si la
     capacidad es <= 0 o si la base no es válida (un V/C NULL es "sin dato").
+    Un ``sample_percentage`` inválido lanza `ValueError` (vía
+    `sample_factor`).
     """
     volume_value = _number(volume)
     capacity_value = _number(capacity)
@@ -152,7 +250,8 @@ def vc_ratio(volume, capacity, *, basis=BASIS_DAILY,
     peak_volume = volume_value * _positive(k_factor, DEFAULT_K_FACTOR)
     effective_capacity *= _positive(flow_capacity_factor,
                                     DEFAULT_FLOW_CAPACITY_FACTOR)
-    effective_capacity *= _positive(sample_scale, DEFAULT_SAMPLE_SCALE)
+    effective_capacity *= _effective_sample_scale(sample_scale,
+                                                  sample_percentage)
     return peak_volume / effective_capacity
 
 
@@ -176,23 +275,26 @@ def los_field_alias(basis=BASIS_DAILY) -> str:
 def vc_field_comment(basis=BASIS_DAILY, *, k_factor=DEFAULT_K_FACTOR,
                      flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
                      sample_scale=DEFAULT_SAMPLE_SCALE,
+                     sample_percentage=None,
                      capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> str:
     """Descripción/tooltip del cálculo, para el alias del campo."""
     if basis == BASIS_HOURLY:
         return ("V/C con volumen de una hora simulada (linkstats) y capacidad "
                 f"normalizada a 1 h (capperiod={num(capacity_period_s)} s).")
+    fraction = _effective_sample_scale(sample_scale, sample_percentage)
     return (
         "V/C estimado de hora pico: (vol_car diario × "
         f"k={num(_positive(k_factor, DEFAULT_K_FACTOR))}) / (capacity × "
         f"3600/capperiod(={num(_positive(capacity_period_s, DEFAULT_CAPACITY_PERIOD_S))} s)"
         f" × flowCapacityFactor={num(_positive(flow_capacity_factor, DEFAULT_FLOW_CAPACITY_FACTOR))}"
-        f" × muestra={num(_positive(sample_scale, DEFAULT_SAMPLE_SCALE))}).")
+        f" × muestra={num(fraction)}).")
 
 
 def vc_expression(*, volume_field="vol_car", capacity_field="capacity",
                   basis=BASIS_DAILY, k_factor=DEFAULT_K_FACTOR,
                   flow_capacity_factor=DEFAULT_FLOW_CAPACITY_FACTOR,
                   sample_scale=DEFAULT_SAMPLE_SCALE,
+                  sample_percentage=None,
                   capacity_period_s=DEFAULT_CAPACITY_PERIOD_S) -> str:
     """Expresión QGIS del campo virtual ``v_c_ratio``.
 
@@ -212,7 +314,7 @@ def vc_expression(*, volume_field="vol_car", capacity_field="capacity",
                      f'{num(_positive(k_factor, DEFAULT_K_FACTOR))}')
         factor *= _positive(flow_capacity_factor,
                             DEFAULT_FLOW_CAPACITY_FACTOR)
-        factor *= _positive(sample_scale, DEFAULT_SAMPLE_SCALE)
+        factor *= _effective_sample_scale(sample_scale, sample_percentage)
     else:
         raise ValueError(f"base de V/C desconocida: {basis!r}")
     if abs(factor - 1.0) > 1e-12:

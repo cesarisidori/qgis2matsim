@@ -88,6 +88,30 @@ def test_geh_y_formato_del_tipo():
     assert logic.format_link_type("primary") == "primary"
 
 
+@pytest.mark.parametrize(
+    "percentage,factor",
+    [(1, 100.0), (5, 20.0), (10, 10.0), (25, 4.0), (50, 2.0), (100, 1.0)])
+def test_calculate_geh_escala_el_simulado_segun_la_muestra(
+        percentage, factor):
+    """La muestra escala el simulado ANTES del GEH (×100/%): un crudo de
+    80 al 10 % contra un observado de 800 es el mismo link, GEH 0."""
+    assert logic.sample_factor(percentage) == pytest.approx(factor)
+    assert logic.scaled_simulated_volume(80.0, percentage) == pytest.approx(
+        80.0 * factor)
+    assert logic.calculate_geh(
+        80.0, 80.0 * factor, percentage) == pytest.approx(0.0)
+    if factor != 1.0:
+        # Sin escalar (100 % por defecto) el mismo par NO casa.
+        assert logic.calculate_geh(80.0, 80.0 * factor) > 5.0
+    # Sin dato sigue siendo sin dato, con cualquier muestra.
+    assert logic.calculate_geh(None, 100.0, percentage) is None
+
+
+def test_calculate_geh_rechaza_porcentaje_invalido():
+    with pytest.raises(ValueError):
+        logic.calculate_geh(80.0, 800.0, 0)
+
+
 def test_pending_link_edits_filtra_al_fid_y_rechaza_topologia():
     class _Field:
         def __init__(self, name):

@@ -28,6 +28,8 @@ class ResultsActions:
                                                     _simulation_crs)
             from qgis2matsim.vc_logic import DEFAULT_K_FACTOR
 
+            from qgis2matsim.counts_logic import load_sample_percentage
+
             settings = QgsSettings()
             last_dir = settings.value("QGIS2MATSim/lastLoadResultsDir", "",
                                       type=str)
@@ -42,6 +44,9 @@ class ResultsActions:
             settings.setValue("QGIS2MATSim/lastLoadResultsDir", output_dir)
             k_factor = settings.value(
                 "QGIS2MATSim/vcKFactor", DEFAULT_K_FACTOR, type=float)
+            # La muestra se lee en el hilo GUI (QgsSettings no es de worker);
+            # el config de la corrida manda sobre ella en `prepare_*`.
+            sample_percentage = load_sample_percentage(settings)
             if not os.path.isdir(output_dir):
                 self.iface.messageBar().pushWarning(
                     "QGIS2MATSim",
@@ -51,7 +56,8 @@ class ResultsActions:
 
             def work():
                 return prepare_simulation_outputs(
-                    output_dir, crs.authid(), k_factor=k_factor)
+                    output_dir, crs.authid(), k_factor=k_factor,
+                    sample_percentage=sample_percentage)
 
             def done(result):
                 prepared, _prepare_warnings = result

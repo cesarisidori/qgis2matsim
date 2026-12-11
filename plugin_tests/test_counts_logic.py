@@ -351,7 +351,7 @@ def test_mensaje_calibracion_horario_parcial():
     assert "sin volumen" not in text
 
 
-def test_mensaje_calibracion_menciona_la_escala_del_simulado():
+def test_mensaje_calibracion_menciona_la_muestra_del_simulado():
     report = {
         "links": 1, "matched": 1, "unmatched": 0, "ok": 1, "revisar": 0,
         "malo": 0, "pct_ok": 100.0, "mean_geh": 1.0, "max_geh": 1.0,
@@ -361,7 +361,7 @@ def test_mensaje_calibracion_menciona_la_escala_del_simulado():
     }
     text = counts_logic.format_calibration_message(
         report, "hannover-1pct.output_links.csv.zst")
-    assert "escala del simulado ×100" in text
+    assert "muestra del 1 % (simulado ×100)" in text
 
 
 def test_mensaje_calibracion_sin_escala_no_la_menciona():
@@ -373,7 +373,7 @@ def test_mensaje_calibracion_sin_escala_no_la_menciona():
         "evaluated": 1, "partial": 0,
     }
     text = counts_logic.format_calibration_message(report, "output_links.csv")
-    assert "escala del simulado" not in text
+    assert "muestra del" not in text
 
 
 def test_mensaje_conteos_menciona_avisos():
@@ -458,6 +458,61 @@ def test_load_y_save_counts_scale():
     assert counts_logic.load_counts_scale(settings) == 100.0
     counts_logic.save_counts_scale(settings, 0)
     assert counts_logic.load_counts_scale(settings) == 1.0
+
+
+def test_load_y_save_sample_percentage():
+    settings = _Settings()
+    assert counts_logic.load_sample_percentage(settings) == 100.0
+    assert counts_logic.load_sample_factor(settings) == 1.0
+    counts_logic.save_sample_percentage(settings, 10)
+    assert settings[counts_logic.KEY_SAMPLE_PERCENTAGE] == 10.0
+    # La clave antigua se sincroniza con el factor equivalente (×10).
+    assert settings[counts_logic.KEY_COUNTS_SCALE] == 10.0
+    assert counts_logic.load_sample_percentage(settings) == 10.0
+    assert counts_logic.load_sample_factor(settings) == 10.0
+    assert counts_logic.load_counts_scale(settings) == 10.0
+    counts_logic.save_sample_percentage(settings, 0)
+    assert counts_logic.load_sample_percentage(settings) == 100.0
+    assert counts_logic.load_sample_factor(settings) == 1.0
+
+
+def test_sample_percentage_migra_la_escala_antigua():
+    """Un factor 10 guardado por la UI antigua se muestra como 10 %."""
+    settings = _Settings({counts_logic.KEY_COUNTS_SCALE: 10.0})
+    assert counts_logic.load_sample_percentage(settings) == 10.0
+    assert counts_logic.load_sample_factor(settings) == 10.0
+    # La clave vigente manda sobre la antigua cuando ambas existen.
+    settings.setValue(counts_logic.KEY_SAMPLE_PERCENTAGE, 25.0)
+    assert counts_logic.load_sample_percentage(settings) == 25.0
+    assert counts_logic.load_sample_factor(settings) == 4.0
+
+
+def test_sample_percentage_se_ajusta_a_las_opciones_del_combo():
+    settings = _Settings()
+    counts_logic.save_sample_percentage(settings, 33)
+    assert counts_logic.load_sample_percentage(settings) == 25.0
+    counts_logic.save_sample_percentage(settings, "basura")
+    assert counts_logic.load_sample_percentage(settings) == 100.0
+
+
+@pytest.mark.parametrize(
+    "percentage,factor",
+    [(1, 100.0), (5, 20.0), (10, 10.0), (25, 4.0), (50, 2.0), (100, 1.0)])
+def test_muestra_persistida_escala_el_simulado_antes_del_geh(
+        percentage, factor):
+    """Ver Calibración: el factor derivado del % multiplica el simulado."""
+    settings = _Settings()
+    counts_logic.save_sample_percentage(settings, percentage)
+    scale = counts_logic.load_sample_factor(settings)
+    assert scale == pytest.approx(factor)
+    counts = CountsData(stations=(CountStation(
+        link_id="l1", total=80.0 * factor),), fmt="counts_v1")
+    from matsimkit.calibration import LinkVolumes
+
+    volumes = LinkVolumes(daily={"l1": 80.0})
+    result = calibrate(counts, volumes, scale=scale)[0]
+    assert result.modelled == pytest.approx(80.0 * factor)
+    assert result.geh == pytest.approx(0.0)
 
 
 def test_flujo_hannover_con_prefijo_run_id_y_escala(tmp_path):

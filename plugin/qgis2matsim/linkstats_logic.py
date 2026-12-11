@@ -271,14 +271,27 @@ def _clean(values) -> dict[int, float]:
     return clean
 
 
-def hourly_rows(observed=None, simulated=None) -> list[HourlyRow]:
-    """24 filas (hora 1..24) con observado, simulado y su GEH."""
+def hourly_rows(observed=None, simulated=None,
+                sample_percentage: float = 100.0) -> list[HourlyRow]:
+    """24 filas (hora 1..24) con observado, simulado y su GEH.
+
+    El simulado se escala al 100 % de la demanda con
+    ``vc_logic.sample_factor(sample_percentage)`` antes del GEH (y así se
+    muestra en la tabla, comparable con el observado); el 100 % por defecto
+    no altera los valores de la fuente.
+    """
+    try:
+        from .vc_logic import scaled_volume
+    except ImportError:  # módulo suelto en pruebas
+        from vc_logic import scaled_volume
+
     observed_hours = _clean(observed)
     simulated_hours = _clean(simulated)
     rows = []
     for hour in HOURS:
         count = observed_hours.get(hour)
-        model = simulated_hours.get(hour)
+        model = scaled_volume(simulated_hours.get(hour), sample_percentage) \
+            if hour in simulated_hours else None
         rows.append(HourlyRow(hour, count, model,
                               hourly_geh(count, model)))
     return rows

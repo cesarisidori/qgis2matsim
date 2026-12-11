@@ -210,6 +210,71 @@ def test_diario_sample_scale_divide_la_capacidad():
     assert vc_logic.los_class(ratio) == "A"
 
 
+@pytest.mark.parametrize(
+    "percentage,factor",
+    [(1, 100.0), (5, 20.0), (10, 10.0), (25, 4.0), (50, 2.0), (100, 1.0)])
+def test_sample_factor_desde_porcentaje(percentage, factor):
+    """factor = 100/% y su inversa exacta; el volumen se escala igual."""
+    assert vc_logic.sample_factor(percentage) == pytest.approx(factor)
+    assert vc_logic.percentage_from_sample_factor(factor) == pytest.approx(
+        percentage)
+    assert vc_logic.sample_percentage_from_factor(factor) == percentage
+    assert vc_logic.sample_scale_from_percentage(
+        percentage) == pytest.approx(percentage / 100.0)
+    assert vc_logic.scaled_volume(80.0, percentage) == pytest.approx(
+        80.0 * factor)
+
+
+@pytest.mark.parametrize("bad", [0, -1, -0.5, "x", None, float("nan"), True])
+def test_sample_factor_rechaza_porcentajes_invalidos(bad):
+    with pytest.raises(ValueError):
+        vc_logic.sample_factor(bad)
+    with pytest.raises(ValueError):
+        vc_logic.sample_scale_from_percentage(bad)
+
+
+def test_nearest_sample_percentage_ajusta_y_cae_al_100():
+    assert vc_logic.nearest_sample_percentage(33) == 25.0
+    assert vc_logic.nearest_sample_percentage(10) == 10.0
+    assert vc_logic.nearest_sample_percentage(0) == 100.0
+    assert vc_logic.nearest_sample_percentage("basura") == 100.0
+    assert vc_logic.sample_percentage_from_factor(0) == 100.0
+    assert vc_logic.scaled_volume(None, 10) is None
+
+
+@pytest.mark.parametrize(
+    "percentage,factor",
+    [(1, 100.0), (5, 20.0), (10, 10.0), (25, 4.0), (50, 2.0), (100, 1.0)])
+def test_diario_sample_percentage_multiplica_el_volumen_diario(
+        percentage, factor):
+    """El % escala el vol_car diario antes del V/C: mismo resultado que
+    multiplicar el volumen por el factor, con la capacidad sin tocar."""
+    by_percentage = vc_logic.vc_ratio(
+        1000, 1000, basis=vc_logic.BASIS_DAILY, k_factor=0.1,
+        sample_percentage=percentage)
+    by_volume = vc_logic.vc_ratio(
+        1000 * factor, 1000, basis=vc_logic.BASIS_DAILY, k_factor=0.1)
+    assert by_percentage == pytest.approx(by_volume)
+    assert by_percentage == pytest.approx(10.0 / percentage)
+    # Y coincide con la fracción histórica sample_scale = %/100.
+    assert by_percentage == pytest.approx(vc_logic.vc_ratio(
+        1000, 1000, basis=vc_logic.BASIS_DAILY, k_factor=0.1,
+        sample_scale=percentage / 100.0))
+
+
+def test_vc_expression_y_comentario_con_sample_percentage():
+    expr = vc_logic.vc_expression(sample_percentage=10)
+    assert 'nullif("capacity", 0) * 0.1' in expr
+    comment = vc_logic.vc_field_comment(sample_percentage=10)
+    assert "muestra=0.1" in comment
+    # La base horaria no aplica la muestra (V/C directo).
+    hourly = vc_logic.vc_expression(
+        basis=vc_logic.BASIS_HOURLY, sample_percentage=10)
+    assert "* 0.1" not in hourly
+    with pytest.raises(ValueError):
+        vc_logic.vc_ratio(100, 1000, sample_percentage=0)
+
+
 def test_capacidad_cero_o_negativa_es_sin_dato():
     """capacidad ≤ 0 no puede dar V/C: None y '' (sin dato), nunca crash."""
     assert vc_logic.vc_ratio(2000, 0, basis=vc_logic.BASIS_DAILY) is None

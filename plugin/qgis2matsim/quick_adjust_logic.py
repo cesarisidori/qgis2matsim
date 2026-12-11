@@ -30,6 +30,15 @@ except ImportError:  # pruebas: módulo suelto con el directorio del plugin en s
     from edit_logic import (EDITABLE_LINK_ATTRS, attr_text,
                             format_rejections, link_edit_rows)
 
+try:  # dentro del paquete del plugin
+    from .vc_logic import (DEFAULT_SAMPLE_PERCENTAGE, SAMPLE_PERCENTAGES,
+                           nearest_sample_percentage, sample_factor,
+                           scaled_volume)
+except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
+    from vc_logic import (DEFAULT_SAMPLE_PERCENTAGE, SAMPLE_PERCENTAGES,
+                          nearest_sample_percentage, sample_factor,
+                          scaled_volume)
+
 #: Factor de conversión entre km/h (UI) y m/s (freespeed de MATSim).
 KMH_PER_MS = 3.6
 
@@ -115,10 +124,26 @@ def speed_in_unit(value_ms: float, unit: str) -> float:
     return ms_to_kmh(value_ms) if unit == SPEED_UNIT_KMH else float(value_ms)
 
 
+def scaled_simulated_volume(simulated, percentage):
+    """Simulado escalado al 100 % de la demanda (`vc_logic.scaled_volume`)."""
+    return scaled_volume(simulated, percentage)
+
+
 def calculate_geh(simulated: float | None,
-                  observed: float | None) -> float | None:
-    """GEH entre simulado y observado (fórmula estándar; 0/0 = 0)."""
+                  observed: float | None,
+                  sample_percentage: float = DEFAULT_SAMPLE_PERCENTAGE
+                  ) -> float | None:
+    """GEH entre simulado y observado (fórmula estándar; 0/0 = 0).
+
+    El simulado se escala antes con ``sample_factor(sample_percentage)``
+    (una corrida al 10 % va ×10 contra el conteo observado); el 100 % por
+    defecto no altera el cálculo histórico. Un volumen nulo sigue siendo
+    «sin dato». Un porcentaje inválido lanza `ValueError` vía `vc_logic`.
+    """
     if simulated is None or observed is None:
+        return None
+    simulated = scaled_simulated_volume(simulated, sample_percentage)
+    if simulated is None:
         return None
     if simulated <= 0 and observed <= 0:
         return 0.0

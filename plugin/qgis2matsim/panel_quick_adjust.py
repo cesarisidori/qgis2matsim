@@ -32,12 +32,14 @@ from . import linkstats_logic
 from . import quick_adjust_data as layer_data
 from . import quick_adjust_logic as logic
 from .counts_layers import GEH_ACCEPTABLE, GEH_GOOD
+from .counts_logic import load_sample_percentage, save_sample_percentage
 from .edit_logic import layer_gpkg_path
 from .quick_adjust_logic import (  # re-export de la API histórica del panel
-    HOURLY_GEH_HINT, KMH_PER_MS, MAX_CAPACITY, MAX_PERMLANES, SPEED_UNIT_KMH,
-    SPEED_UNIT_MS, VOLUME_UNIT_DAILY, VOLUME_UNIT_HOURLY, _quoted,
-    calculate_geh, hourly_volume_fields, kmh_to_ms, ms_to_kmh, speed_in_unit,
-    speed_to_layer)
+    DEFAULT_SAMPLE_PERCENTAGE, HOURLY_GEH_HINT, KMH_PER_MS, MAX_CAPACITY,
+    MAX_PERMLANES, SAMPLE_PERCENTAGES, SPEED_UNIT_KMH, SPEED_UNIT_MS,
+    VOLUME_UNIT_DAILY, VOLUME_UNIT_HOURLY, _quoted, calculate_geh,
+    hourly_volume_fields, kmh_to_ms, ms_to_kmh, nearest_sample_percentage,
+    scaled_simulated_volume, speed_in_unit, speed_to_layer)
 from .quick_adjust_edits import QuickAdjustEdits
 from .qt_compat import ALIGN_RIGHT, ALIGN_VCENTER
 from .runner import KEY_RUN_OUTPUT
@@ -122,6 +124,10 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
         self.editModes.textChanged.connect(self._refresh_validation)
         self.chkModoHorario.toggled.connect(self._on_hourly_mode_toggled)
         self.spinHora.valueChanged.connect(self._on_hour_changed)
+        self._populate_sample_percentage_combo()
+        self._set_sample_percentage(load_sample_percentage(self._settings))
+        self.samplePercentageCombo.currentIndexChanged.connect(
+            self._on_sample_percentage_changed)
 
         # Inicializar UI
         self._clear_panel()
@@ -418,12 +424,17 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
             unit = VOLUME_UNIT_HOURLY if hourly_mode else VOLUME_UNIT_DAILY
             self.lblVolumenObservado.setText(f"{observed:.0f} {unit}")
 
+        # El simulado se muestra ya escalado a la demanda real (×100/%),
+        # comparable con el observado y coherente con el GEH de abajo.
+        percentage = self._current_sample_percentage()
         if simulated_hour is not None:
+            scaled = scaled_simulated_volume(simulated_hour, percentage)
             self.lblVolumenSimulado.setText(
-                f"{simulated_hour:.0f} {VOLUME_UNIT_HOURLY}")
+                f"{scaled:.0f} {VOLUME_UNIT_HOURLY}")
         elif self._simulated_daily is not None:
+            scaled = scaled_simulated_volume(self._simulated_daily, percentage)
             self.lblVolumenSimulado.setText(
-                f"{self._simulated_daily:.0f} {VOLUME_UNIT_DAILY}")
+                f"{scaled:.0f} {VOLUME_UNIT_DAILY}")
         else:
             self.lblVolumenSimulado.setText("—")
 
@@ -546,7 +557,8 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
     def _render_hourly_table(self):
         """Pinta las 24 filas observado/simulado/GEH o esconde el grupo."""
         rows = linkstats_logic.hourly_rows(
-            self._counts_hourly, self._linkstats_hourly)
+            self._counts_hourly, self._linkstats_hourly,
+            sample_percentage=self._current_sample_percentage())
         if not self._linkstats_hourly:
             self.tblHourly.setRowCount(0)
             self.lblHourlySource.setText(self._hourly_note or "—")
@@ -684,9 +696,44 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
 
     # ------------------------------------------------------- utilidades
 
+    def _populate_sample_percentage_combo(self):
+        """Opciones del combo de muestra (1 %…100 %, dato = porcentaje)."""
+        combo = self.samplePercentageCombo
+        combo.blockSignals(True)
+        combo.clear()
+        for percentage in SAMPLE_PERCENTAGES:
+            combo.addItem(f"{percentage:g} %", percentage)
+        combo.blockSignals(False)
+
+    def _set_sample_percentage(self, percentage):
+        """Muestra `percentage` (ajustado a las opciones) sin persistir."""
+        target = nearest_sample_percentage(percentage)
+        combo = self.samplePercentageCombo
+        index = combo.findData(target)
+        if index >= 0:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _current_sample_percentage(self) -> float:
+        """Porcentaje elegido en el combo (100 % si el combo está vacío)."""
+        data = self.samplePercentageCombo.currentData()
+        try:
+            return float(data)
+        except (TypeError, ValueError):
+            return DEFAULT_SAMPLE_PERCENTAGE
+
+    def _on_sample_percentage_changed(self, *_args):
+        """Persiste la muestra y repinta volúmenes/GEH ya escalados."""
+        save_sample_percentage(self._settings,
+                               self._current_sample_percentage())
+        self._render_volumes()
+        self._render_hourly_table()
+
     def _calculate_geh(self, simulated, observed):
-        """GEH entre simulado y observado (fórmula estándar)."""
-        return calculate_geh(simulated, observed)
+        """GEH con el simulado escalado por la muestra elegida (×100/%)."""
+        return calculate_geh(simulated, observed,
+                             self._current_sample_percentage())
 
     def _style_geh_label(self, geh: float):
         """Aplica estilo al label del GEH según umbrales."""

@@ -41,8 +41,9 @@ from qgis.PyQt.QtCore import QTimer, QUrl
 from qgis.PyQt.QtGui import QDesktopServices
 from qgis.PyQt.QtWidgets import QDockWidget, QMessageBox, QPlainTextEdit
 
-from .counts_logic import (load_counts_scale, read_counts_scale_factor,
-                           save_counts_scale)
+from .counts_logic import (load_sample_percentage, read_counts_scale_factor,
+                           sample_percentage_from_factor,
+                           save_sample_percentage)
 from .dialogs import ConfigDialog, _detach_task
 from .plugin_tasks import TaskHost
 from .results_layers import (apply_simulation_outputs,
@@ -52,6 +53,8 @@ from .run_logic import (RunConfig, available_ram_mb, classify_run_end,
                         find_output_network, find_output_trips,
                         load_run_paths, load_toolchain, memory_warnings,
                         save_run_paths, validate_run_inputs)
+from .vc_logic import (DEFAULT_SAMPLE_PERCENTAGE, SAMPLE_PERCENTAGES,
+                       nearest_sample_percentage)
 from .tasks import LOG_MAX_LINES, RunSimulationTask
 
 LOG_TAG = "QGIS2MATSim"
@@ -168,7 +171,9 @@ class RunPanel(QDockWidget, FORM_CLASS, TaskHost):
         self.logView.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.runConfigWidget.fileChanged.connect(self._on_config_changed)
         self.outputWidget.fileChanged.connect(self._update_controls)
-        self.countsScaleSpin.valueChanged.connect(self._on_scale_changed)
+        self._populate_sample_percentage_combo()
+        self.samplePercentageCombo.currentIndexChanged.connect(
+            self._on_sample_percentage_changed)
         self.configButton.clicked.connect(self._open_config)
         self.runButton.clicked.connect(self._start_run)
         self.cancelButton.clicked.connect(self._cancel_run)
@@ -180,35 +185,67 @@ class RunPanel(QDockWidget, FORM_CLASS, TaskHost):
 
     # ------------------------------------------------------------ settings
 
+    def _populate_sample_percentage_combo(self):
+        """Opciones del combo de muestra (1 %…100 %, dato = porcentaje)."""
+        combo = self.samplePercentageCombo
+        combo.blockSignals(True)
+        combo.clear()
+        for percentage in SAMPLE_PERCENTAGES:
+            combo.addItem(f"{percentage:g} %", percentage)
+        combo.blockSignals(False)
+
+    def _set_sample_percentage(self, percentage):
+        """Muestra `percentage` (ajustado a las opciones) sin persistir."""
+        target = nearest_sample_percentage(percentage)
+        combo = self.samplePercentageCombo
+        index = combo.findData(target)
+        if index >= 0:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(index)
+            combo.blockSignals(False)
+
+    def _current_sample_percentage(self) -> float:
+        """Porcentaje elegido en el combo (100 % si el combo está vacío)."""
+        data = self.samplePercentageCombo.currentData()
+        try:
+            return float(data)
+        except (TypeError, ValueError):
+            return DEFAULT_SAMPLE_PERCENTAGE
+
     def _restore_settings(self):
-        """Recupera config.xml/salida y la escala; sin ellos sugiere el export."""
-        self.countsScaleSpin.setValue(load_counts_scale(self._settings))
+        """Recupera config.xml/salida y la muestra; sin ellos sugiere el export."""
+        self._set_sample_percentage(
+            load_sample_percentage(self._settings))
         config, output = load_run_paths(self._settings)
         if config:
-            # fileChanged prellena la escala desde counts.countsScaleFactor.
+            # fileChanged prellena la muestra desde counts.countsScaleFactor.
             self.runConfigWidget.setFilePath(config)
         if output:
             self.outputWidget.setFilePath(output)
 
     def _on_config_changed(self, *_args):
-        """Cambió el config: refresca el estado y prellena la escala."""
+        """Cambió el config: refresca el estado y prellena la muestra."""
         self._update_controls()
         self._prefill_scale_from_config()
 
     def _prefill_scale_from_config(self):
-        """Escala del simulado = ``counts.countsScaleFactor`` si el config lo trae.
+        """Muestra del ``counts.countsScaleFactor`` del config, si lo trae.
 
         Sin el parámetro (o con un config ilegible) se conserva el valor actual:
-        nunca se pisa una escala tecleada por el usuario con un default.
+        nunca se pisa una muestra elegida por el usuario con un default. El
+        factor del config se convierte a porcentaje (×10 → 10 %).
         """
         factor = read_counts_scale_factor(
             self.runConfigWidget.filePath().strip())
         if factor is not None:
-            self.countsScaleSpin.setValue(factor)
+            self._set_sample_percentage(
+                sample_percentage_from_factor(factor))
+            self._on_sample_percentage_changed()
 
-    def _on_scale_changed(self, value):
-        """Persiste la escala para que «Ver Calibración» la use."""
-        save_counts_scale(self._settings, value)
+    def _on_sample_percentage_changed(self, *_args):
+        """Persiste la muestra para «Ver Calibración» y la carga de resultados."""
+        save_sample_percentage(self._settings,
+                               self._current_sample_percentage())
 
     def _refresh_summary(self):
         """Resume el motor guardado (F3.0) y avisa si no es utilizable."""
@@ -555,9 +592,14 @@ class RunPanel(QDockWidget, FORM_CLASS, TaskHost):
                 return
             crs = _simulation_crs(self.iface)
             crs_authid = crs.authid()
+            # La muestra se captura aquí (hilo GUI): el worker solo recibe
+            # el float, nunca toca el combo.
+            sample_percentage = self._current_sample_percentage()
 
             def work():
-                return prepare_simulation_outputs(output_dir, crs_authid)
+                return prepare_simulation_outputs(
+                    output_dir, crs_authid,
+                    sample_percentage=sample_percentage)
 
             def done(result):
                 prepared, _prepare_warnings = result

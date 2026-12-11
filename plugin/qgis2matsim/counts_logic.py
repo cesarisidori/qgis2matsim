@@ -27,6 +27,15 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # solo para anotaciones; matsimkit se importa en cada función
     from matsimkit.counts import CountsData
 
+
+try:  # dentro del paquete del plugin
+    from .vc_logic import (DEFAULT_SAMPLE_PERCENTAGE, SAMPLE_PERCENTAGES,
+                           nearest_sample_percentage,
+                           sample_factor, sample_percentage_from_factor)
+except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
+    from vc_logic import (DEFAULT_SAMPLE_PERCENTAGE, SAMPLE_PERCENTAGES,
+                          nearest_sample_percentage,
+                          sample_factor, sample_percentage_from_factor)
 #: Claves de `QgsSettings` (prefijo del plugin). La salida de la corrida y el
 #: config se leen de `run_logic` (F3.1); aquí solo se guarda la última entrada.
 KEY_COUNTS = "QGIS2MATSim/calibration/counts"
@@ -34,6 +43,8 @@ KEY_COUNTS_DIR = "QGIS2MATSim/calibration/counts_dir"
 #: Factor que multiplica el simulado antes del GEH (1.0 = sin escalar).
 KEY_COUNTS_SCALE = "QGIS2MATSim/calibration/scale"
 DEFAULT_COUNTS_SCALE = 1.0
+#: Porcentaje de muestra de la corrida (clave vigente; ver `KEY_COUNTS_SCALE`).
+KEY_SAMPLE_PERCENTAGE = "QGIS2MATSim/simulation/sample_percentage"
 
 #: Sufijos de compresión que `compress` sabe abrir; el ``.lz4`` de MATSim NO
 #: está soportado (no hay backend en las dependencias del plugin).
@@ -214,22 +225,69 @@ def read_counts_scale_factor(config_path: str) -> float | None:
     return factor
 
 
-def load_counts_scale(settings) -> float:
-    """Factor del simulado guardado por el dock (1.0 si falta o es inválido)."""
+def _settings_positive_float(settings, key) -> float | None:
+    """Float > 0 guardado en `settings` para `key`, o `None` si no vale."""
     try:
-        value = settings.value(KEY_COUNTS_SCALE, DEFAULT_COUNTS_SCALE,
-                               type=float)
+        value = settings.value(key, None, type=float)
     except (AttributeError, TypeError, ValueError):
-        return DEFAULT_COUNTS_SCALE
-    factor = _positive_float(value)
-    return DEFAULT_COUNTS_SCALE if factor is None else factor
+        return None
+    return _positive_float(value)
+
+
+def load_sample_percentage(settings) -> float:
+    """Porcentaje de muestra guardado (100 % si falta o es inválido).
+
+    Manda la clave vigente `KEY_SAMPLE_PERCENTAGE` (ajustada a las opciones
+    del combo). Sin ella se migra la escala antigua de «Ver Calibración»
+    (`KEY_COUNTS_SCALE`, un factor): un factor 10 guardado se muestra como
+    10 % de muestra.
+    """
+    percentage = _settings_positive_float(settings, KEY_SAMPLE_PERCENTAGE)
+    if percentage is not None:
+        return nearest_sample_percentage(percentage)
+    factor = _settings_positive_float(settings, KEY_COUNTS_SCALE)
+    if factor is not None:
+        return sample_percentage_from_factor(factor)
+    return DEFAULT_SAMPLE_PERCENTAGE
+
+
+def load_sample_factor(settings) -> float:
+    """Factor del simulado (100 / porcentaje) para escalar antes del GEH."""
+    return sample_factor(load_sample_percentage(settings))
+
+
+def save_sample_percentage(settings, percentage) -> None:
+    """Persiste el porcentaje de muestra; un valor inválido guarda 100 %.
+
+    Sincroniza también la clave antigua con el factor equivalente, para que
+    cualquier lector previo siga viendo la misma muestra.
+    """
+    value = _positive_float(percentage)
+    snapped = (DEFAULT_SAMPLE_PERCENTAGE if value is None
+               else nearest_sample_percentage(value))
+    settings.setValue(KEY_SAMPLE_PERCENTAGE, snapped)
+    settings.setValue(KEY_COUNTS_SCALE, sample_factor(snapped))
+
+
+def load_counts_scale(settings) -> float:
+    """Factor del simulado (compatibilidad con la clave antigua).
+
+    Se deriva del porcentaje vigente (con migración desde la escala vieja):
+    leer solo la clave antigua devolvería 1.0 tras guardar un porcentaje.
+    """
+    return load_sample_factor(settings)
 
 
 def save_counts_scale(settings, value) -> None:
-    """Persiste el factor del simulado; un valor inválido guarda 1.0."""
+    """Persiste un factor del simulado como porcentaje equivalente.
+
+    Un valor inválido guarda el 100 % (factor 1.0), como antes.
+    """
     factor = _positive_float(value)
-    settings.setValue(KEY_COUNTS_SCALE,
-                      DEFAULT_COUNTS_SCALE if factor is None else factor)
+    save_sample_percentage(
+        settings,
+        DEFAULT_SAMPLE_PERCENTAGE if factor is None
+        else sample_percentage_from_factor(factor))
 
 
 # ------------------------------------------------------------------- red
@@ -867,7 +925,7 @@ def format_calibration_message(summary: dict, volume_source: str,
         factor = 1.0
     if not math.isfinite(factor) or factor <= 0:
         factor = 1.0
-    escalado = (f", escala del simulado ×{factor:g}"
+    escalado = (f", muestra del {100.0 / factor:g} % (simulado ×{factor:g})"
                 if factor != 1.0 else "")
     text = (f"Calibración ({etiqueta}, {origen}{modal}{escalado}, cobertura "
             f"{coverage}/24 h) sobre {source}: ")

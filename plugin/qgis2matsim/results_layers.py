@@ -32,6 +32,7 @@ def _transfer_volumes_to_network(
         k_factor=vc_logic.DEFAULT_K_FACTOR,
         flow_capacity_factor=vc_logic.DEFAULT_FLOW_CAPACITY_FACTOR,
         sample_scale=vc_logic.DEFAULT_SAMPLE_SCALE,
+        sample_percentage=None,
         capacity_period_s=vc_logic.DEFAULT_CAPACITY_PERIOD_S,
         hourly_volumes: dict | None = None,
         capacity_by_canon: dict | None = None) -> int:
@@ -69,7 +70,7 @@ def _transfer_volumes_to_network(
             field.setComment(vc_logic.vc_field_comment(
                 basis, k_factor=k_factor,
                 flow_capacity_factor=flow_capacity_factor,
-                sample_scale=sample_scale,
+                sample_scale=sample_scale, sample_percentage=sample_percentage,
                 capacity_period_s=capacity_period_s))
             network_layer.addAttribute(field)
         if "LOS" not in field_names:
@@ -122,7 +123,7 @@ def _transfer_volumes_to_network(
         ratio = vc_logic.vc_ratio(
             volume, capacity, basis=basis, k_factor=k_factor,
             flow_capacity_factor=flow_capacity_factor,
-            sample_scale=sample_scale,
+            sample_scale=sample_scale, sample_percentage=sample_percentage,
             capacity_period_s=capacity_period_s)
         network_layer.changeAttributeValue(feat.id(), vc_ratio_idx, ratio)
         network_layer.changeAttributeValue(
@@ -135,7 +136,8 @@ def _transfer_volumes_to_network(
     _document_vc_fields(
         network_layer, basis=basis, k_factor=k_factor,
         flow_capacity_factor=flow_capacity_factor,
-        sample_scale=sample_scale, capacity_period_s=capacity_period_s)
+        sample_scale=sample_scale, sample_percentage=sample_percentage,
+        capacity_period_s=capacity_period_s)
     return updated
 
 
@@ -351,7 +353,8 @@ def _trips_layer_from_rows(rows, layer_name, crs_authid):
 
 
 def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
-                               peak_hour=None) -> tuple[dict, list[str]]:
+                               peak_hour=None,
+                               sample_percentage=None) -> tuple[dict, list[str]]:
     """Lee y parsea los ``output_*`` y devuelve datos PLANOS (sin objetos QGIS).
 
     Es la mitad pesada de `load_simulation_outputs` y está pensada para el
@@ -384,11 +387,21 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
     flow_capacity_factor = vc_logic.read_flow_capacity_factor(config_path)
     config_sample = vc_logic.read_sample_size(config_path)
     sample_scale = vc_logic.DEFAULT_SAMPLE_SCALE
+    effective_percentage = vc_logic.DEFAULT_SAMPLE_PERCENTAGE
     if (config_sample is not None and config_sample > 0
             and abs(flow_capacity_factor - 1.0) < 1e-9):
         # La muestra solo se aplica aparte si el config NO la plegó ya en
-        # flowCapacityFactor (evita escalar dos veces).
+        # flowCapacityFactor (evita escalar dos veces). El ``sampleSize``
+        # del config manda sobre el porcentaje persistido del llamador.
         sample_scale = config_sample
+        effective_percentage = config_sample * 100.0
+    elif (sample_percentage is not None
+            and abs(flow_capacity_factor - 1.0) < 1e-9):
+        # Sin muestra en el config: el porcentaje elegido en la UI escala
+        # el volumen diario (×100/%) vía la fracción equivalente, igual que
+        # ``sampleSize``. Un porcentaje inválido lanza `ValueError`.
+        sample_scale = vc_logic.sample_scale_from_percentage(sample_percentage)
+        effective_percentage = float(sample_percentage)
 
     temp_files: list[str] = []
     prepared: dict = {
@@ -398,6 +411,7 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
         "k_factor": k_factor,
         "flow_capacity_factor": flow_capacity_factor,
         "sample_scale": sample_scale,
+        "sample_percentage": effective_percentage,
         "capacity_period_s": vc_logic.DEFAULT_CAPACITY_PERIOD_S,
         "capacity_by_canon": {},
         "network": None,
@@ -646,6 +660,7 @@ def apply_simulation_outputs(prepared, iface=None) -> tuple[list[str], list[str]
             QgsMessageLog.logMessage(message, "QGIS2MATSim", Qgis.Warning)
     flow_capacity_factor = prepared["flow_capacity_factor"]
     sample_scale = prepared["sample_scale"]
+    sample_percentage = prepared.get("sample_percentage")
     capacity_period_s = prepared["capacity_period_s"]
     capacity_by_canon = prepared["capacity_by_canon"]
 
@@ -732,7 +747,7 @@ def apply_simulation_outputs(prepared, iface=None) -> tuple[list[str], list[str]
                 layer, basis=vc_logic.BASIS_DAILY,
                 k_factor=k_factor,
                 flow_capacity_factor=flow_capacity_factor,
-                sample_scale=sample_scale,
+                sample_scale=sample_scale, sample_percentage=sample_percentage,
                 capacity_period_s=capacity_period_s)
 
             if network_layer:
@@ -741,6 +756,7 @@ def apply_simulation_outputs(prepared, iface=None) -> tuple[list[str], list[str]
                     basis=links["basis"], k_factor=k_factor,
                     flow_capacity_factor=flow_capacity_factor,
                     sample_scale=sample_scale,
+                    sample_percentage=sample_percentage,
                     capacity_period_s=capacity_period_s,
                     hourly_volumes=links["hourly_volumes"],
                     capacity_by_canon=capacity_by_canon)
