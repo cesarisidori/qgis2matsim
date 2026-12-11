@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import sqlite3
@@ -273,23 +274,55 @@ def upsert_finding(conn: sqlite3.Connection, rule_id: str, severity: str,
     return int(cur.lastrowid or 0)
 
 
-def journal_append(conn: sqlite3.Connection, group_id: str, entity_type: str,
-                   entity_id: str, before: Any, after: Any) -> None:
-    """Undo/redo: before/after JSON; una transacción SQLite por operación lógica."""
+class OperationCancelled(Exception):
+    """El llamante canceló una operación en lote a mitad de camino.
+
+    ``processed`` es el número de ítems ya procesados cuando se pidió la
+    cancelación. Quien lanza debe haber revertido su transacción antes de
+    propagarla: ningún efecto parcial puede quedar persistido.
+    """
+
+    def __init__(self, processed: int = 0):
+        super().__init__(
+            f"operación cancelada tras procesar {processed} ítem(s)")
+        self.processed = processed
+
+
+def journal_append_many(conn: sqlite3.Connection, entries) -> int:
+    """Inserta un lote de entradas del journal con UN `executemany`.
+
+    ``entries`` es un iterable de tuplas
+    ``(group_id, entity_type, entity_id, before, after)`` con la misma
+    serialización que `journal_append`. Devuelve el número de filas
+    insertadas. No hace commit: el llamante decide el commit único del
+    lote (una transacción por operación lógica, no por fila).
+    """
+    payload = []
+    for group_id, entity_type, entity_id, before, after in entries:
+        payload.append((
+            group_id, entity_type, entity_id,
+            json.dumps(before, ensure_ascii=False, sort_keys=True)
+            if before is not None else None,
+            json.dumps(after, ensure_ascii=False, sort_keys=True)
+            if after is not None else None,
+            datetime.datetime.now().isoformat()))
+    if not payload:
+        return 0
     conn.execute(
         "CREATE TABLE IF NOT EXISTS mk_journal ("
         "gid INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT, entity_type TEXT,"
         " entity_id TEXT, before_json TEXT, after_json TEXT, ts TEXT DEFAULT"
         " (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
-    import datetime
+    conn.executemany(
+        "INSERT INTO mk_journal(group_id, entity_type, entity_id, before_json,"
+        " after_json, ts) VALUES (?, ?, ?, ?, ?, ?)", payload)
+    return len(payload)
 
-    conn.execute(
-        "INSERT INTO mk_journal(group_id, entity_type, entity_id, before_json, after_json, ts)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (group_id, entity_type, entity_id,
-         json.dumps(before, ensure_ascii=False, sort_keys=True) if before is not None else None,
-         json.dumps(after, ensure_ascii=False, sort_keys=True) if after is not None else None,
-         datetime.datetime.now().isoformat()))
+
+def journal_append(conn: sqlite3.Connection, group_id: str, entity_type: str,
+                   entity_id: str, before: Any, after: Any) -> None:
+    """Undo/redo: before/after JSON; una transacción SQLite por operación lógica."""
+    journal_append_many(conn, [(group_id, entity_type, entity_id, before, after)])
 
 
 def journal_read(conn: sqlite3.Connection) -> list[dict]:

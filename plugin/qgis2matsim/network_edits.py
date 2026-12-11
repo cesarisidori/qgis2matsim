@@ -5,7 +5,10 @@ journal) y «Deshacer/Rehacer ediciones de red». Las herramientas interactivas
 (corte de un link, movimiento de nodo, vía bidireccional, inversión de
 sentido y recableo de un extremo) viven en `network_edits_tools.py` (`NetworkEditsTools`), que reutiliza
 la API pública de abajo. Todo corre en el hilo GUI: opera sobre el buffer de
-edición y las tablas del GPKG de sesión, nunca desde un worker.
+edición y las tablas del GPKG de sesión, nunca desde un worker. La
+excepción es «Registrar ediciones de red»: el hilo GUI solo materializa
+el buffer en datos planos y el journal pesado corre en un `QgsTask`
+(progreso + cancelación), confirmando la capa de vuelta en el hilo GUI.
 
 La API reutilizable vive en `apply_node_move`, `apply_bidirectional_link`,
 `apply_reverse_link` y `apply_reconnect_link`: abren `Scenario.edit_session`, journalizan la operación,
@@ -25,14 +28,24 @@ from .edit_logic import (attr_text, format_rejections, format_undo_result,
 from .session_layers import _pythonize
 
 
-def _committed_id(layer, fid):
-    """Id CONFIRMADO (provider) de un feature; ``None`` si ya no existe."""
-    request = QgsFeatureRequest(fid)
+def _committed_ids(layer, fids):
+    """``{fid: id CONFIRMADO}`` de un lote de fids en UNA pasada al provider.
+
+    El id sale del PROVIDER (valor confirmado), no del buffer: si el
+    usuario cambió el id en esta edición, el journal debe apuntar a la
+    entidad que existe en la red. Un `QgsFeatureRequest` por fid (el
+    camino histórico) congelaba la GUI con decenas de miles de cambios.
+    Los fids que ya no existen quedan en ``None``.
+    """
+    result = {fid: None for fid in fids}
+    if not result:
+        return result
+    request = QgsFeatureRequest()
     request.setFlags(QgsFeatureRequest.NoGeometry)
-    feats = list(layer.dataProvider().getFeatures(request))
-    feature = feats[0] if feats else None
-    value = feature["id"] if feature is not None else None
-    return _pythonize(value)
+    request.setFilterFids(list(result))
+    for feature in layer.dataProvider().getFeatures(request):
+        result[feature.id()] = _pythonize(feature["id"])
+    return result
 
 
 # --------------------------------------------------------- API journalizada
@@ -158,6 +171,25 @@ def apply_reverse_link(gpkg: str, link_id: str,
                                "la inversión del sentido", group_id)
 
 
+def _edit_buffer_counts(layer) -> dict:
+    """Recuento del buffer de edición de una capa (snapshot de drift).
+
+    Devuelve ``{"added", "deleted", "changed", "geoms"}``: si algún
+    recuento cambia entre el lanzamiento del QgsTask y su ``done``, el
+    buffer recibió ediciones nuevas que NO están en el plan journalizado
+    y el commit automático se cancela (hallazgo del Revisor).
+    """
+    buffer = layer.editBuffer() if layer is not None else None
+    if buffer is None:
+        return {"added": 0, "deleted": 0, "changed": 0, "geoms": 0}
+    return {
+        "added": len(buffer.addedFeatures()),
+        "deleted": len(buffer.deletedFeatureIds()),
+        "changed": len(buffer.changedAttributeValues()),
+        "geoms": len(buffer.changedGeometries()),
+    }
+
+
 class NetworkEdits:
     """Slots de edición de red (mixin de `MatsimPlugin`): journal y undo."""
 
@@ -181,8 +213,20 @@ class NetworkEdits:
         solo se avisa. Si algo falla, el journal se revierte DE VERDAD
         (`rollback_journal_since`): cada add_*/edit_attr commitea su
         propio savepoint y close() NO deshace nada a medias.
+
+        El trabajo pesado corre en un QgsTask (hilo worker); en GUI solo
+        se materializa el buffer. Mientras la tarea vive, la acción
+        queda en guardia de reentrada y el buffer NO se toca: si el
+        usuario edita algo durante el registro, el commit automático se
+        cancela y se avisa (esos cambios nuevos no están en el journal).
         """
         try:
+            if getattr(self, "_network_edits_running", False):
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "Ya hay un registro de ediciones en curso (QgsTask): "
+                    "esperá a que termine antes de lanzar otro.")
+                return
             layer = self.iface.activeLayer()
             gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
             table = session_table(layer.source()) if layer is not None else None
@@ -240,34 +284,13 @@ class NetworkEdits:
                 plain = {fid: {names[index]: value
                                for index, value in per_field.items()}
                          for fid, per_field in changed.items()}
-                link_ids = {}
-                for fid in plain:
-                    # id del PROVIDER (valor confirmado), no del buffer: si el
-                    # usuario cambió el id en esta edición, el journal debe
-                    # apuntar al link que existe en la red; el cambio de id ya
-                    # se rechaza como topología (link_edit_rows).
-                    request = QgsFeatureRequest(fid)
-                    request.setFlags(QgsFeatureRequest.NoGeometry)
-                    feats = list(layer.dataProvider().getFeatures(request))
-                    committed = feats[0] if feats else None
-                    value = committed["id"] if committed is not None else None
-                    if value is not None and hasattr(value, "isNull") \
-                            and value.isNull():
-                        value = None  # QVariant NULL (PyQt no lo convierte)
-                    link_ids[fid] = value
+                # ids del PROVIDER (confirmados) en una sola pasada: ver
+                # `_committed_ids` (el cambio de id ya se rechaza como
+                # topología en link_edit_rows).
+                link_ids = _committed_ids(layer, plain)
                 edits, edit_rejected = link_edit_rows(plain, link_ids)
-                # Bajas: obtener ids del provider para features borrados
-                link_ids_deleted = {}
-                for fid in deleted:
-                    request = QgsFeatureRequest(fid)
-                    request.setFlags(QgsFeatureRequest.NoGeometry)
-                    feats = list(layer.dataProvider().getFeatures(request))
-                    committed = feats[0] if feats else None
-                    value = committed["id"] if committed is not None else None
-                    if value is not None and hasattr(value, "isNull") \
-                            and value.isNull():
-                        value = None
-                    link_ids_deleted[fid] = value
+                # Bajas: ids confirmados del provider para borrados
+                link_ids_deleted = _committed_ids(layer, deleted)
                 deletes, delete_rejected = link_delete_rows(link_ids_deleted)
             else:
                 creates, create_rejected = node_create_rows(created_plain,
@@ -280,10 +303,14 @@ class NetworkEdits:
                 plain_changed = {fid: {names[index]: value
                                        for index, value in per_field.items()}
                                  for fid, per_field in changed.items()}
+                committed_node_ids = _committed_ids(
+                    layer, [fid for fid in sorted(set(changed)
+                                                  | set(changed_geometries))
+                            if fid not in added])
                 for fid in sorted(set(changed) | set(changed_geometries)):
                     if fid in added:
                         continue
-                    node_id = _committed_id(layer, fid)
+                    node_id = committed_node_ids.get(fid)
                     geometry = changed_geometries.get(fid)
                     values = plain_changed.get(fid, {})
                     explicit = {"x", "y"} <= set(values)
@@ -351,21 +378,9 @@ class NetworkEdits:
                             continue
                     node_moves.append({"fid": fid, "node_id": node_id,
                                        "x": x_value, "y": y_value})
-                # Bajas de nodos
-                node_ids_deleted = {}
-                for fid in deleted:
-                    request = QgsFeatureRequest(fid)
-                    request.setFlags(QgsFeatureRequest.NoGeometry)
-                    feats = list(layer.dataProvider().getFeatures(request))
-                    committed = feats[0] if feats else None
-                    value = committed["id"] if committed is not None else None
-                    if value is not None and hasattr(value, "isNull") \
-                            and value.isNull():
-                        value = None
-                    node_ids_deleted[fid] = value
+                # Bajas de nodos: ids confirmados en una sola pasada
+                node_ids_deleted = _committed_ids(layer, deleted)
                 deletes, delete_rejected = node_delete_rows(node_ids_deleted)
-
-            from matsimkit import Scenario
 
             # Nodos dibujados SIN registrar en la capa hermana «MATSim
             # nodes»: si un link nuevo los usa como extremo, sus altas se
@@ -395,237 +410,214 @@ class NetworkEdits:
                                        for fid, values in splain.items()}
                         sibling_creates, sibling_rejected = node_create_rows(
                             splain, sibling_ids)
-
-            sc = Scenario.edit_session(gpkg)
-            # marca de atomicidad: cada add_*/edit_attr commitea SU savepoint,
-            # así que un fallo a mitad NO lo deshace close() — el journal se
-            # revierte explícitamente con rollback_journal_since (B1).
-            pre_max = sc.conn.execute(
-                "SELECT COALESCE(MAX(gid), 0) FROM mk_journal").fetchone()[0]
-            try:
-                doc = sc.docs["network"]
-                failed: list[str] = []
-                node_altas: list[dict] = []
-                if table == "mk_links" and sibling is not None:
-                    # extremos de los links nuevos que aún no existen en
-                    # la red; si están dibujados en la hermana se
-                    # registran aquí (0.9.6): add_link los exige.
-                    needed = set()
-                    for entry in creates:
-                        for node_id in (entry["attrs"].get("from_id"),
-                                        entry["attrs"].get("to_id")):
-                            if node_id and node_id not in doc.nodes:
-                                needed.add(node_id)
-                    # misma normalización que link_create_rows (attr_text):
-                    # str() crudo rompería con QVariant double ("9.0") o
-                    # espacios.
-                    drawn = {attr_text(value)
+            # Fallos de la hermana ya formateados (el worker no toca capas
+            # ni conoce attr_text): misma normalización que
+            # link_create_rows, para que un QVariant double no salga "9.0".
+            sibling_drawn = {attr_text(value)
                              for value in sibling_ids.values()
                              if value is not None and str(value).strip() != ""}
-                    if needed & drawn:
-                        # confirmar la hermana compromete TODO su buffer:
-                        # cualquier alta dibujada que no pueda journalizarse
-                        # aborta el registro completo (nada a medias).
-                        node_altas = sibling_creates
-                        for rejection in sibling_rejected:
-                            pending_id = sibling_ids.get(rejection["fid"])
-                            label = (f"nodo '{attr_text(pending_id)}'"
-                                     if pending_id not in (None, "")
-                                     else "un nodo dibujado")
-                            failed.append(f"{label}: {rejection['reason']}")
-                        for entry in node_altas:
-                            if entry["node_id"] in doc.nodes:
-                                failed.append(f"{entry['node_id']}: id de "
-                                              "nodo duplicado en la red")
-                                continue
-                            if not sc.add_node(entry["node_id"],
-                                               entry["attrs"]):
-                                failed.append(f"{entry['node_id']}: la red "
-                                              "no aceptó el alta de nodo")
-                for entry in creates:
-                    eid = (entry["link_id"] if table == "mk_links"
-                           else entry["node_id"])
-                    attrs = entry["attrs"]
-                    if eid in (doc.links if table == "mk_links"
-                               else doc.nodes):
-                        failed.append(f"{eid}: id duplicado en la red")
-                        continue
-                    if table == "mk_links":
-                        faltan = [n for n in (attrs.get("from_id"),
-                                              attrs.get("to_id"))
-                                  if n not in doc.nodes]
-                        if faltan:
-                            failed.append(
-                                f"{eid}: nodo(s) extremo(s) inexistente(s): "
-                                + ", ".join(faltan)
-                                + " — dibuja el nodo en «MATSim nodes» y "
-                                "vuelve a ejecutar esta acción")
-                            continue
-                        ok = sc.add_link(eid, attrs)
-                    else:
-                        ok = sc.add_node(eid, attrs)
-                    if not ok:
-                        failed.append(f"{eid}: la red no aceptó el alta")
-                for entry in edits:
-                    if not sc.edit_attr("network", entry["link_id"],
-                                        entry["attr"], entry["value"]):
-                        failed.append(f"{entry['link_id']}: el link no existe "
-                                      "en la red")
-                # Movimientos de nodo (3.2): x/y + length de sus links.
-                move_storage = move_srs = None
-                if node_moves:
-                    from matsimkit import storage as move_storage
-                    from matsimkit.model import parse_epsg as move_parse_epsg
+            sibling_failed: list[str] = []
+            for rejection in sibling_rejected:
+                pending_id = sibling_ids.get(rejection["fid"])
+                label = (f"nodo '{attr_text(pending_id)}'"
+                         if pending_id not in (None, "")
+                         else "un nodo dibujado")
+                sibling_failed.append(f"{label}: {rejection['reason']}")
 
-                    move_srs = (move_parse_epsg(sc.meta.crs)
-                                if sc.meta.crs_confirmed else None)
-                for move in node_moves:
-                    if not move["node_id"]:
-                        failed.append(
-                            f"fid {move['fid']}: el nodo movido no tiene id "
-                            "confirmado en la tabla")
-                        continue
-                    try:
-                        applied_move = sc.move_node(
-                            move["node_id"], move["x"], move["y"])
-                    except ValueError as exc:
-                        failed.append(f"{move['node_id']}: {exc}")
-                        continue
-                    if not applied_move:
-                        failed.append(f"{move['node_id']}: el nodo no existe "
-                                      "en la red para mover")
-                        continue
-                    # UPDATE dirigido (NO sync_nodes_table: reescribir la
-                    # tabla completa chocaría con las ALTAS aún en el buffer
-                    # de la capa, que se insertan al confirmar).
-                    if move_srs:
-                        sc.conn.execute(
-                            "UPDATE mk_nodes SET x=?, y=?, geom=? WHERE id=?",
-                            (float(move["x"]), float(move["y"]),
-                             move_storage.point_blob(
-                                 float(move["x"]), float(move["y"]), move_srs),
-                             move["node_id"]))
-                    else:
-                        sc.conn.execute(
-                            "UPDATE mk_nodes SET x=?, y=? WHERE id=?",
-                            (float(move["x"]), float(move["y"]),
-                             move["node_id"]))
-                # Bajas: procesar deletes
-                for entry in deletes:
-                    if table == "mk_links":
-                        if not sc.delete_link(entry["link_id"]):
-                            failed.append(f"{entry['link_id']}: el link no existe "
-                                          "en la red para borrar")
-                    else:
-                        try:
-                            deleted = sc.delete_node(entry["node_id"])
-                        except ValueError as exc:
-                            # nodo con links incidentes: rechazo accionable,
-                            # se acumula y el journal se revierte abajo.
-                            failed.append(f"{entry['node_id']}: {exc}")
-                            continue
-                        if not deleted:
-                            failed.append(f"{entry['node_id']}: el nodo no existe "
-                                          "en la red para borrar")
-                if not failed:
-                    if node_moves:
-                        # La longitud/geometría de los links solo llega a la
-                        # tabla reescribiéndola: el buffer de la capa de NODOS
-                        # no toca mk_links. mk_nodes se actualiza por id (arriba)
-                        # para no chocar con las altas del buffer.
-                        sc.sync_links_table()
-                    sc.conn.commit()
-                else:
-                    # B1: revertir de verdad lo journalizado a medias (el
-                    # reintento no debe chocar con ids duplicados).
-                    sc.conn.rollback()
-                    sc.rollback_journal_since(pre_max)
-            finally:
-                sc.close()
-            if failed:
-                detail = "; ".join(failed[:5])
-                if len(failed) > 5:
-                    detail += f" …y {len(failed) - 5} más"
-                self.iface.messageBar().pushCritical(
-                    "QGIS2MATSim",
-                    f"No se pudo registrar {len(failed)} "
-                    "alta(s)/cambio(s)/movimiento(s): "
-                    f"{detail}. NADA quedó registrado y la capa sigue sin "
-                    "confirmar: corrige y reintenta.")
-                return
-            from .session_layers import set_journal_commit
-            # M2: la marca es global — si un commit lanza, debe quedar
-            # SIEMPRE apagada o silenciaría avisos de guardado directo de
-            # cualquier capa por el resto de la sesión.
-            set_journal_commit(True)
-            try:
-                committed = layer.commitChanges()
-                sibling_committed = True
-                if node_altas and sibling is not None:
-                    sibling_committed = sibling.commitChanges()
-            finally:
-                set_journal_commit(False)
-            if committed and node_moves:
-                # El UPDATE de mk_nodes por id no refresca el cache de la
-                # capa (solo la tabla): recargar deja x/y/geometría a la vista.
-                # Contrato de composición: `_reload_network_layers` lo aporta
-                # NetworkEditsTools (network_edits_tools.py); mainPlugin
-                # compone ambos mixins y MatsimPlugin nunca usa NetworkEdits
-                # sin NetworkEditsTools.
+            # --- Trabajo pesado en un QgsTask (hilo worker) ---
+            # Todo lo que sigue hasta `_run_background` corre en el hilo
+            # GUI y SOLO materializa datos planos del buffer; el worker
+            # abre la sesión, journaliza en UN commit con progreso y
+            # cancelación, y `done`/`fail` (hilo GUI) confirman la capa.
+            layer_snapshot = _edit_buffer_counts(layer)
+            sibling_snapshot = (_edit_buffer_counts(sibling)
+                                if sibling is not None else None)
+            plan = {
+                "table": table,
+                "creates": creates,
+                "edits": edits,
+                "node_moves": node_moves,
+                "deletes": deletes,
+                "sibling": sibling is not None,
+                "sibling_creates": sibling_creates,
+                "sibling_failed": sibling_failed,
+                "sibling_drawn": sibling_drawn,
+            }
+            total_items = (len(sibling_creates) + len(creates) + len(edits)
+                           + len(node_moves) + len(deletes))
+
+            def work(task=None):
+                """Worker: sesión + journal en lote, sin tocar capas QGIS."""
+                from matsimkit import Scenario
+                from matsimkit.storage import OperationCancelled
+
+                def _progress(done_count):
+                    if task is not None and total_items:
+                        task.setProgress(
+                            min(99, int(done_count * 100 / total_items)))
+
+                def _cancelled():
+                    return bool(task is not None and task.isCanceled())
+
+                sc = Scenario.edit_session(gpkg)
                 try:
-                    self._reload_network_layers(layer)
-                except Exception as exc:  # noqa: BLE001 - la recarga no es fatal
-                    QgsMessageLog.logMessage(
-                        f"no se pudieron recargar las capas tras mover nodos: "
-                        f"{exc}", "QGIS2MATSim", Qgis.Warning)
-            problems = []
-            if not committed:
-                errors = "; ".join(layer.commitErrors() or ["sin detalle"])
-                problems.append(f"«{layer.name()}» ({errors})")
-            if node_altas and sibling is not None and not sibling_committed:
-                errors = "; ".join(sibling.commitErrors() or ["sin detalle"])
-                problems.append(f"«{sibling.name()}» ({errors})")
-            if problems:
-                self.iface.messageBar().pushWarning(
-                    "QGIS2MATSim",
-                    f"Registradas {len(creates) + len(node_altas)} alta(s), "
-                    f"{len(edits)} cambio(s) y {len(node_moves)} movimiento(s) "
-                    "en el journal del GPKG, pero "
-                    "QGIS no pudo confirmar " + " y ".join(problems)
-                    + ": las tablas mk_* quedaron desincronizadas. Confirma "
-                    "la capa a mano; NO reimportes sin confirmar "
-                    "(reimportar recrea el GPKG y perdería el journal).")
-            extra = (f" (+{len(node_altas)} alta(s) de nodos dibujados en "
-                     f"«{sibling.name()}», capa hermana confirmada)"
-                     if node_altas else "")
-            message = (f"Registradas {len(creates)} alta(s), {len(edits)} "
-                       f"cambio(s), {len(node_moves)} movimiento(s) y "
-                       f"{len(deletes)} baja(s){extra} en el "
-                       "journal: el export los aplicará y la capa quedó "
-                       "confirmada.")
-            detail = format_rejections(create_rejected + edit_rejected
-                                       + delete_rejected + move_rejected)
-            if node_altas and sibling is not None:
-                # M1: el commit de la hermana confirma TODO su buffer, pero
-                # solo las ALTAS viajan al journal — el resto queda solo en
-                # la tabla y hay que decirlo, no callarlo.
-                sbuffer = sibling.editBuffer()
-                drift = (0 if sbuffer is None else
-                         len(sbuffer.deletedFeatureIds())
-                         + len(sbuffer.changedAttributeValues())
-                         + len(sbuffer.changedGeometries()))
-                if drift:
-                    detail = "; ".join(filter(None, [
-                        detail,
-                        f"{drift} cambio(s)/baja(s) de nodos YA "
-                        "existentes confirmados en la tabla SIN journal "
-                        "(el export mantiene el nodo original)"]))
-            if detail:
-                self.iface.messageBar().pushWarning(
-                    "QGIS2MATSim", f"{message} Rechazos: {detail}")
-            else:
-                self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+                    if task is not None:
+                        task.setProgress(0)
+                    result = sc.register_network_edits(
+                        plan, progress=_progress, is_cancelled=_cancelled)
+                    result["cancelled"] = False
+                    if task is not None:
+                        task.setProgress(100)
+                    return result
+                except OperationCancelled as exc:
+                    # register_network_edits ya revirtió la transacción:
+                    # el journal queda EXACTAMENTE como antes del intento.
+                    return {"failed": [], "node_altas": [],
+                            "processed": exc.processed, "cancelled": True}
+                finally:
+                    sc.close()
+
+            def done(result):
+                """GUI: confirmar capas y pintar el resultado del registro."""
+                self._network_edits_running = False
+                if result.get("cancelled"):
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"Registro de ediciones cancelado tras procesar "
+                        f"{result.get('processed', 0)} ítem(es): NADA quedó "
+                        "registrado en el journal y la capa sigue sin "
+                        "confirmar; corrige lo que haga falta y reintenta.")
+                    return
+                failed = result.get("failed") or []
+                node_altas = result.get("node_altas") or []
+                if failed:
+                    detail = "; ".join(failed[:5])
+                    if len(failed) > 5:
+                        detail += f" …y {len(failed) - 5} más"
+                    self.iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        f"No se pudo registrar {len(failed)} "
+                        "alta(s)/cambio(s)/movimiento(s): "
+                        f"{detail}. NADA quedó registrado y la capa sigue sin "
+                        "confirmar: corrige y reintenta.")
+                    return
+                from .session_layers import set_journal_commit
+                # El buffer pudo cambiar mientras la tarea corría (el tool
+                # queda editable): confirmarlo journalizaría a ciegas
+                # cambios que NO están en el plan (hallazgo del Revisor).
+                if _edit_buffer_counts(layer) != layer_snapshot:
+                    self.iface.messageBar().pushCritical(
+                        "QGIS2MATSim",
+                        f"«{layer.name()}» recibió ediciones NUEVAS mientras "
+                        "se registraba el lote: esas NO están en el journal. "
+                        "NADA se confirmó: volvé a ejecutar «Registrar "
+                        "ediciones de red» para journalizarlas y confirmar "
+                        "de una sola vez.")
+                    return
+                # M2: la marca es global — si un commit lanza, debe quedar
+                # SIEMPRE apagada o silenciaría avisos de guardado directo de
+                # cualquier capa por el resto de la sesión.
+                set_journal_commit(True)
+                try:
+                    committed = layer.commitChanges()
+                    sibling_committed = True
+                    sibling_skipped = False
+                    if node_altas and sibling is not None:
+                        if sibling_snapshot is not None and \
+                                _edit_buffer_counts(sibling) != sibling_snapshot:
+                            # mismo criterio que la capa principal: la
+                            # hermana confirma TODO su buffer, así que
+                            # cambios nuevos no se confirman a ciegas.
+                            self.iface.messageBar().pushCritical(
+                                "QGIS2MATSim",
+                                f"«{sibling.name()}» recibió altas/bajas "
+                                "nuevas mientras se registraba: NO se "
+                                "confirmó (sus nodos nuevos del plan ya "
+                                "están en el journal; confirma o descarta "
+                                "sus cambios a mano).")
+                            sibling_committed = False
+                            sibling_skipped = True
+                        else:
+                            sibling_committed = sibling.commitChanges()
+                finally:
+                    set_journal_commit(False)
+                if committed and node_moves:
+                    # El UPDATE de mk_nodes por id no refresca el cache de la
+                    # capa (solo la tabla): recargar deja x/y/geometría a la vista.
+                    # Contrato de composición: `_reload_network_layers` lo aporta
+                    # NetworkEditsTools (network_edits_tools.py); mainPlugin
+                    # compone ambos mixins y MatsimPlugin nunca usa NetworkEdits
+                    # sin NetworkEditsTools.
+                    try:
+                        self._reload_network_layers(layer)
+                    except Exception as exc:  # noqa: BLE001 - la recarga no es fatal
+                        QgsMessageLog.logMessage(
+                            f"no se pudieron recargar las capas tras mover nodos: "
+                            f"{exc}", "QGIS2MATSim", Qgis.Warning)
+                problems = []
+                if not committed:
+                    errors = "; ".join(layer.commitErrors() or ["sin detalle"])
+                    problems.append(f"«{layer.name()}» ({errors})")
+                if node_altas and sibling is not None and not sibling_committed:
+                    if sibling_skipped:
+                        problems.append(
+                            f"«{sibling.name()}» (no se confirmó: cambió "
+                            "durante el registro)")
+                    else:
+                        errors = "; ".join(sibling.commitErrors()
+                                           or ["sin detalle"])
+                        problems.append(f"«{sibling.name()}» ({errors})")
+                if problems:
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"Registradas {len(creates) + len(node_altas)} alta(s), "
+                        f"{len(edits)} cambio(s) y {len(node_moves)} movimiento(s) "
+                        "en el journal del GPKG, pero "
+                        "QGIS no pudo confirmar " + " y ".join(problems)
+                        + ": las tablas mk_* quedaron desincronizadas. Confirma "
+                        "la capa a mano; NO reimportes sin confirmar "
+                        "(reimportar recrea el GPKG y perdería el journal).")
+                extra = (f" (+{len(node_altas)} alta(s) de nodos dibujados en "
+                         f"«{sibling.name()}», capa hermana confirmada)"
+                         if node_altas else "")
+                message = (f"Registradas {len(creates)} alta(s), {len(edits)} "
+                           f"cambio(s), {len(node_moves)} movimiento(s) y "
+                           f"{len(deletes)} baja(s){extra} en el "
+                           "journal: el export los aplicará y la capa quedó "
+                           "confirmada.")
+                detail = format_rejections(create_rejected + edit_rejected
+                                           + delete_rejected + move_rejected)
+                if node_altas and sibling is not None:
+                    # M1: el commit de la hermana confirma TODO su buffer, pero
+                    # solo las ALTAS viajan al journal — el resto queda solo en
+                    # la tabla y hay que decirlo, no callarlo.
+                    sbuffer = sibling.editBuffer()
+                    drift = (0 if sbuffer is None else
+                             len(sbuffer.deletedFeatureIds())
+                             + len(sbuffer.changedAttributeValues())
+                             + len(sbuffer.changedGeometries()))
+                    if drift:
+                        detail = "; ".join(filter(None, [
+                            detail,
+                            f"{drift} cambio(s)/baja(s) de nodos YA "
+                            "existentes confirmados en la tabla SIN journal "
+                            "(el export mantiene el nodo original)"]))
+                if detail:
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim", f"{message} Rechazos: {detail}")
+                else:
+                    self.iface.messageBar().pushSuccess("QGIS2MATSim", message)
+
+            def fail(exc):
+                self._network_edits_running = False
+                report_action_error(self.iface, exc,
+                                    "registrar las ediciones de red")
+
+            self._network_edits_running = True
+            self._run_background("Registrando ediciones de red",
+                                 work, done, fail)
         except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self._network_edits_running = False
             report_action_error(self.iface, exc,
                                 "registrar las ediciones de red")
 

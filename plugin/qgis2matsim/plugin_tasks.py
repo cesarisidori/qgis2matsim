@@ -8,6 +8,7 @@ tocar Qt y registrar capas; el worker SOLO hace I/O y cálculo con datos planos
 (nunca capas `QgsVectorLayer`: no son thread-safe).
 """
 
+import inspect
 from qgis.core import (Qgis, QgsApplication, QgsMessageLog, QgsTask)
 
 #: Tareas vivas de calibración/resultados. Un `QgsTask` destruido en vuelo cae
@@ -22,6 +23,12 @@ class _CallbackTask(QgsTask):
     ``QgsProject`` ni creación de capas. ``done(result)`` y ``fail(error)``
     corren en ``finished()`` (hilo GUI) y son los únicos que pueden tocar Qt o
     registrar capas en el proyecto.
+
+    Si ``work`` acepta un argumento (``work(task)``), recibe ESTA tarea
+    para poder reportar progreso (``task.setProgress``) y consultar la
+    cancelación (``task.isCanceled()``) desde el worker; un ``work()``
+    sin argumentos sigue siendo válido (compatibilidad con los llamantes
+    históricos).
     """
 
     def __init__(self, description, work, done, fail):
@@ -34,7 +41,11 @@ class _CallbackTask(QgsTask):
 
     def run(self):  # contrato `QgsTask`: nunca propagar excepciones
         try:
-            self.result = self._work()
+            try:
+                arity = len(inspect.signature(self._work).parameters)
+            except (TypeError, ValueError):
+                arity = 0
+            self.result = self._work(self) if arity else self._work()
             return True
         except Exception as exc:  # noqa: BLE001 - se reporta en finished()
             self.error = exc
@@ -52,6 +63,14 @@ class _CallbackTask(QgsTask):
                 "QGIS2MATSim", Qgis.Critical)
         finally:
             self._work = self._done = self._fail = None
+            # deleteLate SOLO desde finished(): corre en el hilo GUI
+            # DESPUÉS de que run() volvió, así el worker nunca manipula
+            # un objeto C++ ya encolado para borrar (hallazgo del
+            # Revisor: el deleteLater por taskTerminated podía correr
+            # mientras run() seguía en el stack). Si una terminación
+            # externa no llega a finished(), la tarea queda retenida
+            # (leak) en vez de tirar QGIS.
+            self.deleteLater()
 
 
 class TaskHost:
@@ -62,13 +81,17 @@ class TaskHost:
         _ACTIVE_TASKS.add(task)
         task.taskCompleted.connect(lambda t=task: _ACTIVE_TASKS.discard(t))
         task.taskTerminated.connect(lambda t=task: _ACTIVE_TASKS.discard(t))
+        # El deleteLater NO se conecta a taskTerminated: puede dispararse
+        # mientras run() sigue en el stack del worker y destruir un
+        # QgsTask en uso. `_CallbackTask.finished` lo hace al final.
         task.taskCompleted.connect(task.deleteLater)
-        task.taskTerminated.connect(task.deleteLater)
         QgsApplication.taskManager().addTask(task)
 
     def _run_background(self, description, work, done, fail):
         """Ejecuta ``work`` en un worker y ``done``/``fail`` en el hilo GUI.
 
+        ``work`` puede declararse ``work()`` o ``work(task)`` (recibe la
+        tarea para ``setProgress``/``isCanceled`` desde el worker).
         Un fallo dentro de ``done`` (creación de capas, join, persistencia) se
         canaliza a ``fail``: mismo contrato que el antiguo try/except de los
         slots, que nunca propagaba desde un callback Qt.

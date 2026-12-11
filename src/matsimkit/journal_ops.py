@@ -14,7 +14,7 @@ import math
 
 from . import storage
 from .io.xmlmini import MNode
-from .model import Entity, TypedDoc
+from .model import Entity, TypedDoc, parse_epsg
 from .journal_base import (
     _CREATE_ATTR_MAP,
     _append_entity,
@@ -27,6 +27,11 @@ from .journal_base import (
     _numeric_text,
     _restore_entity,
 )
+
+#: Hito de progreso/cancelación del registro en lote: consultar al
+#: llamante cada 512 ítems evita un callback por fila en un registro
+#: de decenas de miles de features.
+_BULK_STEP = 512
 
 
 class JournalOpsMixin:
@@ -73,6 +78,310 @@ class JournalOpsMixin:
                 storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
         doc.info.edited = True
         return True
+
+    def edit_attrs_bulk(self, fmt: str, edits, group_id: str = "edit",
+                        progress=None, is_cancelled=None) -> list:
+        """edita MUCHOS atributos con la MISMA semántica que `edit_attr` en lote.
+
+        ``edits`` es una secuencia de tuplas ``(entity_id, attr, value)``.
+        Cada entrada journaliza before/after EXACTAMENTE como el bucle de
+        `edit_attr` (snapshot completo por entrada, en orden), pero las
+        filas se escriben con UN `storage.journal_append_many` y el
+        ``set_meta file:...:edited`` se escribe UNA sola vez, fuera del
+        bucle — nada de CREATE TABLE/savepoint/commit por fila.
+
+        Devuelve los ``entity_id`` que no existen en la red (los que
+        `edit_attr` rechazaría con ``False``), en el orden de ``edits``.
+        ``progress(processed)`` se llama en hitos (cada 512 ítems y al
+        final) y ``is_cancelled()`` se consulta en los mismos hitos: si
+        cancela, lanza `storage.OperationCancelled` SIN journalizar nada
+        de este lote en disco (el llamante revierte su transacción; si
+        este método abrió la suya, ya la revirtió antes de propagar).
+        No hace commit si ya hay una transacción abierta: el dueño es
+        el llamante (así el registro completo es un solo commit).
+        """
+        if fmt == "config":
+            raise ValueError(
+                "edit_attrs_bulk no cubre config (usa edit_attr: el journal "
+                "de módulos journaliza <param>, no attrs de entidad).")
+        edits = list(edits)
+        doc = self.docs.get(fmt)
+        if doc is None:
+            return [entity_id for entity_id, _attr, _value in edits]
+        failed: list = []
+        applied = 0
+        pending: list[tuple[str, str, str, dict, dict]] = []
+        owns_tx = self.conn is not None and not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN")
+        try:
+            for index, (entity_id, attr, value) in enumerate(edits, 1):
+                if is_cancelled is not None and (index - 1) % _BULK_STEP == 0 \
+                        and is_cancelled():
+                    raise storage.OperationCancelled(index - 1)
+                _doc, entity = self._locate(fmt, entity_id)
+                if entity is None:
+                    failed.append(entity_id)
+                else:
+                    before = dict(entity.node.attrs)
+                    entity.set(attr, value)
+                    pending.append((group_id, doc.entity_type, entity_id,
+                                    before, dict(entity.node.attrs)))
+                    applied += 1
+                if progress is not None and (
+                        index % _BULK_STEP == 0 or index == len(edits)):
+                    progress(index)
+            if self.conn is not None and pending:
+                storage.journal_append_many(self.conn, pending)
+                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+                doc.info.edited = True
+            elif applied:
+                doc.info.edited = True
+        except BaseException:
+            if owns_tx and self.conn is not None:
+                self.conn.rollback()
+            raise
+        if owns_tx and self.conn is not None:
+            self.conn.commit()
+        return failed
+
+    def register_network_edits(self, plan: dict, progress=None,
+                               is_cancelled=None) -> dict:
+        """Registra en el journal un plan de edición de red (datos planos).
+
+        Es el trabajo pesado de «Registrar ediciones de red» SIN QGIS:
+        altas de nodos dibujados en la capa hermana (antes que los links,
+        si un link nuevo los necesita), altas, ediciones de atributo en
+        lote (`edit_attrs_bulk`), movimientos de nodo y bajas — en ese
+        orden, con validación por fila y los MISMOS mensajes de rechazo
+        que el bucle histórico. Todo corre en UNA transacción del GPKG:
+        un solo commit si no hay fallos; rollback completo (transacción +
+        `rollback_journal_since`) si hay fallos o si `is_cancelled()`
+        pide parar (`storage.OperationCancelled`, sin journal a medias).
+        La transacción es PROPIA solo si no había una abierta (`owns_tx`);
+        con una transacción del llamante, el éxito NO commitea y el fallo
+        sube como `RuntimeError` sin tocar su transacción. El rollback de
+        la base NO restaura el árbol en memoria (`self.docs`): quien
+        conserve la sesión tras un fallo/cancelación debe cerrarla y
+        reabrirla (el plugin lo hace: `work` cierra la sesión en
+        `finally`).
+
+        ``plan`` (todo plain data, sin tocar capas): ``table``
+        (``mk_links``/``mk_nodes``), ``creates`` (entradas
+        ``{"link_id"|"node_id", "attrs"}``), ``edits``
+        (``{"link_id", "attr", "value"}``), ``node_moves``
+        (``{"fid", "node_id", "x", "y"}``), ``deletes``
+        (``{"link_id"|"node_id"}``) y, para la hermana de nodos,
+        ``sibling`` (bool), ``sibling_creates``, ``sibling_failed``
+        (mensajes ya formateados) y ``sibling_drawn`` (ids dibujados).
+        Requiere sesión con GPKG vivo (`Scenario.edit_session`).
+
+        Devuelve ``{"failed": [...], "node_altas": [...],
+        "processed": n}``: con fallos, ``failed`` trae los motivos y
+        nada quedó registrado (``node_altas`` vacío).
+        """
+        if self.conn is None:
+            raise ValueError(
+                "register_network_edits requiere una sesión con GPKG "
+                "(Scenario.edit_session).")
+        table = plan.get("table") or "mk_links"
+        creates = list(plan.get("creates") or [])
+        edits = list(plan.get("edits") or [])
+        node_moves = list(plan.get("node_moves") or [])
+        deletes = list(plan.get("deletes") or [])
+        processed = 0
+
+        def _check_cancelled():
+            if is_cancelled is not None and is_cancelled():
+                raise storage.OperationCancelled(processed)
+
+        def _advance():
+            nonlocal processed
+            processed += 1
+            if progress is not None:
+                progress(processed)
+
+        # Cada add_*/edit/delete commitea SU savepoint en el camino
+        # histórico; aquí un BEGIN exterior los anida y el commit es uno.
+        # Igual que edit_attrs_bulk: la transacción es nuestra SOLO si no
+        # había ninguna abierta; si el llamante tiene la suya, él la
+        # revierte/commitea (hallazgo del Revisor: el rollback/commit
+        # incondicional tiraba trabajo ajeno).
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN")
+        pre_max = self.conn.execute(
+            "SELECT COALESCE(MAX(gid), 0) FROM mk_journal").fetchone()[0]
+        node_altas: list[dict] = []
+        failed: list[str] = []
+        edits_base = 0
+        try:
+            doc = self.docs["network"]
+            _check_cancelled()
+            if table == "mk_links" and plan.get("sibling"):
+                # extremos de los links nuevos que aún no existen en la
+                # red; si están dibujados en la hermana se registran aquí
+                # (0.9.6): add_link los exige.
+                needed = set()
+                for entry in creates:
+                    for node_id in (entry["attrs"].get("from_id"),
+                                    entry["attrs"].get("to_id")):
+                        if node_id and node_id not in doc.nodes:
+                            needed.add(node_id)
+                drawn = set(plan.get("sibling_drawn") or ())
+                if needed & drawn:
+                    # confirmar la hermana compromete TODO su buffer:
+                    # cualquier alta dibujada que no pueda journalizarse
+                    # aborta el registro completo (nada a medias).
+                    node_altas = list(plan.get("sibling_creates") or [])
+                    failed.extend(plan.get("sibling_failed") or ())
+                    for entry in node_altas:
+                        _check_cancelled()
+                        if entry["node_id"] in doc.nodes:
+                            failed.append(f"{entry['node_id']}: id de "
+                                          "nodo duplicado en la red")
+                        elif not self.add_node(entry["node_id"],
+                                               entry["attrs"]):
+                            failed.append(f"{entry['node_id']}: la red "
+                                          "no aceptó el alta de nodo")
+                        _advance()
+            for entry in creates:
+                _check_cancelled()
+                eid = (entry["link_id"] if table == "mk_links"
+                       else entry["node_id"])
+                attrs = entry["attrs"]
+                if eid in (doc.links if table == "mk_links"
+                           else doc.nodes):
+                    failed.append(f"{eid}: id duplicado en la red")
+                elif table == "mk_links":
+                    faltan = [n for n in (attrs.get("from_id"),
+                                          attrs.get("to_id"))
+                              if n not in doc.nodes]
+                    if faltan:
+                        failed.append(
+                            f"{eid}: nodo(s) extremo(s) inexistente(s): "
+                            + ", ".join(faltan)
+                            + " — dibuja el nodo en «MATSim nodes» y "
+                            "vuelve a ejecutar esta acción")
+                    elif not self.add_link(eid, attrs):
+                        failed.append(f"{eid}: la red no aceptó el alta")
+                elif not self.add_node(eid, attrs):
+                    failed.append(f"{eid}: la red no aceptó el alta")
+                _advance()
+            edits_base = processed
+
+            def _edits_progress(within):
+                if progress is not None:
+                    progress(edits_base + within)
+
+            try:
+                missing = self.edit_attrs_bulk(
+                    "network",
+                    [(e["link_id"], e["attr"], e["value"]) for e in edits],
+                    progress=_edits_progress, is_cancelled=is_cancelled)
+            except storage.OperationCancelled as exc:
+                # el bulk cuenta dentro de su fase; aquí va global.
+                raise storage.OperationCancelled(
+                    edits_base + exc.processed) from exc
+            processed = edits_base + len(edits)
+            for link_id in missing:
+                failed.append(f"{link_id}: el link no existe en la red")
+            # Movimientos de nodo (3.2): x/y + length de sus links.
+            move_srs = None
+            if node_moves:
+                move_srs = (parse_epsg(self.meta.crs)
+                            if self.meta.crs_confirmed else None)
+            for move in node_moves:
+                _check_cancelled()
+                if not move["node_id"]:
+                    failed.append(
+                        f"fid {move['fid']}: el nodo movido no tiene id "
+                        "confirmado en la tabla")
+                    _advance()
+                    continue
+                try:
+                    applied_move = self.move_node(
+                        move["node_id"], move["x"], move["y"])
+                except ValueError as exc:
+                    failed.append(f"{move['node_id']}: {exc}")
+                    _advance()
+                    continue
+                if not applied_move:
+                    failed.append(f"{move['node_id']}: el nodo no existe "
+                                  "en la red para mover")
+                    _advance()
+                    continue
+                # UPDATE dirigido (NO sync_nodes_table: reescribir la
+                # tabla completa chocaría con las ALTAS aún en el buffer
+                # de la capa, que se insertan al confirmar).
+                if move_srs:
+                    self.conn.execute(
+                        "UPDATE mk_nodes SET x=?, y=?, geom=? WHERE id=?",
+                        (float(move["x"]), float(move["y"]),
+                         storage.point_blob(
+                             float(move["x"]), float(move["y"]), move_srs),
+                         move["node_id"]))
+                else:
+                    self.conn.execute(
+                        "UPDATE mk_nodes SET x=?, y=? WHERE id=?",
+                        (float(move["x"]), float(move["y"]),
+                         move["node_id"]))
+                _advance()
+            # Bajas: procesar deletes
+            for entry in deletes:
+                _check_cancelled()
+                if table == "mk_links":
+                    if not self.delete_link(entry["link_id"]):
+                        failed.append(f"{entry['link_id']}: el link no existe "
+                                      "en la red para borrar")
+                else:
+                    try:
+                        deleted = self.delete_node(entry["node_id"])
+                    except ValueError as exc:
+                        # nodo con links incidentes: rechazo accionable,
+                        # se acumula y el journal se revierte abajo.
+                        failed.append(f"{entry['node_id']}: {exc}")
+                        _advance()
+                        continue
+                    if not deleted:
+                        failed.append(f"{entry['node_id']}: el nodo no existe "
+                                      "en la red para borrar")
+                _advance()
+            if failed:
+                if owns_tx:
+                    # B1: revertir de verdad lo journalizado a medias (el
+                    # reintento no debe chocar con ids duplicados).
+                    self.conn.rollback()
+                    self.rollback_journal_since(pre_max)
+                    return {"failed": failed, "node_altas": [],
+                            "processed": processed}
+                raise RuntimeError(
+                    "el registro falló con la transacción del llamante "
+                    "abierta (reviértela vos): " + "; ".join(failed[:5]))
+            if node_moves:
+                # La longitud/geometría de los links solo llega a la
+                # tabla reescribiéndola: el buffer de la capa de NODOS
+                # no toca mk_links. mk_nodes se actualiza por id (arriba)
+                # para no chocar con las altas del buffer.
+                self.sync_links_table()
+            if owns_tx:
+                self.conn.commit()
+            return {"failed": [], "node_altas": node_altas,
+                    "processed": processed}
+        except storage.OperationCancelled as exc:
+            # Nada a medias: fuera la transacción entera y, por si alguna
+            # operación hubiera commiteado su savepoint, el journal
+            # posterior a pre_max (mismo contrato que el fallo parcial).
+            if owns_tx:
+                self.conn.rollback()
+                self.rollback_journal_since(pre_max)
+                raise storage.OperationCancelled(exc.processed) from exc
+            raise
+        except BaseException:
+            if owns_tx:
+                self.conn.rollback()
+                self.rollback_journal_since(pre_max)
+            raise
 
     def _edit_config(self, doc, module_id: str, attr: str, value: str,
                      group_id: str) -> bool:

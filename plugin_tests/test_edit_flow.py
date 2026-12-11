@@ -62,6 +62,12 @@ def _session_gpkg(tmp_path) -> str:
     return str(gpkg)
 
 
+def _run_task_inline(task):
+    """Ejecuta el `QgsTask` en el hilo del test (sin event loop headless)."""
+    result = task.run()
+    task.finished(result)
+
+
 def _capacity(layer, link_id: str):
     for feature in layer.getFeatures():
         if feature["id"] == link_id:
@@ -231,6 +237,7 @@ def test_registrar_links_con_nodos_pendientes_registra_en_un_paso(tmp_path):
     project, nodes, links = _pending_network_layers(gpkg)
     iface = _Iface(links)
     plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
     try:
         plugin._register_network_edits()
         assert iface.bar.critical == [], iface.bar.critical
@@ -269,6 +276,7 @@ def test_registrar_links_con_fallo_parcial_revienta_el_journal(tmp_path):
     project, nodes, links = _pending_network_layers(gpkg)
     iface = _Iface(links)
     plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
     try:
         # n9 es válido; n10 llega dibujado SIN coordenadas (se rechaza):
         # el registro journaliza n9 y luego falla por n10.
@@ -314,6 +322,54 @@ def test_registrar_links_con_fallo_parcial_revienta_el_journal(tmp_path):
         nodes.rollBack()
         links.rollBack()
         project.removeMapLayers([nodes.id(), links.id()])
+
+
+def test_registrar_lanza_tarea_sin_journalizar_en_gui(tmp_path):
+    """El registro masivo NO journaliza en el hilo GUI (congelaba QGIS
+    con decenas de miles de cambios): lanza un `QgsTask` con los datos
+    planos del buffer. Hasta que la tarea corre, el GPKG no tiene filas
+    nuevas y la capa sigue sin confirmar; al ejecutarla, journaliza y
+    confirma como siempre."""
+    from qgis.core import QgsVectorLayer
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links",
+                           "MATSim links", "ogr")
+    assert layer.isValid()
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+    try:
+        assert layer.startEditing()
+        fid = next(f.id() for f in layer.getFeatures() if f["id"] == "l1")
+        layer.changeAttributeValue(
+            fid, layer.fields().indexOf("capacity"), 9999.0)
+        captured = []
+        plugin._submit_task = captured.append  # captura sin ejecutar
+        plugin._register_network_edits()
+        assert len(captured) == 1
+        assert captured[0].description() == "Registrando ediciones de red"
+        # la tarea aún no corrió: nada journalizado, capa sin confirmar
+        sc = Scenario.edit_session(gpkg)
+        try:
+            assert sc.journal_report["applied"] == 0
+        finally:
+            sc.close()
+        assert layer.isEditable()
+        # al correrla (inline, como hace el task manager en segundo plano)
+        _run_task_inline(captured[0])
+        assert iface.bar.critical == [], iface.bar.critical
+        assert not layer.isEditable()
+        assert _capacity(layer, "l1") == 9999.0
+        sc = Scenario.edit_session(gpkg)
+        try:
+            assert sc.journal_report["applied"] == 1
+        finally:
+            sc.close()
+    finally:
+        if layer.isEditable():
+            layer.rollBack()
 
 def test_undo_sin_gpkg_de_sesion_da_mensaje_critico():
     from qgis.core import QgsVectorLayer
