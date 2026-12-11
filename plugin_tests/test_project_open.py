@@ -10,6 +10,7 @@ deja el proyecto editable/exportable como siempre.
 import shutil
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -295,6 +296,72 @@ def test_slot_usa_run_background_cuando_existe(qgis_app, tmp_path, monkeypatch):
         assert calls == ["Abrir proyecto QGIS2MATSim"]
         names = {layer.name() for layer in QgsProject.instance().mapLayers().values()}
         assert "MATSim links" in names
+        assert any("applied=0" in m for m in plugin.iface.bar.success)
+    finally:
+        _clear_layers()
+
+
+def _dialog_options(call):
+    """Valor de `options` de una llamada a `getExistingDirectory` (mock)."""
+    args, kwargs = call
+    if len(args) > 3:
+        return args[3]
+    return kwargs.get("options")
+
+
+def test_select_project_location_pasa_options_validas(qgis_app, tmp_path):
+    """Regresión 0.10.21: el 4º argumento no puede ser None.
+
+    `getExistingDirectory(parent, caption, dir, options)`: pasar None como
+    options lanzaba «argument 4 has unexpected type 'NoneType'» en vivo.
+    """
+    _qgis()
+    from qgis.PyQt.QtWidgets import QFileDialog
+
+    chosen = str(tmp_path / "proj")
+    with mock.patch.object(
+            QFileDialog, "getExistingDirectory",
+            return_value=chosen) as mocked:
+        result = project_actions.select_project_location(
+            None, str(tmp_path))
+    assert result == chosen
+    mocked.assert_called_once()
+    args, _kwargs = mocked.call_args
+    assert args[2] == str(tmp_path)
+    options = _dialog_options(mocked.call_args)
+    assert options is not None
+    assert int(options) & int(QFileDialog.Option.ShowDirsOnly)
+
+    with mock.patch.object(
+            QFileDialog, "getExistingDirectory", return_value=""):
+        assert project_actions.select_project_location(None, "") == ""
+
+
+def test_slot_abre_con_la_carpeta_elegida_en_el_dialogo(qgis_app, tmp_path):
+    """El mock del diálogo devuelve la carpeta y el slot la abre sin
+    reimportar, con options válidas (sin el None de 0.10.21)."""
+    _qgis()
+    from qgis.PyQt.QtWidgets import QFileDialog
+    from qgis.core import QgsProject
+
+    proj, _scenario, _gpkg = _build_project(tmp_path)
+    plugin = _FakePlugin(str(proj))
+    _clear_layers()
+    try:
+        with mock.patch.object(
+                QFileDialog, "getExistingDirectory",
+                return_value=str(proj)) as mocked:
+            plugin._open_project()
+        mocked.assert_called_once()
+        options = _dialog_options(mocked.call_args)
+        assert options is not None
+        assert int(options) & int(QFileDialog.Option.ShowDirsOnly)
+        assert plugin.iface.bar.critical == []
+        assert plugin.migration_prompts == []
+        names = {layer.name()
+                 for layer in QgsProject.instance().mapLayers().values()}
+        assert {"MATSim nodes", "MATSim links"} <= names
+        assert QgsProject.instance().crs().authid() == "EPSG:2154"
         assert any("applied=0" in m for m in plugin.iface.bar.success)
     finally:
         _clear_layers()

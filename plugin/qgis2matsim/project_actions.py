@@ -385,7 +385,7 @@ def select_project_location(parent=None, start_dir: str = "") -> str:
 
     options = QFileDialog.Option.ShowDirsOnly
     return QFileDialog.getExistingDirectory(
-        parent, "Abrir proyecto QGIS2MATSim", start_dir or "", None, options) or ""
+        parent, "Abrir proyecto QGIS2MATSim", start_dir or "", options) or ""
 
 
 def restore_project_crs(crs) -> None:
