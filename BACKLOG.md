@@ -63,6 +63,35 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   streaming puro. (`docs/notas-f4.md`)
 
 
+## Edición de facilities (F5.2, solicitado 2026-12-11)
+
+- **DECISIÓN (2026-12-11)**: se adopta el **Camino 2** (journal completo de
+  facilities, sin el atajo del exportador). Queda postergado hasta cerrar el
+  ciclo actual (isócronas, informes PDF, selector de porcentaje de muestra) y
+  que el plugin esté estable; NO implementar en medio de ese ciclo.
+- **Facilities fuera del journal y del registro de ediciones**: el journal de
+  red solo cubre `link`/`node` (altas, bajas, cortes, movimientos, recableo,
+  vía bidireccional); las facilities solo admiten edición de ATRIBUTOS vía
+  `edit_attr` (`journal_ops._locate` ya las resuelve), no ediciones
+  espaciales. En el plugin, «Registrar ediciones de red» solo escucha
+  `mk_links`/`mk_nodes` (`edit_logic.MANDATORY_FIELDS` no tiene
+  `mk_facilities`) y «MATSim facilities» es solo lectura: un alta/baja/movida
+  hecha a mano en la tabla del GPKG NO se journaliza y el export la puede
+  ignorar o reproducir sin garantías. **Descartado junto con la decisión**:
+  la reconciliación GPKG ↔ XML en el exportador sin journal (el atajo del
+  Camino 1) NO se implementará por separado; el Camino 2 la hace innecesaria.
+  El trabajo del Camino 2 es:
+  1. Journal completo de facilities (altas/bajas/movimiento + undo R0),
+     extendiendo `journal_ops`/`journal_replay` al contenedor
+     `<facilities>` (los edits de atributo ya van en el journal; falta la
+     topología).
+  2. Cablear la capa «MATSim facilities» en el flujo de registro
+     (`edit_logic.MANDATORY_FIELDS`, «Registrar ediciones de red»).
+  Nota: mover una facility solo cambia x/y del punto (el linkReference se
+  conserva); los cambios de `link` referenciado sí alteran la demanda.
+  (Fuentes: `src/matsimkit/journal_ops.py`, `plugin/qgis2matsim/edit_logic.py`,
+  `session_gpkg.py`.)
+
 ## Edición de red (F5.2)
 
 - **Topología de entidades EXISTENTES parcialmente editable**: `id` se

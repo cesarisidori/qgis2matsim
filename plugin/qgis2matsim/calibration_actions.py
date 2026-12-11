@@ -19,7 +19,7 @@ from qgis.core import (Qgis, QgsCoordinateTransform, QgsMessageLog,
                        QgsProject, QgsSettings)
 from qgis.PyQt.QtCore import QUrl
 from qgis.PyQt.QtGui import QDesktopServices
-from qgis.PyQt.QtWidgets import QFileDialog, QMessageBox
+from qgis.PyQt.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from .action_errors import report_action_error
 from .counts_layers import (SNAP_TOLERANCE_M, apply_geh_style,
@@ -36,9 +36,11 @@ from .counts_logic import (CALIBRATION_GPKG, COUNTS_GPKG, KEY_COUNTS,
                            format_counts_export_message,
                            format_counts_message,
                            format_no_volumes_message, geh_rows,
-                           load_counts_scale, load_volumes, network_midpoints,
+                           load_sample_factor, load_volumes, network_midpoints,
                            volumes_are_hourly)
-from .report_logic import REPORT_FILENAME, build_calibration_report
+from .report_logic import (REPORT_FILENAME, REPORT_PDF_FILENAME,
+                           build_calibration_report, build_pdf_report_model)
+from .report_pdf_actions import export_report_pdf
 from .run_logic import KEY_EXPORT_OUT_DIR, KEY_RUN_CONFIG, KEY_RUN_OUTPUT
 
 #: Filtro del diálogo de conteos (todo lo que `compress` + `read_counts`
@@ -365,7 +367,7 @@ class CalibrationActions:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim", format_no_volumes_message(output_dir))
                 return
-            scale = load_counts_scale(settings)
+            scale = load_sample_factor(settings)
 
             def work():
                 counts = read_counts(counts_path)
@@ -479,16 +481,30 @@ class CalibrationActions:
                     break
         return volume_source
 
+    def _ask_report_format(self):
+        """Selector de formato del reporte; ``None`` si se cancela."""
+        parent = None
+        try:
+            parent = self.iface.mainWindow()
+        except Exception:  # noqa: BLE001 - sin ventana (tests) basta None
+            parent = None
+        choice, accepted = QInputDialog.getItem(
+            parent, "Reporte de Calibración", "Formato del reporte:",
+            ["HTML", "PDF"], 0, False)
+        return choice if accepted else None
+
     def _export_calibration_report(self, _checked=False):
-        """«Reporte de Calibración»: HTML autocontenido de conteos vs simulado.
+        """«Reporte de Calibración»: informe de conteos vs simulado.
 
         Mismos insumos que «Ver Calibración» (conteos de la última carga,
-        volúmenes de la salida registrada y escala persistida) pero SIN capa
-        de red: escribe `REPORT_FILENAME` junto a la salida/conteos y lo abre
-        con el navegador del sistema. La lectura, la calibración y la escritura
-        del HTML corren en un `QgsTask`; abrir el navegador y avisar ocurre en
-        el hilo GUI. El archivo se sobrescribe en cada ejecución, igual que
-        las tablas GeoPackage de la calibración.
+        volúmenes de la salida registrada y escala persistida). El usuario
+        elige formato: HTML (autocontenido, `REPORT_FILENAME` junto a la
+        salida/conteos, se sobrescribe en cada ejecución, como siempre) o
+        PDF (ruta elegida con `QFileDialog`, plantilla `QgsPrintLayout` con
+        mapa de la red). La lectura y la calibración corren en un `QgsTask`
+        y el HTML se escribe en el worker, como hasta ahora; el layout y el
+        export a PDF corren en el callback GUI (`done`), nunca en el worker.
+        Abrir el archivo y avisar ocurre también en el hilo GUI.
         """
         try:
             from matsimkit import calibrate, read_counts
@@ -504,28 +520,45 @@ class CalibrationActions:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim", format_no_volumes_message(output_dir))
                 return
-            scale = load_counts_scale(settings)
+            scale = load_sample_factor(settings)
             base = (self._persistence_base(settings)
                     or os.path.dirname(counts_path))
-            path = os.path.join(base, REPORT_FILENAME)
+
+            report_format = self._ask_report_format()
+            if report_format is None:
+                return
+            is_pdf = report_format == "PDF"
+            if is_pdf:
+                path, _selected = QFileDialog.getSaveFileName(
+                    self.iface.mainWindow(),
+                    "Exportar reporte de calibración como PDF",
+                    os.path.join(base, REPORT_PDF_FILENAME),
+                    "PDF (*.pdf)")
+                if not path:
+                    return
+                if not path.lower().endswith(".pdf"):
+                    path += ".pdf"
+            else:
+                path = os.path.join(base, REPORT_FILENAME)
 
             def work():
                 counts = read_counts(counts_path)
                 volumes = load_volumes(volume_source)
                 results = calibrate(counts, volumes, scale=scale)
                 report = summary(results, scale=scale)
-                if results and not (report["evaluated"] == 0
-                                    and report["hourly_links"] == 0):
+                if not is_pdf and results and not (
+                        report["evaluated"] == 0
+                        and report["hourly_links"] == 0):
                     document = build_calibration_report(
                         results, report, counts_path=counts_path,
                         volume_path=volume_source, mode=volumes.mode)
                     with open(path, "w", encoding="utf-8",
                               newline="\n") as handle:
                         handle.write(document)
-                return results, report
+                return results, report, volumes.mode
 
             def done(result):
-                results, report = result
+                results, report, mode = result
                 if not results:
                     self.iface.messageBar().pushWarning(
                         "QGIS2MATSim", "Los conteos no tienen links que comparar.")
@@ -544,6 +577,22 @@ class CalibrationActions:
                 else:
                     detail = (f"{report['hourly_links']} link(s) con GEH horario "
                               "(conteo parcial, sin GEH diario).")
+                if is_pdf:
+                    try:
+                        try:
+                            layer, _field = find_network_layer(
+                                self.iface, QgsProject.instance(),
+                                confirm=self._confirm_network_layer)
+                        except Exception:  # noqa: BLE001 - sin mapa, PDF igual
+                            layer = None
+                        model = build_pdf_report_model(
+                            results, report, counts_path=counts_path,
+                            volume_path=volume_source, mode=mode)
+                        export_report_pdf(model, path, network_layer=layer)
+                    except Exception as exc:  # noqa: BLE001 - slot Qt
+                        report_action_error(self.iface, exc,
+                                            "generar el reporte PDF")
+                        return
                 self.iface.messageBar().pushSuccess(
                     "QGIS2MATSim",
                     f"Reporte de calibración generado en '{path}' ({detail})")

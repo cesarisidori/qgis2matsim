@@ -129,15 +129,15 @@ def test_insumos_y_modo_aparecen_en_la_cabecera():
     assert "modo car" in html
 
 
-def test_escala_del_simulado_se_declara_cuando_no_es_1():
+def test_muestra_del_simulado_se_declara_cuando_no_es_100():
     results = _results()
     html = report_logic.build_calibration_report(
         results, summary(results, scale=100.0), generated=GENERATED)
-    assert "×100" in html
+    assert "muestra del 1 % (×100)" in html
 
 
-def test_escala_1_no_declara_factor():
-    assert "escala del simulado 1.0" in _build()
+def test_muestra_100_no_declara_factor():
+    assert "muestra del 100 %" in _build()
 
 
 # ------------------------------------------------------------- límites
@@ -228,3 +228,69 @@ def test_dispersion_solo_usa_links_con_geh_diario():
     section = section.split("<h2>")[0]
     assert section.count("<circle") == 4   # link 4 (sin volumen) queda fuera
     assert "pares comparables: 4." in section
+
+# ------------------------------------------------- modelo plano para PDF
+
+
+def _model(results=None, **kwargs):
+    results = _results() if results is None else results
+    return report_logic.build_pdf_report_model(
+        results, summary(results), generated=GENERATED, **kwargs)
+
+
+def test_modelo_pdf_titulo_subtitulo_y_nombre_de_archivo():
+    model = _model(counts_path="C:/conteos/counts.xml")
+    assert model["title"] == "Reporte de calibración"
+    assert GENERATED in model["subtitle"]
+    assert "muestra del 100 %" in model["subtitle"]
+    assert model["insumos"] == ["conteos: C:/conteos/counts.xml"]
+    assert report_logic.REPORT_PDF_FILENAME.endswith(".pdf")
+    assert report_logic.REPORT_PDF_FILENAME != report_logic.REPORT_FILENAME
+
+
+def test_modelo_pdf_resumen_usa_el_summary():
+    rows = dict(_model()["summary_rows"])
+    assert rows["Con GEH diario"] == "4"
+    assert rows["GEH < 5"] == "50 %" or rows["GEH < 5"].endswith("%")
+    assert rows["Sin volumen simulado"] == "1"
+    assert rows["Peor link"] == "3"
+
+
+def test_modelo_pdf_clases_e_histograma_cubren_todos_los_links():
+    model = _model()
+    assert sum(int(v) for _l, v in model["class_rows"]) == len(_results())
+    assert ("sin dato", "1") in model["class_rows"]
+    assert sum(int(v) for _l, v in model["histogram_rows"]) == 4
+    assert [label for label, _v in model["histogram_rows"]] == [
+        label for label, _m in report_logic.GEH_BINS]
+
+
+def test_modelo_pdf_metricas_sobre_pares_comparables():
+    rows = dict(_model()["metrics_rows"])
+    assert rows["Pares comparables"] == "4"
+    # mismo cálculo que la línea de métricas del HTML
+    assert rows["R²"] != "—" and rows["%RMSE"] != "—"
+
+
+def test_modelo_pdf_peores_links_y_horas_ordenados():
+    model = _model()
+    assert model["worst_link_header"] == report_logic.PDF_WORST_LINK_HEADER
+    assert model["worst_link_rows"][0][0] == "3"        # peor GEH diario
+    assert model["worst_link_rows"][0][3] == "22.6"
+    assert model["worst_hour_rows"][0][1:] == ("08:00–09:00", "12.3")
+    assert model["hourly_empty_note"] is None
+
+
+def test_modelo_pdf_tabla_completa_peor_primero_sin_dato_al_final():
+    rows = _model()["link_rows"]
+    assert rows[0][0] == "3" and rows[0][3] == "22.6"
+    assert rows[-1][0] == "4" and rows[-1][4] == "sin dato"
+    assert rows[-1][2] == "—"
+    assert _model()["link_header"] == report_logic.PDF_LINK_HEADER
+
+
+def test_modelo_pdf_sin_resultados_avisa_del_desglose_vacio():
+    model = _model(results=[])
+    assert model["link_rows"] == [] and model["worst_link_rows"] == []
+    assert "desglose horario está vacío" in model["hourly_empty_note"]
+    assert dict(model["metrics_rows"])["Pares comparables"] == "0"

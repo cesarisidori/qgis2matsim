@@ -94,6 +94,7 @@ REQUIRED_FILES = (
     "counts_layers.py",
     "panel.py",
     "report_logic.py",
+    "report_pdf_actions.py",
     "edit_logic.py",
     "processing_provider.py",
     "dialog_import.ui",

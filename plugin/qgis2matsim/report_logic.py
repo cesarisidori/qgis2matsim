@@ -32,6 +32,19 @@ if TYPE_CHECKING:  # solo para anotaciones; matsimkit se importa en la UI
 #: Archivo generado junto a la salida/conteos; se sobrescribe en cada ejecución.
 REPORT_FILENAME = "qgis2matsim_reporte_calibracion.html"
 
+#: Mismo reporte en PDF, junto a la salida/conteos o donde elija el usuario.
+REPORT_PDF_FILENAME = "qgis2matsim_reporte_calibracion.pdf"
+
+#: Encabezados de las tablas del modelo PDF (texto plano tabulado; los mismos
+#: títulos que usa el HTML para que ambos formatos digan lo mismo).
+PDF_LINK_HEADER = ("Link", "Observado", "Modelado", "GEH", "Estado",
+                   "Peor GEH/hora", "Cobertura")
+PDF_WORST_LINK_HEADER = ("Link", "Observado", "Modelado", "GEH", "Estado")
+PDF_FACTOR_FOOTER = ("Generado por QGIS2MATSim (plugin GPL-2.0-or-later; "
+                     "núcleo matsimkit MIT). GEH = √(2·(M−C)²/(M+C)); "
+                     "bien < 5, revisar 5–10, malo ≥ 10.")
+
+
 #: Umbrales estándar del GEH, espejo de `matsimkit.calibration` (igual que
 #: `counts_layers`: este módulo se importa sin matsimkit instalado).
 GEH_GOOD = 5.0
@@ -391,12 +404,19 @@ def _cards(summary: dict) -> str:
 
 
 def _head_summary_line(summary: dict) -> str:
-    """Frase corta del tipo de comparación (diario/horario) y la escala."""
+    """Frase corta del tipo de comparación (diario/horario) y la muestra."""
     kind = _SCALE_LABELS.get(summary.get("scale", "sin_dato"),
                              "sin comparación")
     factor = summary.get("scale_factor", 1.0)
-    scale = f" ×{factor:g}" if factor != 1.0 else " 1.0"
-    return f"Comparación: {kind}; escala del simulado{scale}."
+    try:
+        factor = float(factor)
+    except (TypeError, ValueError):
+        factor = 1.0
+    if factor > 0 and factor != 1.0:
+        scale = f"muestra del {100.0 / factor:g} % (×{factor:g})"
+    else:
+        scale = "muestra del 100 %"
+    return f"Comparación: {kind}; {scale}."
 
 
 def build_calibration_report(results, summary, *, counts_path="",
@@ -498,3 +518,130 @@ malo ≥ 10. R² = 1 − SSE/SST (SST respecto a la media observada);
 </body>
 </html>
 """
+
+# ------------------------------------------------------------------ PDF
+
+
+def _plain_label(label: str) -> str:
+    """Etiqueta de clase en texto plano (desescapa ``&lt;`` del HTML)."""
+    return html.unescape(label)
+
+
+def _summary_pairs(summary: dict):
+    """Pares ``(etiqueta, valor)`` del resumen, en texto plano.
+
+    Espejo de `_cards` (HTML) para el PDF: mismos valores ya calculados por
+    `summary`, sin recalcular nada.
+    """
+    mean = summary.get("mean_geh")
+    max_geh = summary.get("max_geh")
+    max_hourly = summary.get("max_hourly_geh")
+    return [
+        ("Links con conteo", str(summary.get("links", 0))),
+        ("Con GEH diario", str(summary.get("evaluated", 0))),
+        ("GEH < 5", f"{summary.get('pct_ok', 0.0):.0f} %"),
+        ("GEH medio", "—" if mean is None else f"{mean:.1f}"),
+        ("GEH máximo", "—" if max_geh is None else f"{max_geh:.1f}"),
+        ("Peor link", str(summary.get("worst_link") or "—")),
+        ("GEH horario máximo", "—" if max_hourly is None
+         else f"{max_hourly:.1f}"),
+        ("Sin volumen simulado", str(summary.get("unmatched", 0))),
+    ]
+
+
+def _coverage_text(item) -> str:
+    """Cobertura «n/24 h (parcial)», igual que la tabla HTML."""
+    return (f"{item.coverage}/24 h"
+            + (" (parcial)" if item.coverage < 24 else ""))
+
+
+def build_pdf_report_model(results, summary, *, counts_path="",
+                           volume_path="", mode="", generated=None) -> dict:
+    """Modelo plano (sin Qt) del reporte de calibración para PDF.
+
+    Lleva exactamente los datos que `build_calibration_report` pinta en HTML
+    (resumen agregado, reparto por clase, histograma, peores links/horas,
+    métricas de ajuste y tabla completa), como filas de texto tabulado: la
+    capa de layout (`report_pdf_actions`) los vuelca en un `QgsPrintLayout`
+    sin recalcular nada. Las filas son tuplas de strings ya formateadas con
+    los mismos helpers que el HTML (`_fmt_volume`, `_fmt_geh`).
+
+    Args:
+        results: lista de `CalibrationResult` (uno por link con conteo).
+        summary: diccionario de `matsimkit.calibration.summary(results)`.
+        counts_path / volume_path: rutas de los insumos (solo informativas).
+        mode: modo de la fuente de volúmenes.
+        generated: marca de tiempo; ``None`` usa el momento actual.
+
+    Returns:
+        ``dict`` con ``title``, ``subtitle``, ``insumos``, ``footer`` y las
+        secciones tabuladas ``summary_rows``, ``class_rows``,
+        ``histogram_rows``, ``metrics_rows``, ``worst_link_rows``,
+        ``worst_hour_rows`` y ``link_rows`` (más sus encabezados).
+    """
+    timestamp = generated or datetime.now().strftime("%Y-%m-%d %H:%M")
+    results = list(results)
+    evaluated = [item for item in results if item.geh is not None]
+    classes = {"ok": 0, "revisar": 0, "malo": 0}
+    for item in evaluated:
+        classes[item.geh_class] = classes.get(item.geh_class, 0) + 1
+    classes["sin_dato"] = len(results) - len(evaluated)
+    worst = sorted(evaluated, key=lambda item: -item.geh)[:CHART_LINKS]
+    pairs = [(item.observed, item.modelled) for item in evaluated]
+    metrics = calibration_metrics(pairs)
+
+    histogram = []
+    edges = [minimum for _label, minimum in GEH_BINS] + [float("inf")]
+    for index, (label, _minimum) in enumerate(GEH_BINS):
+        count = sum(1 for item in evaluated
+                    if edges[index] <= item.geh < edges[index + 1])
+        histogram.append((label, str(count)))
+
+    insumos = []
+    if counts_path:
+        insumos.append(f"conteos: {counts_path}")
+    if volume_path:
+        insumos.append(f"volúmenes: {volume_path}"
+                       + (f" (modo {mode})" if mode else ""))
+
+    worst_hours = [
+        (str(link_id), f"{hour:02d}:00–{hour + 1:02d}:00", _fmt_geh(value))
+        for link_id, hour, value in sorted(
+            _hourly_entries(results), key=lambda entry: -entry[2])
+        [:CHART_LINKS]]
+
+    return {
+        "title": "Reporte de calibración",
+        "subtitle": (f"Generado el {timestamp} · "
+                     f"{_head_summary_line(summary)}"),
+        "insumos": insumos,
+        "footer": PDF_FACTOR_FOOTER,
+        "summary_rows": _summary_pairs(summary),
+        "class_rows": [(_plain_label(_CLASS_LABELS[key]), str(count))
+                       for key, count in classes.items()],
+        "histogram_rows": histogram,
+        "metrics_rows": [
+            ("R²", _fmt_metric(metrics["r2"], 3)),
+            ("%RMSE", _fmt_metric(metrics["rmse_pct"], 1)),
+            ("Pares comparables", str(metrics["count"])),
+        ],
+        "worst_link_header": PDF_WORST_LINK_HEADER,
+        "worst_link_rows": [
+            (str(item.link_id), _fmt_volume(item.observed),
+             _fmt_volume(item.modelled), _fmt_geh(item.geh),
+             _plain_label(_CLASS_LABELS[_class_of(item)]))
+            for item in worst],
+        "worst_hour_header": ("Link", "Hora", "GEH"),
+        "worst_hour_rows": worst_hours,
+        "hourly_empty_note": (None if worst_hours else
+                              "El desglose horario está vacío: la fuente de "
+                              "volúmenes es diaria o los conteos cubren "
+                              "todo el día."),
+        "link_header": PDF_LINK_HEADER,
+        "link_rows": [
+            (str(item.link_id), _fmt_volume(item.observed),
+             _fmt_volume(item.modelled), _fmt_geh(item.geh),
+             _plain_label(_CLASS_LABELS[_class_of(item)]),
+             _fmt_geh(item.max_hourly_geh), _coverage_text(item))
+            for item in sorted(results, key=_sort_key)],
+    }
