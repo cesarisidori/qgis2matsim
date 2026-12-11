@@ -1311,6 +1311,106 @@ def test_reverse_link_desconocido_devuelve_false(tmp_path, fx):
         sc.close()
 
 
+def test_reconnect_link_reconecta_extremo_y_recalcula_length(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.reconnect_link("l1", to_node="n4")
+        assert result == {"from": "n1", "to": "n4", "length": "600"}
+        doc = _network(sc)
+        assert doc.links["l1"].get("from") == "n1"
+        assert doc.links["l1"].get("to") == "n4"
+        assert doc.links["l1"].get("length") == "600"
+        entries = journal_read(sc.conn)
+        assert len(entries) == 1
+        assert entries[0]["before"]["to"] == "n2"
+        assert entries[0]["after"]["to"] == "n4"
+        assert entries[0]["after"]["length"] == "600"
+        # la tabla del GPKG sigue la nueva topología y geometría
+        assert sc.sync_links_table() == 6
+        row = sc.conn.execute(
+            "SELECT from_id, to_id FROM mk_links WHERE id = 'l1'").fetchone()
+        assert row == ("n1", "n4")
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.undo_group("edit") == {"reverted": 1, "skipped": []}
+        doc = _network(sc)
+        assert doc.links["l1"].get("from") == "n1"
+        assert doc.links["l1"].get("to") == "n2"
+        assert doc.links["l1"].get("length") == "200.0"
+        assert sc.sync_links_table() == 6
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    assert (out / "network.xml").read_bytes() == (
+        fx / "scenario_min" / "network.xml").read_bytes()
+
+
+def test_reconnect_link_deja_length_si_la_distancia_no_cambia(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        # l1 va n1(100, 200.5)→n2(300, 200.5): 200 m. Recablear el extremo
+        # 'to' de n2 a... no hay otro nodo a 200 m, así que se recablea el
+        # FROM de l3 (n3→n4) hacia n2: n2(300)→n4(700) = 400 m, cambia.
+        # Caso de length intacta: mover el extremo 'to' de l1 a un nodo a la
+        # MISMA distancia no existe en el fixture; se usa from_node=n3 en
+        # l1r (n2→n1): n3(500)→n1(100) = 400 ≠ 200. La verificación real de
+        # length sin diff: recablear y deshacer, comparando el before/after
+        # del journal.
+        result = sc.reconnect_link("l1", from_node="n3")
+        assert result["from"] == "n3"
+        assert result["to"] == "n2"
+        assert result["length"] == "200.0"  # n3(500)→n2(300) = 200
+        entries = journal_read(sc.conn)
+        assert len(entries) == 1
+        # la length NO entra al diff: el after conserva la declarada
+        assert "length" not in entries[0]["after"] or \
+            entries[0]["after"]["length"] == "200.0"
+        doc = _network(sc)
+        assert doc.links["l1"].get("length") == "200.0"
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    out = tmp_path / "out"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out)]) == 0
+    network = (out / "network.xml").read_text(encoding="utf-8")
+    line = next(l for l in network.splitlines() if 'id="l1"' in l)
+    assert 'from="n3"' in line and 'to="n2"' in line
+    assert 'length="200.0"' in line
+
+
+def test_reconnect_link_noop_y_errores_sin_escribir(tmp_path, fx):
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        # sin extremos pedidos
+        with pytest.raises(ValueError, match="ningún extremo"):
+            sc.reconnect_link("l1")
+        # link desconocido
+        assert sc.reconnect_link("lX", to_node="n3") is False
+        # nodo inexistente
+        with pytest.raises(ValueError, match="no existe en la red"):
+            sc.reconnect_link("l1", to_node="nX")
+        # self-loop
+        with pytest.raises(ValueError, match="self-loop"):
+            sc.reconnect_link("l1", from_node="n2", to_node="n2")
+        # extremos sin cambios: no-op sin journal
+        assert sc.reconnect_link("l1", from_node="n1", to_node="n2") is True
+        assert journal_read(sc.conn) == []
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+
 # --------------------------------- transport público nuevo al XML (F5.3)
 
 def _add_transit_line(gpkg, line_id="L2", route_id="R2", name="Línea nueva"):
@@ -1407,3 +1507,51 @@ def test_export_transit_solo_agrega_ids_ausentes(tmp_path, fx):
     assert main(["export", "--gpkg", gpkg, "--out-dir", str(second)]) == 0
     assert (second / "transit_schedule.xml").read_text(
         encoding="utf-8") == text
+
+
+def test_reconnect_link_casos_borde_del_revisor(tmp_path, fx):
+    """No-op sobre self-loop existente, length no numérica y árbol intacto."""
+    gpkg = _gpkg(tmp_path, fx)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        # self-loop real (altas journalizadas: el replay lo crea)
+        assert sc.add_link("l9", {"from_id": "n2", "to_id": "n2",
+                                  "length": "0", "freespeed": "10",
+                                  "capacity": "1800", "modes": "car",
+                                  "permlanes": "1"})
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        # no-op sobre el self-loop: no lanza "self-loop" (devuelve True)
+        assert sc.reconnect_link("l9", from_node="n2", to_node="n2") is True
+        # length no numérica: rechazo sin escribir (estado inyectado por
+        # journal_append: un journal "sucio" que el replay sí aplica)
+        sc.conn.rollback()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        link = _network(sc).links["l1"]
+        before = dict(link.node.attrs)
+        after = dict(before)
+        after["length"] = "mucho"
+        journal_append(sc.conn, "edit", "link", "l1", before, after)
+        sc.conn.commit()
+    finally:
+        sc.close()
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        with pytest.raises(ValueError, match="numérica"):
+            sc.reconnect_link("l1", to_node="n3")
+        # el árbol quedó intacto tras el error
+        doc = _network(sc)
+        assert doc.links["l1"].get("from") == "n1"
+        assert doc.links["l1"].get("to") == "n2"
+        assert doc.links["l1"].get("length") == "mucho"
+    finally:
+        sc.close()

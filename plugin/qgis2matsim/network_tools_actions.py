@@ -1,7 +1,8 @@
 """Herramientas de edición avanzada de red (Hito 3.2, Oleada 3).
 
 Los handlers journalizados («mover nodo», «crear vía bidireccional»,
-«invertir sentido» y la recarga de capas) viven en `NetworkEditsTools`
+«invertir sentido», «recablear link» y la recarga de capas) viven en
+`NetworkEditsTools`
 (network_edits_tools.py). Este módulo SOLO cablea la UI que faltaba:
 
 - «Mover nodo»: `MoveNodeTool` captura un clic, lo reproyecta a la capa

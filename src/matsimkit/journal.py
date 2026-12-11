@@ -5,7 +5,8 @@ La lógica está partida en tres mixins parciales que este módulo compone en
 fachada de sesión sigue en `matsimkit.session`):
 
 - `journal_ops`: operaciones de edición (atributos, altas, bajas, cortes,
-  movimiento de nodos, vía bidireccional, inversión de sentido);
+  movimiento de nodos, vía bidireccional, inversión de sentido y recableo
+  de extremos);
 - `journal_replay`: replay del journal, undo/redo, reversiones y rollback de
   un intento fallido;
 - `journal_tables`: reescritura de ``mk_links``/``mk_nodes`` tras undo/redo.

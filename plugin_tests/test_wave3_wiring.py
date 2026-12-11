@@ -88,6 +88,8 @@ def test_menu_cablea_las_acciones_de_la_oleada(qgis_app):
             "Crear vía bidireccional")
         assert texts[mainPlugin.REVERSE_LINK_ACTION] == (
             "Invertir sentido del link")
+        assert texts[mainPlugin.RECONNECT_LINK_ACTION] == (
+            "Recablear link (extremo a otro nodo)")
         assert texts[mainPlugin.TRANSIT_ACTION] == (
             "Editor de Transporte Público")
         assert texts[mainPlugin.CHANGESETS_ACTION] == (
@@ -98,6 +100,8 @@ def test_menu_cablea_las_acciones_de_la_oleada(qgis_app):
             plugin._create_bidirectional_link
         assert plugin.slots[mainPlugin.REVERSE_LINK_ACTION] == \
             plugin._reverse_network_link
+        assert plugin.slots[mainPlugin.RECONNECT_LINK_ACTION] == \
+            plugin._reconnect_network_link
         assert plugin.slots[mainPlugin.MOVE_NODE_ACTION] == \
             plugin._toggle_move_node_tool
 
@@ -106,7 +110,9 @@ def test_menu_cablea_las_acciones_de_la_oleada(qgis_app):
                   for submenu in plugin.menu_groups}
         assert "Abrir salida en SimWrapper" in groups["Análisis"]
         for text in ("Mover nodo (clic en el mapa)", "Crear vía bidireccional",
-                     "Invertir sentido del link", "Editor de Transporte Público",
+                     "Invertir sentido del link",
+                     "Recablear link (extremo a otro nodo)",
+                     "Editor de Transporte Público",
                      "Changesets (variantes)…"):
             assert text in groups["Edición"]
     finally:

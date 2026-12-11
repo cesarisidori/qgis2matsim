@@ -115,7 +115,6 @@ def test_undo_redo_revierte_y_reaplica_el_journal(tmp_path):
 
 def test_undo_exige_capa_fuera_de_edicion(tmp_path):
     from qgis.core import QgsVectorLayer
-
     from qgis2matsim.mainPlugin import MatsimPlugin
 
     gpkg = _session_gpkg(tmp_path)
@@ -350,3 +349,32 @@ def test_add_gpkg_layers_devuelve_cargadas_y_ausentes(tmp_path):
         added = set(project.mapLayers()) - before
         if added:
             project.removeMapLayers(list(added))
+
+
+def test_apply_reconnect_link_journaliza_y_sincroniza(tmp_path):
+    """El recableo manual (3.2) via la API del plugin: journal + mk_links."""
+    from qgis.core import QgsVectorLayer
+
+    from qgis2matsim.network_edits import apply_reconnect_link
+
+    gpkg = _session_gpkg(tmp_path)
+    result = apply_reconnect_link(gpkg, "l1", to_node="n4")
+    assert result["link_id"] == "l1"
+    assert result["from"] == "n1" and result["to"] == "n4"
+    assert result["length"] == "600"
+    assert result["ignored"] == []
+
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_links",
+                           "MATSim links", "ogr")
+    assert layer.isValid()
+    rows = {f["id"]: (f["from_id"], f["to_id"]) for f in layer.getFeatures()}
+    assert rows["l1"] == ("n1", "n4")
+
+    sc = Scenario.edit_session(gpkg)
+    try:
+        assert sc.docs["network"].links["l1"].get("length") == "600"
+        entries = sc.journal_report
+        assert entries["applied"] == 1
+        sc.conn.commit()
+    finally:
+        sc.close()

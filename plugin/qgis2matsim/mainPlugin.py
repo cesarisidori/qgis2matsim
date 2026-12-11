@@ -14,7 +14,8 @@ dueño único y se componen como mixins de `MatsimPlugin`:
 
 * `calibration_actions.py` — conteos, calibración, reporte y simbología GEH.
 * `network_edits.py` — journal y deshacer/rehacer; `network_edits_tools.py` —
-  corte de link, mover nodo, vía bidireccional e inversión de sentido.
+  corte de link, mover nodo, vía bidireccional, inversión de sentido y
+  recableo de un extremo a otro nodo.
 * `network_tools_actions.py` — herramientas «Mover nodo» / vía / sentido (3.2).
 * `simwrapper_actions.py` — abrir la salida en SimWrapper y cerrar su servidor.
 * `transit_actions.py` — editor de transporte público (dock + GPKG) (3.3).
@@ -86,6 +87,7 @@ SIMWRAPPER_ACTION = "qgis2matsimSimWrapper"
 MOVE_NODE_ACTION = "qgis2matsimMoveNode"
 BIDIRECTIONAL_ACTION = "qgis2matsimBidirectionalLink"
 REVERSE_LINK_ACTION = "qgis2matsimReverseLink"
+RECONNECT_LINK_ACTION = "qgis2matsimReconnectLink"
 TRANSIT_ACTION = "qgis2matsimTransitEditor"
 CHANGESETS_ACTION = "qgis2matsimChangesets"
 TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
@@ -102,6 +104,7 @@ MENU_GROUPS = (
     ("Simulación", (RUN_ACTION, TOOLCHAIN_ASSISTANT_ACTION)),
     ("Edición", (EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
                  BIDIRECTIONAL_ACTION, REVERSE_LINK_ACTION,
+                 RECONNECT_LINK_ACTION,
                  QUICK_ADJUST_ACTION, TRANSIT_ACTION, CHANGESETS_ACTION,
                  UNDO_ACTION, REDO_ACTION, RESTORE_STYLE_ACTION)),
 )
@@ -304,6 +307,12 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 icon_path,
             ),
             self._create_action(
+                "Recablear link (extremo a otro nodo)",
+                RECONNECT_LINK_ACTION,
+                self._reconnect_network_link,
+                icon_path,
+            ),
+            self._create_action(
                 "Deshacer ediciones de red",
                 UNDO_ACTION,
                 self._undo_network_edits,
@@ -389,6 +398,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
         self._finish_split_tool()
         self._finish_move_node_tool()
         self._finish_bidirectional_tool()
+        self._finish_reconnect_tool()
         self._stop_simwrapper_server()
         self._close_transit_editor()
         if self.changesets_dialog is not None:

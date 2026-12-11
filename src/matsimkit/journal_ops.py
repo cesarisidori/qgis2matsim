@@ -1,7 +1,7 @@
 """Operaciones journalizadas del journal de matsimkit.
 
-Altas y bajas de link/node, cortes, movimiento de nodos, vía bidireccional e
-inversión de sentido: cada operación valida, muta el árbol en vivo y
+Altas y bajas de link/node, cortes, movimiento de nodos, vía bidireccional,
+inversión de sentido y recableo de un extremo a otro nodo: cada operación valida, muta el árbol en vivo y
 journaliza en la MISMA transacción. `JournalOpsMixin` se compone en
 `JournalMixin` (matsimkit.journal) con los mixins de replay/tablas; el
 contrato del huésped (`docs`, `conn`, `meta`, `_removed_entities`,
@@ -31,7 +31,7 @@ from .journal_base import (
 
 class JournalOpsMixin:
     """Operaciones journalizadas sobre el árbol en vivo (altas, bajas, cortes,
-    movimientos y sentido)."""
+    movimientos, sentido y recableo de extremos)."""
 
     def _locate(self, fmt: str, entity_id: str):
         """(doc, entidad) por formato/id; (None, None) si no existe."""
@@ -585,6 +585,106 @@ class JournalOpsMixin:
                 storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
         doc.info.edited = True
         return {"forward_id": forward_id, "reverse_id": reverse_id}
+
+    def reconnect_link(self, link_id: str, *,
+                       from_node: str | None = None,
+                       to_node: str | None = None,
+                       group_id: str = "edit") -> bool | dict:
+        """Reconecta un extremo de un link a otro nodo EXISTENTE (3.2).
+
+        Recableo manual: cambia ``from`` y/o ``to`` de un link vivo sin
+        borrarlo ni crear uno nuevo (los facilities e id se conservan).
+        Recalcula la ``length`` como distancia euclídea entre los extremos
+        nuevos (misma invariante que `move_node`: MATSim simula sobre la
+        longitud declarada). Journaliza UNA entrada ``link`` con before/after
+        exactos, así `undo_group` restaura el XML byte-idéntico (R0) y
+        `sync_links_table` reconstruye la geometría desde los nodos nuevos.
+
+        Parámetros:
+        - ``from_node``/``to_node``: id del nodo destino para ese extremo;
+        ``None`` deja el extremo como está (al menos uno debe venir).
+
+        Devuelve ``False`` si la red no está cargada o el link no existe;
+        ``True`` sin escribir nada si ninguno de los extremos cambia; en caso
+        de éxito ``{"from": nuevo_from, "to": nuevo_to, "length": texto}``.
+
+        Lanza ``ValueError`` (sin escribir nada) si: el link no declara
+        ``from``/``to``; un nodo pedido no existe en la red; el resultado es
+        un self-loop; el link no declara ``length``; o un nodo implicado no
+        tiene ``x``/``y`` numéricos.
+        """
+        doc = self.docs.get("network")
+        if not (isinstance(doc, TypedDoc) and doc.format == "network"):
+            return False
+        link = doc.links.get(link_id)
+        if link is None:
+            return False
+        before = dict(link.node.attrs)
+        cur_from, cur_to = before.get("from"), before.get("to")
+        if not cur_from or not cur_to:
+            raise ValueError(
+                f"el link '{link_id}' no declara from/to: no se puede "
+                "recablear.")
+        if from_node is None and to_node is None:
+            raise ValueError(
+                f"recablear el link '{link_id}' exige from_node o to_node: "
+                "no se pasó ningún extremo nuevo.")
+        new_from = str(from_node) if from_node else cur_from
+        new_to = str(to_node) if to_node else cur_to
+        if new_from == cur_from and new_to == cur_to:
+            return True  # sin cambios reales: no-op sin journal ni diff
+        for node_id in (new_from, new_to):
+            if node_id not in doc.nodes:
+                raise ValueError(
+                    f"el nodo '{node_id}' no existe en la red: no se puede "
+                    f"recablear el link '{link_id}' hacia él.")
+        if new_from == new_to:
+            raise ValueError(
+                f"recablear el link '{link_id}' a '{new_from}' en ambos "
+                "extremos sería un self-loop: elige un nodo distinto.")
+
+        current = _finite_number(link.get("length"))
+        if current is None:
+            raise ValueError(
+                f"el link '{link_id}' no declara una length numérica: no se "
+                "puede recalcular al recablear (el XML quedaría "
+                "inconsistente).")
+        start = doc.nodes[new_from]
+        end = doc.nodes[new_to]
+        start_x, start_y = (_finite_number(start.get("x")),
+                            _finite_number(start.get("y")))
+        end_x, end_y = (_finite_number(end.get("x")),
+                        _finite_number(end.get("y")))
+        if None in (start_x, start_y, end_x, end_y):
+            raise ValueError(
+                "los nodos implicados deben tener x/y numéricos para "
+                "recalcular la longitud del link recableado.")
+        length = math.hypot(end_x - start_x, end_y - start_y)
+
+        after = dict(before)
+        after["from"] = new_from
+        after["to"] = new_to
+        length_changed = not math.isclose(current, length,
+                                          rel_tol=1e-12, abs_tol=1e-12)
+        if length_changed:
+            after["length"] = _length_text(length)
+        # si la length no cambió, ``after`` conserva la de ``before``: el
+        # DIFF efectivo de la entrada es solo from/to (el journal guarda los
+        # atributos completos).
+        with storage.transactional(self.conn) if self.conn else _null_ctx():
+            reason = self._replay_entry(
+                {"entity_type": "link", "entity_id": link_id,
+                 "before": before, "after": after})
+            if reason is not None:
+                raise RuntimeError(
+                    f"no se pudo recablear el link '{link_id}': {reason}")
+            if self.conn is not None:
+                storage.journal_append(self.conn, group_id, "link", link_id,
+                                       before, after)
+                storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+        doc.info.edited = True
+        return {"from": new_from, "to": new_to,
+                "length": str(after.get("length", link.get("length")))}
 
     def reverse_link(self, link_id: str, group_id: str = "edit") -> bool:
         """Invierte el sentido de un link intercambiando ``from``/``to`` (3.2).

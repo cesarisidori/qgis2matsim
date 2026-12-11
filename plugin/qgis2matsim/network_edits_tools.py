@@ -1,10 +1,11 @@
 """Herramientas interactivas de edición de red (F5) del plugin.
 
 `NetworkEditsTools` aporta los slots y handlers de mapa del flujo de red:
-«Dividir link en un punto» (F5.4), «Mover nodo», «Crear vía bidireccional» e
-«Invertir sentido del link». Capturan clics/Esc con `QgsMapTool` y delegan la
-escritura en la API journalizada de `network_edits.py` (`apply_node_move`,
-`apply_bidirectional_link`, `apply_reverse_link`) y en `split_logic.apply_split`.
+«Dividir link en un punto» (F5.4), «Mover nodo», «Crear vía bidireccional»,
+«Invertir sentido del link» y «Recablear link» (3.2). Capturan clics/Esc con
+`QgsMapTool` y delegan la escritura en la API journalizada de
+`network_edits.py` (`apply_node_move`, `apply_bidirectional_link`,
+`apply_reverse_link`, `apply_reconnect_link`) y en `split_logic.apply_split`.
 
 Todo corre en el hilo GUI: los handlers exigen capas de sesión SIN edición (un
 buffer abierto pisaría las tablas que reescriben) y al terminar recargan las
@@ -22,7 +23,7 @@ from .action_errors import report_action_error
 from .edit_logic import (LINK_DEFAULTS, attr_text, layer_gpkg_path,
                          next_numeric_id, session_table)
 from .network_edits import (apply_bidirectional_link, apply_node_move,
-                            apply_reverse_link)
+                            apply_reconnect_link, apply_reverse_link)
 from .quick_adjust_logic import _quoted
 from .session_layers import _nearest_node_id, _pythonize
 from .split_logic import (apply_split, count_referencing_facilities,
@@ -507,6 +508,213 @@ class NetworkEditsTools:
             self.bidirectional_previous_tool = None
             QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Warning)
 
+    # ------------------------------------------ recableo manual (3.2)
+
+    def _reconnect_network_link(self, _checked=False):
+        """«Recablear link»: reconecta un extremo a otro nodo (3.2).
+
+        Tool de DOS clics: el primero sobre el link CERCA del extremo a
+        mover (el snap al trazado elige el extremo cuyo nodo queda más cerca
+        del clic); el segundo sobre el nodo destino en «MATSim nodes». La
+        escritura es journalizada (`apply_reconnect_link`): la length se
+        recalcula y la geometría se reconstruye desde los nodos nuevos.
+        """
+        try:
+            # relanzar la acción con el tool ya activo no debe apilar tools
+            self._finish_reconnect_tool()
+            layer = self.iface.activeLayer()
+            gpkg = layer_gpkg_path(layer.source()) if layer is not None else None
+            table = session_table(layer.source()) if layer is not None else None
+            if layer is None or gpkg is None or table is None:
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    "Activa una capa «MATSim links» o «MATSim nodes» del "
+                    "GPKG de sesión antes de recablear un link.")
+                return
+            from .layers import _sibling_session_layer
+
+            links = (layer if table == "mk_links"
+                     else _sibling_session_layer(layer, "mk_links"))
+            nodes = (layer if table == "mk_nodes"
+                     else _sibling_session_layer(layer, "mk_nodes"))
+            if links is None or nodes is None:
+                missing = "links" if links is None else "nodes"
+                self.iface.messageBar().pushCritical(
+                    "QGIS2MATSim",
+                    f"No se encontró la capa «MATSim {missing}» del mismo "
+                    "GeoPackage: el recableo necesita ambas.")
+                return
+            for target in (links, nodes):
+                if target.isEditable():
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"«{target.name()}» está en edición: confirma o "
+                        "descarta sus cambios antes de recablear un link "
+                        "(un buffer sin confirmar pisaría las tablas "
+                        "reescritas).")
+                    return
+            canvas = self.iface.mapCanvas()
+            self.reconnect_previous_tool = canvas.mapTool()
+            self.reconnect_tool = ReconnectLinkTool(
+                canvas,
+                lambda first, second: self._on_reconnect_click(
+                    first, second, links, nodes, gpkg),
+                self._on_reconnect_first,
+                self._finish_reconnect_tool)
+            canvas.setMapTool(self.reconnect_tool)
+            self.iface.messageBar().pushInfo(
+                "QGIS2MATSim",
+                "Haz clic sobre el link CERCA del extremo que quieres mover; "
+                "después sobre el nodo destino en «MATSim nodes». Esc para "
+                "cancelar.")
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            report_action_error(self.iface, exc,
+                                "activar «Recablear link»")
+
+    def _on_reconnect_first(self, _point):
+        """Primer clic del tool: pide el nodo destino (sin prevalidar aún).
+
+        El link y el extremo se resuelven en el segundo clic: por eso los
+        mensajes de error del segundo clic REINICIAN el tool (`reset()`), y
+        el siguiente clic vuelve a ser un clic de link (no de nodo).
+        """
+        self.iface.messageBar().pushInfo(
+            "QGIS2MATSim",
+            "Link marcado provisionalmente. Haz clic en el nodo DESTINO "
+            "del extremo a mover.")
+
+    def _on_reconnect_click(self, first, second, links, nodes, gpkg):
+        """Resuelve link/extremo del primer clic y nodo del segundo."""
+        try:
+            for target in (links, nodes):
+                if target.isEditable():
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"«{target.name()}» entró en edición: confirma o "
+                        "descarta sus cambios. El recableo no se aplicó.")
+                    self._finish_reconnect_tool()
+                    return
+            canvas = self.iface.mapCanvas()
+            hit = nearest_link(links,
+                               map_point_to_layer(canvas, links, first),
+                               pixel_tolerance(canvas, links))
+            if hit is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "El primer clic no cae sobre ningún link «MATSim links» "
+                    "a menos de ~12 px: pulsa sobre el trazado y acerca el "
+                    "mapa. Empezá de nuevo: clic en el link, luego en el "
+                    "nodo destino.")
+                self._reset_reconnect_tool()
+                return
+            _fid, feature = hit
+            link_id = attr_text(_pythonize(feature["id"]))
+            if not link_id:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "El link no tiene id: corrige la fila antes de "
+                    "recablearlo.")
+                self._reset_reconnect_tool()
+                return
+            from_id = attr_text(_pythonize(feature["from_id"]))
+            to_id = attr_text(_pythonize(feature["to_id"]))
+            if not from_id or not to_id:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"El link '{link_id}' no declara from_id/to_id: no hay "
+                    "extremo que recablear.")
+                self._reset_reconnect_tool()
+                return
+            # extremo cuyo nodo queda más cerca del primer clic
+            coords = {"from": _node_coordinates(nodes, from_id),
+                      "to": _node_coordinates(nodes, to_id)}
+            if coords["from"] is None or coords["to"] is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "Alguno de los nodos del link no tiene x/y usables: no "
+                    "se puede decidir el extremo. Corrige el nodo y "
+                    "reintenta.")
+                self._reset_reconnect_tool()
+                return
+            click = map_point_to_layer(canvas, links, first)
+            distances = {side: math.hypot(click.x() - xy[0],
+                                          click.y() - xy[1])
+                         for side, xy in coords.items()}
+            side = min(distances, key=distances.get)
+            target = _nearest_node_id(
+                nodes, map_point_to_layer(canvas, nodes, second),
+                pixel_tolerance(canvas, nodes))
+            if target is None:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    "El segundo clic no cae sobre ningún nodo «MATSim "
+                    "nodes»: acerca el mapa y pulsa sobre el nodo destino. "
+                    "Empezá de nuevo: clic en el link, luego en el nodo.")
+                self._reset_reconnect_tool()
+                return
+            current = from_id if side == "from" else to_id
+            other = to_id if side == "from" else from_id
+            if target == current:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"El nodo destino es el MISMO '{target}' que ya "
+                    f"conecta el link '{link_id}' por {side}: elige un nodo "
+                    "distinto. Empezá de nuevo si querés otro link.")
+                self._reset_reconnect_tool()
+                return
+            if target == other:
+                self.iface.messageBar().pushWarning(
+                    "QGIS2MATSim",
+                    f"El nodo destino '{target}' es el OTRO extremo del "
+                    f"link '{link_id}': recablearlo ahí sería un self-loop. "
+                    "Empezá de nuevo si querés otro link.")
+                self._reset_reconnect_tool()
+                return
+            kwargs = {f"{side}_node": target}
+            result = apply_reconnect_link(gpkg, link_id, **kwargs)
+            self._warn_ignored_replay(result)
+            self._reload_network_layers(links)
+            self._finish_reconnect_tool()
+            self.iface.messageBar().pushSuccess(
+                "QGIS2MATSim",
+                f"Link '{result['link_id']}' recableado: "
+                f"{result['from']}→{result['to']} con length "
+                f"{result['length']}. El cambio quedó en el journal.")
+        except ValueError as exc:
+            # DECISIÓN (patrón del corte): el tool queda ARMADO tras un
+            # ValueError (estado cambiado, nodo desaparecido, link borrado);
+            # el usuario puede reintentar u Esc.
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"No se aplicó el recableo: {exc}")
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self.iface.messageBar().pushCritical(
+                "QGIS2MATSim", f"No se pudo recablear el link: {exc}")
+
+    def _reset_reconnect_tool(self):
+        """Reinicia el tool del recableo a su primer clic (sin desactivarlo)."""
+        tool = getattr(self, "reconnect_tool", None)
+        if tool is not None:
+            tool.reset()
+
+    def _finish_reconnect_tool(self):
+        """Desactiva el tool del recableo y restaura el map tool anterior."""
+        if getattr(self, "reconnect_tool", None) is None:
+            return
+        try:
+            canvas = self.iface.mapCanvas()
+            tool = self.reconnect_tool
+            previous = getattr(self, "reconnect_previous_tool", None)
+            self.reconnect_tool = None
+            self.reconnect_previous_tool = None
+            if canvas.mapTool() is tool:
+                canvas.unsetMapTool(tool)
+                if previous is not None:
+                    canvas.setMapTool(previous)
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde un slot Qt
+            self.reconnect_tool = None
+            self.reconnect_previous_tool = None
+            QgsMessageLog.logMessage(str(exc), "QGIS2MATSim", Qgis.Warning)
+
 
 class BidirectionalLinkTool(QgsMapTool):
     """Captura DOS clics (A y B) y Esc; delega en callbacks del plugin.
@@ -541,3 +749,18 @@ class BidirectionalLinkTool(QgsMapTool):
             self._on_cancel()
             return
         super().keyPressEvent(event)
+
+
+class ReconnectLinkTool(BidirectionalLinkTool):
+    """Captura DOS clics (link+extremo, nodo destino) y Esc; 3.2.
+
+    Reutiliza el pegamento de dos clics de `BidirectionalLinkTool`: entrega
+    puntos del CANVAS (el handler los reproyecta a las capas) y no conoce la
+    lógica de red. Añade `reset()`: vuelve a pedir el PRIMER clic cuando el
+    handler rechaza el segundo, de modo que el usuario no tenga que repetir
+    ambos clics (hallazgo del Revisor).
+    """
+
+    def reset(self):
+        """Vuelve a pedir el PRIMER clic: el link/extremo no quedó fijado."""
+        self._first = None

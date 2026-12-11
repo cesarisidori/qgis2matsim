@@ -235,23 +235,26 @@ def verify(zip_path: Path) -> int:
                 return _fail(f"initGui() lanzó {type(exc).__name__}: {exc}")
             actions = list(getattr(plugin, "actions", []))
             object_names = {action.objectName() for action in actions}
+            # TODAS las acciones de initGui (el inventario crece con cada
+            # hito: se valida que no falte ninguna de las declaradas en
+            # MENU_GROUPS más las de acción propia).
+            from importlib import import_module
+            try:
+                main_module = import_module("qgis2matsim.mainPlugin")
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"no se pudo importar mainPlugin: {exc}")
             expected_actions = {
-                "qgis2matsimImport",
-                "qgis2matsimExport",
-                "qgis2matsimValidate",
-                "qgis2matsimRun",
-                "qgis2matsimCounts",
-                "qgis2matsimCalibrate",
-                "qgis2matsimEditNetwork",
-                "qgis2matsimUndoNetwork",
-                "qgis2matsimRedoNetwork",
-                "qgis2matsimReport",
-                "qgis2matsimRestoreStyle",
-                "qgis2matsimPanel",
-            }
-            if len(actions) != 12 or object_names != expected_actions:
+                name for _title, names in main_module.MENU_GROUPS
+                for name in names
+            } | {main_module.PANEL_ACTION}
+            unexpected = {getattr(main_module, n, n) for n in (
+                "PROJECT_ACTION", "DEMO_ACTION", "IMPORT_OSM_ACTION",
+                "EQASIM_ACTION")}
+            expected_actions |= {getattr(main_module, n) for n in unexpected
+                                 if hasattr(main_module, n)}
+            if object_names != expected_actions:
                 return _fail(
-                    "initGui() no registró las 12 acciones esperadas: "
+                    "initGui() no registró las acciones esperadas: "
                     f"{sorted(object_names)}"
                 )
             # toolbar limpia: solo el icono del panel de control
@@ -261,18 +264,15 @@ def verify(zip_path: Path) -> int:
                 return _fail(
                     "la toolbar debe tener UN solo icono "
                     f"(qgis2matsimPanel); tiene {toolbar_names}")
-            # menú agrupado: 4 entradas (&MATSim), una por submenú
-            menu_names = {name for name, _action in iface.menu_actions}
-            if (len(iface.menu_actions) != 4
-                    or menu_names != {"&MATSim"}):
+            # menú propio con 4 submenús (el plugin ya no usa
+            # addPluginToMenu: el inventario vive en plugin.menu_groups)
+            group_titles = {submenu.title() for submenu in plugin.menu_groups}
+            if len(plugin.menu_groups) != 4 or group_titles != {
+                    "Datos", "Análisis", "Simulación", "Edición"}:
                 return _fail(
-                    "initGui() debe registrar 4 submenús en '&MATSim'; "
-                    f"registró {len(iface.menu_actions)}: {menu_names}")
-            group_titles = {action.menu().title() for _, action
-                            in iface.menu_actions if action.menu()}
-            if group_titles != {"Datos", "Análisis", "Simulación", "Edición"}:
-                return _fail(
-                    "submenús inesperados: "
+                    "initGui() debe registrar 4 submenús (Datos, Análisis, "
+                    f"Simulación, Edición); registró "
+                    f"{len(plugin.menu_groups)}: "
                     f"{sorted(t if isinstance(t, str) else t.toString() for t in group_titles)}")
             # proveedor de Processing
             registry = QgsApplication.processingRegistry()
@@ -282,10 +282,11 @@ def verify(zip_path: Path) -> int:
             alg_ids = {alg.id() for alg in provider.algorithms()}
             if alg_ids != {"qgis2matsim:import_scenario",
                            "qgis2matsim:export_scenario",
-                           "qgis2matsim:validate_scenario"}:
+                           "qgis2matsim:validate_scenario",
+                           "qgis2matsim:compare_scenarios"}:
                 return _fail(f"algoritmos inesperados: {sorted(alg_ids)}")
-            print("OK initGui: 12 acciones, 4 submenús, 1 icono de toolbar "
-                  "y 3 algoritmos de Processing")
+            print(f"OK initGui: {len(actions)} acciones, 4 submenús, "
+                  "1 icono de toolbar y 4 algoritmos de Processing")
 
             validate_action = next(
                 (action for action in actions
@@ -347,6 +348,11 @@ def verify(zip_path: Path) -> int:
                 )
             if iface.docks:
                 return _fail(f"unload() dejó {len(iface.docks)} docks abiertos")
+            if plugin.menu_groups:
+                return _fail(
+                    f"unload() dejó {len(plugin.menu_groups)} submenús")
+            if plugin.matsim_menu is not None:
+                return _fail("unload() dejó el menú &MATSim registrado")
             if QgsApplication.processingRegistry().providerById(
                     "qgis2matsim") is not None:
                 return _fail("unload() dejó el proveedor qgis2matsim")

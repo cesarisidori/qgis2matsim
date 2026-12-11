@@ -2,13 +2,13 @@
 
 `NetworkEdits` reúne «Registrar ediciones de red» (buffer de la capa de red →
 journal) y «Deshacer/Rehacer ediciones de red». Las herramientas interactivas
-(corte de un link, movimiento de nodo, vía bidireccional e inversión de
-sentido) viven en `network_edits_tools.py` (`NetworkEditsTools`), que reutiliza
+(corte de un link, movimiento de nodo, vía bidireccional, inversión de
+sentido y recableo de un extremo) viven en `network_edits_tools.py` (`NetworkEditsTools`), que reutiliza
 la API pública de abajo. Todo corre en el hilo GUI: opera sobre el buffer de
 edición y las tablas del GPKG de sesión, nunca desde un worker.
 
-La API reutilizable vive en `apply_node_move`, `apply_bidirectional_link` y
-`apply_reverse_link`: abren `Scenario.edit_session`, journalizan la operación,
+La API reutilizable vive en `apply_node_move`, `apply_bidirectional_link`,
+`apply_reverse_link` y `apply_reconnect_link`: abren `Scenario.edit_session`, journalizan la operación,
 sincronizan ``mk_nodes``/``mk_links`` y confirman de forma ATÓMICA (ante un
 fallo de sync se revierte el journal con `rollback_journal_since`).
 """
@@ -110,6 +110,34 @@ def apply_bidirectional_link(gpkg: str, from_node_id: str, to_node_id: str,
 
     return _edit_session_apply(gpkg, operation, ("links",),
                                "la vía bidireccional", group_id)
+
+
+def apply_reconnect_link(gpkg: str, link_id: str,
+                         from_node: str | None = None,
+                         to_node: str | None = None,
+                         group_id: str = "edit") -> dict:
+    """Reconecta un extremo de un link a otro nodo en el GPKG (3.2).
+
+    Recableo manual (sin borrar ni recrear el link): journaliza el cambio
+    from/to con la length recalculada, sincroniza ``mk_links`` (la geometría
+    se reconstruye desde los nodos nuevos) y confirma de forma atómica.
+    Devuelve ``{"link_id", "from", "to", "length", "ignored"}``.
+    """
+    def operation(sc, gid):
+        result = sc.reconnect_link(link_id, from_node=from_node,
+                                   to_node=to_node, group_id=gid)
+        if result is False:
+            raise ValueError(
+                f"el link '{link_id}' no existe en la red; no hay extremos "
+                "que recablear.")
+        if result is True:
+            raise ValueError(
+                f"el link '{link_id}' ya conecta esos nodos: el recableo no "
+                "cambiaría nada.")
+        return {"link_id": str(link_id), **result}
+
+    return _edit_session_apply(gpkg, operation, ("links",),
+                               "el recableo del link", group_id)
 
 
 def apply_reverse_link(gpkg: str, link_id: str,
