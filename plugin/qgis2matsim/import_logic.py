@@ -554,6 +554,22 @@ def _do_import(scenario_dir, crs, gpkg_path, overwrite=False, progress=None,
         elif not layers:
             mensaje += (" El GeoPackage no contiene capas espaciales: revisa que el "
                         "escenario tenga network/facilities/paradas.")
+        # Modo proyecto persistente: project.json junto al GPKG (rutas
+        # relativas) para reabrir sin reimportar; si la carpeta ya tiene
+        # el project.json de OTRO proyecto, se escribe el sidecar
+        # `<nombre>.project.json` en vez de pisarlo (ver
+        # project_session.write_project_meta_from_gpkg). Es un extra del
+        # éxito: si no se puede escribir, la importación sigue siendo
+        # válida y «Abrir proyecto…» lo regenerará desde la meta.
+        try:
+            from matsimkit.project_session import (
+                write_project_meta_from_gpkg)
+
+            write_project_meta_from_gpkg(gpkg_path, overwrite=True)
+        except Exception as exc:  # noqa: BLE001 - aviso, no fracasa el import
+            mensaje += (f" Aviso: no se pudo escribir project.json junto "
+                        f"al GeoPackage ({exc}); podrás crearlo al abrir "
+                        "el proyecto.")
         return True, mensaje, layers
     finally:
         sc.close()

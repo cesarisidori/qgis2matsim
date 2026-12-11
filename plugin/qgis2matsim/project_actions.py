@@ -51,6 +51,11 @@ DEMO_TITLE = "Cargar escenario de demostración…"
 #: desarrollo existe porque el árbol del plugin la incluye.
 DEMO_DIR_NAME = "demo_berlin"
 
+#: objectName de la QAction «Abrir proyecto…» (modo proyecto persistente).
+OPEN_PROJECT_ACTION = "qgis2matsimOpenProject"
+#: Título exacto de la acción en el menú «Datos».
+OPEN_PROJECT_TITLE = "Abrir proyecto…"
+
 
 def demo_scenario_dir(plugin_dir: str | None = None) -> str:
     """Ruta absoluta del escenario demo incluido con el plugin.
@@ -366,6 +371,91 @@ def release_project_gpkg(paths) -> int:
     return remove_gpkg_layers(paths.gpkg_path)
 
 
+# ------------------------------------------------------------ abrir proyecto
+
+def select_project_location(parent=None, start_dir: str = "") -> str:
+    """Pregunta la CARPETA del proyecto (donde viven GPKG y project.json).
+
+    La lógica de apertura (`matsimkit.project_session.discover_project`)
+    también acepta el propio ``project.json`` o un ``.gpkg`` si la ruta
+    llega por otra vía; el diálogo nativo de carpetas es el camino fiable
+    en Windows para pedir la carpeta. Devuelve ``""`` si se cancela.
+    """
+    from qgis.PyQt.QtWidgets import QFileDialog
+
+    options = QFileDialog.Option.ShowDirsOnly
+    return QFileDialog.getExistingDirectory(
+        parent, "Abrir proyecto QGIS2MATSim", start_dir or "", None, options) or ""
+
+
+def restore_project_crs(crs) -> None:
+    """Restaura el CRS confirmado del proyecto como CRS del proyecto QGIS."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsProject
+
+    reference = QgsCoordinateReferenceSystem(str(crs))
+    if not reference.isValid():
+        raise ValueError(f"CRS no válido: {crs!r}")
+    QgsProject.instance().setCrs(reference)
+
+
+def load_opened_project_layers(opened):
+    """Carga las capas espaciales del GPKG del proyecto abierto.
+
+    Reutiliza `session_layers.add_gpkg_layers` (defaults de `mk_links` y
+    autollenado, como en la importación). Sin capas espaciales conocidas
+    cae a las dos del andamiaje de proyecto nuevo.
+    """
+    from .session_layers import add_gpkg_layers
+
+    layers = tuple(opened.spatial_layers) or ("mk_nodes", "mk_links")
+    return add_gpkg_layers(opened.gpkg_path, layers)
+
+
+def pin_opened_gpkg_keys(gpkg_path: str) -> None:
+    """Fija las claves de sesión de GPKG al proyecto recién abierto.
+
+    Los diálogos de importar/exportar y el panel de validación recuerdan
+    su GeoPackage en QgsSettings; abrir un proyecto los apunta a ESTE
+    GPKG para que el flujo habitual (editar → exportar/validar) no
+    dependa de teclear la ruta otra vez. Import perezoso: este módulo se
+    importa sin QGIS en pytest estándar.
+    """
+    from qgis.core import QgsSettings
+
+    from .dialogs import KEY_EXPORT_GPKG, KEY_GPKG_PATH
+    from .panel import KEY_VALIDATE_GPKG
+
+    settings = QgsSettings()
+    for key in (KEY_GPKG_PATH, KEY_EXPORT_GPKG, KEY_VALIDATE_GPKG):
+        settings.setValue(key, gpkg_path)
+
+
+def other_project_layer_names(gpkg_path: str) -> list[str]:
+    """Capas de sesión de OTRO GeoPackage ya cargadas en el proyecto.
+
+    Solo aviso: no se descargan (el usuario puede estar comparando dos
+    proyectos), pero se nombra el problema para que no se edite el
+    proyecto equivocado por accidente.
+    """
+    from qgis.core import QgsProject
+
+    from .session_layers import LAYER_TITLES
+
+    target = os.path.normpath(os.path.abspath(gpkg_path))
+    titles = set(LAYER_TITLES.values())
+    names: list[str] = []
+    for layer in QgsProject.instance().mapLayers().values():
+        source = layer.source() or ""
+        dataset = source.split("|")[0]
+        if not dataset.lower().endswith(".gpkg"):
+            continue
+        if os.path.normpath(os.path.abspath(dataset)) == target:
+            continue
+        if layer.name() in titles or "mk_" in source:
+            names.append(layer.name())
+    return names
+
+
 # ---------------------------------------------------------------- acciones
 
 class ProjectSetupActions:
@@ -565,14 +655,182 @@ class ProjectSetupActions:
             return
         opener(scenario_dir=demo_dir)
 
+    def _confirm_project_migration(self, parent, gpkg_path: str) -> bool:
+        """Migración: ¿crear el project.json desde la meta del GPKG? (Yes/No)."""
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        answer = QMessageBox.question(
+            parent, "Crear project.json",
+            f"La carpeta trae '{os.path.basename(gpkg_path)}' pero no su "
+            "project.json. ¿Lo creo ahora desde los metadatos del "
+            "GeoPackage (rutas de los XML, CRS)?\n\n"
+            "Si los XML fuente ya no están donde apunta el GeoPackage, "
+            "el proyecto abrirá en modo solo-journal (aviso al abrir): "
+            "las capas y el journal quedan legibles, pero editar y "
+            "exportar exigirán recolocar los XML o reimportar.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _open_project(self, _checked=False):
+        """«Abrir proyecto…»: reabre un proyecto persistente SIN reimportar.
+
+        Pide la carpeta (o llega un ``project.json``/``.gpkg``), carga su
+        GeoPackage como capas de sesión con `add_gpkg_layers`, restaura
+        el CRS confirmado y muestra el estado del journal
+        (applied/deferred de `Scenario.edit_session`, que es la base de
+        la apertura). Si la carpeta trae GPKG sin JSON, ofrece crearlo
+        (migración, Yes/No). El export sigue siendo MANUAL con la acción
+        «Exportar» existente: abrir no regenera ningún XML.
+        """
+        try:
+            from qgis.core import Qgis
+        except ImportError as exc:  # pragma: no cover - solo sin QGIS
+            self._notify_project(f"{MISSING_DEPENDENCY_MSG} ({exc})", None)
+            return
+
+        iface = getattr(self, "iface", None)
+        parent = None
+        if iface is not None:
+            try:
+                parent = iface.mainWindow()
+            except Exception:  # noqa: BLE001 - iface mínimo en tests
+                parent = None
+        start_dir = ""
+        try:
+            from qgis.core import QgsSettings
+
+            settings = QgsSettings()
+            last = settings.value(LAST_PROJECT_DIR_SETTING, "", type=str)
+            start_dir = last or _default_project_dest()
+        except Exception:  # noqa: BLE001 - preferencia, no bloquea el alta
+            start_dir = _default_project_dest()
+        try:
+            selection = select_project_location(parent, start_dir)
+        except Exception as exc:  # noqa: BLE001 - el diálogo no debe romper
+            self._notify_project(
+                f"No se pudo pedir la carpeta del proyecto: {exc}",
+                Qgis.Critical)
+            return
+        if not selection:
+            return
+
+        try:
+            from matsimkit.project_session import (discover_project,
+                                                   open_project)
+
+            found = discover_project(selection)
+        except Exception as exc:  # noqa: BLE001 - error accionable ya viene
+            self._notify_project(str(exc), Qgis.Critical)
+            return
+        if found.session is None and not found.gpkg_path:
+            self._notify_project(
+                f"En '{found.directory}' no hay project.json ni ningún "
+                ".gpkg de sesión: elige la carpeta del proyecto o importa "
+                "el escenario primero («Importar MATSim»).", Qgis.Critical)
+            return
+        migrate = False
+        if found.session is None:
+            migrate = self._confirm_project_migration(
+                parent, found.gpkg_path)
+        # La apertura parsea la red (journal_status → edit_session):
+        # trabajo puro en segundo plano vía TaskHost._run_background;
+        # CRS, capas y mensajes quedan en el hilo GUI (done). Sin
+        # TaskHost (tests headless mínimos) se ejecuta inline.
+        def _work(task=None):
+            if task is not None:
+                task.setProgress(10)
+            result = open_project(selection, migrate=migrate)
+            if task is not None:
+                task.setProgress(90)
+            return result
+
+        def _fail(error):
+            self._notify_project(
+                str(error) if error is not None else "No se pudo abrir el proyecto.",
+                Qgis.Critical)
+
+        def _done(opened):
+            extra_warnings: list[str] = []
+            try:
+                foreign = other_project_layer_names(opened.gpkg_path)
+            except Exception:  # noqa: BLE001 - el aviso nunca bloquea la apertura
+                foreign = []
+            if foreign:
+                extra_warnings.append(
+                    f"hay capas de sesión de otro proyecto ya cargadas "
+                    f"({', '.join(foreign)}); no se han descargado: "
+                    "revisa cuál editas.")
+            if opened.crs:
+                try:
+                    restore_project_crs(opened.crs)
+                except Exception as exc:  # noqa: BLE001 - las capas igual cargan
+                    extra_warnings.append(
+                        f"no se pudo restaurar el CRS ('{opened.crs}'): {exc}")
+            try:
+                pin_opened_gpkg_keys(opened.gpkg_path)
+            except Exception as exc:  # noqa: BLE001 - preferencia, no bloquea
+                extra_warnings.append(
+                    f"no se pudieron fijar las rutas de sesión: {exc}")
+            try:
+                loaded, missing = load_opened_project_layers(opened)
+            except Exception as exc:  # noqa: BLE001
+                self._notify_project(
+                    f"Proyecto abierto ('{opened.gpkg_path}'), pero no se "
+                    f"pudieron cargar sus capas: {exc}", Qgis.Critical)
+                return
+            try:
+                from qgis.core import QgsSettings
+
+                QgsSettings().setValue(
+                    LAST_PROJECT_DIR_SETTING,
+                    os.path.dirname(opened.gpkg_path))
+            except Exception:  # noqa: BLE001 - preferencia, no bloquea el alta
+                pass
+
+            report = opened.journal_report
+            message = (
+                f"Proyecto abierto en '{os.path.dirname(opened.gpkg_path)}' "
+                f"({os.path.basename(opened.gpkg_path)}); journal: "
+                f"applied={report.get('applied', 0)}, "
+                f"deferred={report.get('deferred', 0)}"
+                + (f", ignored={len(report.get('ignored', []))}"
+                   if report.get("ignored") else "")
+                + ". El export sigue siendo manual («Exportar MATSim»).")
+            if opened.migrated:
+                message += " Se creó el project.json (migración)."
+            if loaded:
+                message += f" Capas cargadas: {', '.join(loaded)}."
+            if missing:
+                message += f" No se pudieron abrir: {', '.join(missing)}."
+            all_warnings = list(opened.warnings) + extra_warnings
+            for warning in all_warnings:
+                message += f" Aviso: {warning}"
+            level = (Qgis.Success
+                     if loaded and not missing and not opened.journal_only
+                     and not all_warnings and not report.get("warning")
+                     else Qgis.Warning)
+            self._notify_project(message, level)
+
+        runner = getattr(self, "_run_background", None)
+        if runner is not None:
+            runner("Abrir proyecto QGIS2MATSim", _work, _done, _fail)
+        else:  # sin TaskHost (tests mínimos): inline, mismo contrato
+            try:
+                opened = _work()
+            except Exception as exc:  # noqa: BLE001 - error accionable ya viene
+                _fail(exc)
+                return
+            _done(opened)
+
 
 def action_specs(plugin) -> list[dict]:
     """Especificaciones de acción para que `mainPlugin` cree la QAction.
 
     `slot` es el bound method (listo para `action.triggered.connect`); el
-    dueño del menú decide icono y agrupación. «Nuevo Proyecto» va primera en
-    «Datos»; la demo de demostración va segunda, justo antes de la
-    importación manual.
+    dueño del menú decide icono y agrupación. En «Datos» van «Nuevo
+    Proyecto» primera y «Abrir proyecto…» segunda (ver `MENU_GROUPS`);
+    la demo queda justo antes de la importación manual.
     """
     return [{
         "title": NEW_PROJECT_TITLE,
@@ -583,5 +841,10 @@ def action_specs(plugin) -> list[dict]:
         "title": DEMO_TITLE,
         "object_name": DEMO_ACTION,
         "slot": plugin._load_demo_scenario,
+        "checkable": False,
+    }, {
+        "title": OPEN_PROJECT_TITLE,
+        "object_name": OPEN_PROJECT_ACTION,
+        "slot": plugin._open_project,
         "checkable": False,
     }]

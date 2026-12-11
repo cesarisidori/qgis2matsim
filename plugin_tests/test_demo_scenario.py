@@ -148,5 +148,8 @@ def test_la_accion_demo_pertenece_al_menu_datos():
 
     datos = dict(mainPlugin.MENU_GROUPS)["Datos"]
     assert project_actions.DEMO_ACTION in datos
-    assert datos.index(project_actions.DEMO_ACTION) == datos.index(
+    # «Datos»: Nuevo, Abrir proyecto (modo proyecto), Demo, Importar…
+    assert datos.index(project_actions.OPEN_PROJECT_ACTION) == datos.index(
         mainPlugin.NEW_PROJECT_ACTION) + 1
+    assert datos.index(project_actions.DEMO_ACTION) == datos.index(
+        project_actions.OPEN_PROJECT_ACTION) + 1

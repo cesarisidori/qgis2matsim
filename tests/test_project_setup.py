@@ -77,7 +77,8 @@ def test_crea_carpeta_gpkg_y_config(tmp_path):
     assert paths.network_path == str(tmp_path / "Proyecto Demo" / "network.xml")
     assert paths.plans_path == str(tmp_path / "Proyecto Demo" / "plans.xml")
     assert sorted(os.listdir(paths.project_dir)) == [
-        "Proyecto Demo.gpkg", "config.xml", "network.xml", "plans.xml"]
+        "Proyecto Demo.gpkg", "config.xml", "network.xml", "plans.xml",
+        "project.json"]
 
 
 def test_carpeta_destino_inexistente_se_crea(tmp_path):

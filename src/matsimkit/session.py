@@ -249,6 +249,15 @@ class Scenario(_ScenarioGpkgMixin, JournalMixin):
                 if path and os.path.exists(path):
                     paths.append(path)
             if not paths:
+                # Carpeta del proyecto movida: las rutas absolutas de la
+                # meta quedaron viejas, pero el project.json hermano usa
+                # rutas relativas y sigue resolviendo (modo proyecto).
+                from .project_session import network_path_for_gpkg
+
+                relocated = network_path_for_gpkg(gpkg)
+                if relocated:
+                    paths.append(relocated)
+            if not paths:
                 raise ValueError(
                     f"el GPKG '{gpkg}' no registra ningún archivo network con "
                     "ruta existente (¿se movió el escenario desde "

@@ -106,6 +106,7 @@ REQUIRED_FILES = (
     "LICENSE",
     MIT_LICENSE_NAME,
     f"{CORE_ZIP_PREFIX}/config_enrich.py",
+    f"{CORE_ZIP_PREFIX}/project_session.py",
     *(f"{DEMO_DIR_NAME}/{name}" for name in DEMO_FILES),
 )
 

@@ -51,6 +51,7 @@ from xml.sax.saxutils import escape
 
 from . import storage
 from .model import DOCTYPE_BASE, LAST_VERSIONS, parse_epsg
+from .project_session import ProjectMeta, write_project_meta
 
 #: Tablas espaciales que el proyecto carga al terminar de crearse.
 PROJECT_LAYER_TABLES: tuple[str, ...] = ("mk_nodes", "mk_links")
@@ -564,4 +565,18 @@ def create_project(dest_dir: str, name: str, crs: str,
             except OSError:
                 pass
         raise
+    # Modo proyecto persistente: el project.json deja la carpeta movible
+    # y reabrible sin reimportar (ver project_session). FUERA del try de
+    # creación: si esta escritura fallara, el proyecto ya está creado y
+    # no debe reportarse como «no se pudo crear»; la migración al abrir
+    # regeneraría el JSON desde la meta del GPKG.
+    try:
+        write_project_meta(paths.project_dir, ProjectMeta(
+            gpkg=paths.gpkg_path, crs=paths.crs, crs_confirmed=True,
+            name=paths.name, scenario_dir=paths.project_dir,
+            sources={"config": paths.config_path,
+                     "network": paths.network_path,
+                     "population": paths.plans_path}))
+    except Exception:  # noqa: BLE001 - el proyecto ya existe; se migra al abrir
+        pass
     return paths

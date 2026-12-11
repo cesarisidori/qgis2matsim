@@ -193,6 +193,7 @@ def do_export(gpkg_path, out_dir, formats=None, overwrite=False, progress=None):
     selected = [str(fmt) for fmt in formats] if formats else None
     _notify(progress, 10)
     sc = None
+    project_warning = ""
     try:
         conn = storage.open_gpkg(gpkg_path)
         try:
@@ -201,6 +202,40 @@ def do_export(gpkg_path, out_dir, formats=None, overwrite=False, progress=None):
             crs = storage.get_meta(conn, "scenario:crs") or None
         finally:
             conn.close()
+        # Modo proyecto: si junto al GPKG hay un project.json válido, su
+        # `scenario_dir` (ruta relativa al JSON) manda sobre el
+        # `scenario:src` absoluto del GPKG — así la carpeta del proyecto
+        # se puede mover sin reimportar. Caveat: el export carga el
+        # escenario desde UNA carpeta (Scenario.load), así que unas
+        # fuentes dispersas sin scenario_dir siguen dependiendo del
+        # scenario:src del GPKG; un JSON roto se ignora en silencio y
+        # manda la meta del GPKG, como hasta ahora.
+        try:
+            from matsimkit.project_session import session_for_gpkg
+
+            session = session_for_gpkg(gpkg_path)
+        except Exception:  # noqa: BLE001 - sin JSON usable: camino clásico
+            session = None
+        if session is not None and session.scenario_dir \
+                and os.path.isdir(session.scenario_dir):
+            # JSON obsoleto (apunta a otra carpeta y AMBAS existen): se
+            # aplica el override pero se avisa, nunca en silencio. Si el
+            # scenario:src del GPKG ya no existe (carpeta movida), el
+            # override es el camino esperado, sin aviso.
+            if src and os.path.exists(src) \
+                    and os.path.normpath(session.scenario_dir) != os.path.normpath(src):
+                project_warning = (
+                    f"Aviso: project.json apunta al escenario "
+                    f"'{session.scenario_dir}', distinto de scenario:src "
+                    f"'{src}' del GeoPackage; se exportó desde el "
+                    "project.json.")
+            src = session.scenario_dir
+            # Par CRS+confirmación en bloque: solo se adopta el del JSON
+            # si viene confirmado; si el JSON no declara CRS, manda el
+            # par (crs, confirmado) del GPKG tal cual, sin mezclar.
+            if session.crs and session.crs_confirmed:
+                crs = session.crs
+                confirmed = True
         if not src:
             return False, "El GPKG no registra el escenario origen (scenario:src).", None
         if not os.path.exists(src):
@@ -266,4 +301,7 @@ def do_export(gpkg_path, out_dir, formats=None, overwrite=False, progress=None):
            f"ignorado={len(journal['ignored'])}.")
     if warning:
         msg = f"{msg} {warning}"
+    if project_warning:
+        summary["warnings"] = [project_warning]
+        msg = f"{msg} {project_warning}"
     return True, msg, summary

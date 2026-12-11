@@ -54,7 +54,8 @@ from .panel import ValidationPanel
 from .panel_quick_adjust import QuickAdjustmentPanel
 from .plugin_tasks import TaskHost
 from .project_actions import (DEMO_ACTION, DIALOG_ATTRS as PROJECT_DIALOG_ATTRS,
-                              NEW_PROJECT_ACTION, ProjectSetupActions,
+                              NEW_PROJECT_ACTION, OPEN_PROJECT_ACTION,
+                              ProjectSetupActions,
                               action_specs as project_action_specs)
 from .results_actions import ResultsActions
 from .run_panel import RunPanel, cancel_active_run
@@ -96,8 +97,9 @@ TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
 #: acciones, en orden). El icono único de toolbar (PANEL_ACTION) no está en
 #: el menú: su dock ya es alcanzable desde «Simulación».
 MENU_GROUPS = (
-    ("Datos", (NEW_PROJECT_ACTION, DEMO_ACTION, IMPORT_ACTION,
-               IMPORT_OSM_ACTION, EQASIM_ACTION, EXPORT_ACTION)),
+    ("Datos", (NEW_PROJECT_ACTION, OPEN_PROJECT_ACTION, DEMO_ACTION,
+               IMPORT_ACTION, IMPORT_OSM_ACTION, EQASIM_ACTION,
+               EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, ISOCHRONE_ACTION,
                   LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
