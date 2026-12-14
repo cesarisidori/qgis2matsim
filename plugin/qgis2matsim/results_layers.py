@@ -98,6 +98,10 @@ def _transfer_volumes_to_network(
 
     capacity_by_canon = capacity_by_canon or {}
     network_layer.startEditing()
+    # Agrupar TODAS las escrituras en UN comando de edición: sin el grupo,
+    # cada changeAttributeValue encarece el push del undo conforme crece el
+    # buffer (cuadrático; 56k links se congela varios minutos en QGIS 3.44).
+    network_layer.beginEditCommand("volúmenes y V/C de la red")
     updated = 0
     for feat in network_layer.getFeatures():
         canon = canonical_link_id(feat[id_field])
@@ -130,6 +134,7 @@ def _transfer_volumes_to_network(
             feat.id(), los_idx, vc_logic.los_class(ratio))
         updated += 1
 
+    network_layer.endEditCommand()
     if not network_layer.commitChanges():
         network_layer.rollback()
         return 0

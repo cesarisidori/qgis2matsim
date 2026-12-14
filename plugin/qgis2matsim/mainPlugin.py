@@ -35,6 +35,7 @@ from qgis.PyQt.QtCore import Qt, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QFileDialog, QMenu
 
+from .bulk_edit_actions import BULK_EDIT_ACTION, BulkEditActions
 from .calibration_actions import CalibrationActions, export_counts
 from .changesets_actions import ChangesetsActions
 from .counts_layers import layers_with_stale_geh_style
@@ -104,14 +105,14 @@ MENU_GROUPS = (
                   CALIBRATE_ACTION, REPORT_ACTION, ISOCHRONE_ACTION,
                   LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
     ("Simulación", (RUN_ACTION, TOOLCHAIN_ASSISTANT_ACTION)),
-    ("Edición", (EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
+    ("Edición", (EDIT_ACTION, BULK_EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
                  BIDIRECTIONAL_ACTION, REVERSE_LINK_ACTION,
                  RECONNECT_LINK_ACTION,
                  QUICK_ADJUST_ACTION, TRANSIT_ACTION, CHANGESETS_ACTION,
                  UNDO_ACTION, REDO_ACTION, RESTORE_STYLE_ACTION)),
 )
 
-class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
+class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditActions,
                    ProjectSetupActions, OsmImportActions, EqasimActions,
                    TransitActions, ChangesetsActions, ResultsActions,
                    NetworkEdits, NetworkEditsTools, CalibrationActions,
@@ -282,6 +283,12 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions,
                 "Registrar ediciones de red",
                 EDIT_ACTION,
                 self._register_network_edits,
+                icon_path,
+            ),
+            self._create_action(
+                "Edición masiva de atributos…",
+                BULK_EDIT_ACTION,
+                self._open_bulk_edit,
                 icon_path,
             ),
             self._create_action(
