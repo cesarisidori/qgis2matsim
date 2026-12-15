@@ -357,6 +357,28 @@ def _session_autofill(layer, fid):
                                  Qgis.Warning)
 
 
+def _committed_features_by_fid(layer, fids):
+    """Features CONFIRMADOS por fid en UNA pasada por chunk del provider.
+
+    Sustituye a `layer.getFeature(fid)` por feature: con una edición masiva
+    (decenas de miles de filas cambiadas) eran decenas de miles de lecturas
+    individuales al GPKG dentro de `commitChanges()` — hilo GUI — y el
+    commit parecía un cuelgue. Los chunks (10k fids) acotan el tamaño del
+    filtro sin cambiar el resultado.
+
+    Devuelve ``{fid: QgsFeature}``; los fids ausentes del provider no están.
+    """
+    if not fids:
+        return {}
+    result = {}
+    for start in range(0, len(fids), 10_000):
+        chunk = fids[start:start + 10_000]
+        request = QgsFeatureRequest(chunk)
+        for feature in layer.dataProvider().getFeatures(request):
+            result[feature.id()] = feature
+    return result
+
+
 def _session_commit_guard(layer):
     """Slot de `beforeCommitChanges`: avisa al guardar directo.
 
@@ -387,11 +409,15 @@ def _session_commit_guard(layer):
                 fields = layer.fields()
                 editable = {fields.indexOf(name)
                             for name in EDITABLE_LINK_ATTRS}
+            committed = _committed_features_by_fid(
+                layer, [fid for fid in changed if fid >= 0])
             for fid, changes in changed.items():
                 if any(index in editable for index in changes):
                     direct_changed += 1
-                feature = layer.getFeature(fid)
-                if not feature.isValid():
+                feature = committed.get(fid)
+                if feature is None:
+                    # fid negativo (alta del buffer) o feature borrado:
+                    # igual que layer.getFeature(fid) invalido antes.
                     continue
                 fields = layer.fields()
                 values = {f.name(): _pythonize(feature.attribute(f.name()))
