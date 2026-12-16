@@ -19,6 +19,7 @@ directo en POSIX.
 import gzip
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -647,10 +648,15 @@ def test_inject_output_dir_preserva_eol_crlf(tmp_path):
 
 def test_fixture_scenario_min_e2e_sin_java(paths):
     """E2E sin Java: fixture F1 (sin controler) → temp → argv del Controler."""
-    fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
+    fixture_dir = REPO / "tests" / "fixtures" / "scenario_min"
+    fixture = fixture_dir / "config.xml"
     fixture_bytes = fixture.read_bytes()
     config = Path(paths["config"])
     config.write_bytes(fixture_bytes)
+    # los inputs declarados viajan con el config: validate_run_inputs
+    # (check_config_inputs) los exige (F3.1).
+    for input_name in ("network.xml", "population.xml"):
+        shutil.copy2(fixture_dir / input_name, config.parent / input_name)
 
     ok, message, patched = run_logic.inject_output_dir(
         str(config), paths["output"])
@@ -1949,3 +1955,136 @@ def test_kill_process_tree_mata_hijo_y_nieto(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+# ------------------------------------------------------- check_config_inputs
+
+
+def _write_text(directory, name, text):
+    path = Path(directory) / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+NETWORK_CON_CONTENT = (
+    "<network name=\"t\">\n"
+    "  <nodes>\n"
+    "    <node id=\"n1\" x=\"0.0\" y=\"0.0\"/>\n"
+    "  </nodes>\n"
+    "  <links capperiod=\"01:00:00\">\n"
+    "    <link id=\"l1\" from=\"n1\" to=\"n1\" length=\"10.0\" "
+    "freespeed=\"13.888\" capacity=\"600.0\"/>\n"
+    "  </links>\n"
+    "</network>\n")
+
+
+def test_check_config_inputs_acepta_escenario_completo(tmp_path):
+    _write_text(tmp_path, "network.xml", NETWORK_CON_CONTENT)
+    _write_text(tmp_path, "plans.xml",
+                '<population><person id="p1"/></population>\n')
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml"/>\n'
+        "  </module>\n"
+        '  <module name="plans">\n'
+        '    <param name="inputPlansFile" value="plans.xml"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    assert run_logic.check_config_inputs(str(config)) == ""
+
+
+def test_check_config_inputs_rechaza_andamiaje_vacio(tmp_path):
+    """Caso real rosario_test 2026-12-16: proyecto nuevo (config + network/
+    plans vacíos) sin exportar; MATSim «corre» sin agentes y el usuario ve
+    éxito sin resultados. La corrida se bloquea ANTES con motivo accionable."""
+    _write_text(tmp_path, "network.xml",
+                '<network name="t">\n  <nodes/>\n  <links/>\n</network>\n')
+    _write_text(tmp_path, "plans.xml", "<population>\n</population>\n")
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    error = run_logic.check_config_inputs(str(config))
+    assert "NINGÚN nodo" in error and "network.xml" in error
+    assert "Exporta el escenario" in error
+
+    config2 = _write_text(tmp_path, "config2.xml", (
+        "<config>\n"
+        '  <module name="plans">\n'
+        '    <param name="inputPlansFile" value="plans.xml"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    error = run_logic.check_config_inputs(str(config2))
+    assert "NINGÚN agente" in error
+
+
+def test_check_config_inputs_rechaza_archivo_ausente_y_vacio(tmp_path):
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="no-existe.xml.gz"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    error = run_logic.check_config_inputs(str(config))
+    assert "no existe" in error and "no-existe.xml.gz" in error
+
+    (tmp_path / "vacio.xml").write_text("", encoding="utf-8")
+    config = _write_text(tmp_path, "config2.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="vacio.xml"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    assert "está vacío (0 bytes)" in run_logic.check_config_inputs(str(config))
+
+
+def test_check_config_inputs_salta_null_y_urls(tmp_path):
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="facilities">\n'
+        '    <param name="inputFacilitiesFile" value="null"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    assert run_logic.check_config_inputs(str(config)) == ""
+    url = _write_text(tmp_path, "config2.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" '
+        'value="https://example.org/net.xml.gz"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    assert run_logic.check_config_inputs(str(url)) == ""
+
+
+def test_check_config_inputs_comprimido_solo_existencia(tmp_path):
+    """Un `.gz` no se parsea como XML crudo: solo existencia/tamaño."""
+    import gzip
+    path = tmp_path / "network.xml.gz"
+    with gzip.open(path, "wb") as handle:
+        handle.write(b"<network/>")
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml.gz"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    assert run_logic.check_config_inputs(str(config)) == ""
+
+
+def test_validate_run_inputs_integra_check_de_inputs(tmp_path):
+    java = _fake_java(tmp_path / "java.exe")
+    jar = tmp_path / "matsim.jar"
+    jar.write_bytes(b"PK\x03\x04fake")
+    _write_text(tmp_path, "network.xml", "<network><nodes/></network>")
+    config = _write_text(tmp_path, "config.xml", (
+        "<config>\n"
+        '  <module name="network">\n'
+        '    <param name="inputNetworkFile" value="network.xml"/>\n'
+        "  </module>\n"
+        "</config>\n"))
+    error = run_logic.validate_run_inputs(
+        str(java), str(jar), "Main", 8, str(config), str(tmp_path / "out"))
+    assert "NINGÚN nodo" in error

@@ -106,6 +106,7 @@ try:  # dentro del paquete del plugin
         _pid_alive,
         _posix_zombie,
         build_command,
+        check_config_inputs,
         classify_run_end,
         format_command,
         java_version_summary,
@@ -116,6 +117,7 @@ try:  # dentro del paquete del plugin
         oom_probable,
         output_error,
         save_run_paths,
+        check_config_inputs,
         save_toolchain,
         validate_run_inputs,
         validate_toolchain
@@ -226,6 +228,7 @@ except ImportError:  # pruebas: módulo suelto con el directorio del plugin en s
         _pid_alive,
         _posix_zombie,
         build_command,
+        check_config_inputs,
         classify_run_end,
         format_command,
         java_version_summary,

@@ -305,7 +305,12 @@ def _decompress_to_temp(compressed_path: str) -> str | None:
         else:
             suffix = ".csv"
 
-        temp_suffix = f"_{base_no_zst}{suffix}"
+        # base_no_zst ya conserva su extensión real (.xml/.csv): solo se
+        # añade el sufijo genérico cuando el nombre no trae ninguna.
+        if lowered_base.endswith((".csv", ".xml")):
+            temp_suffix = f"_{base_no_zst}"
+        else:
+            temp_suffix = f"_{base_no_zst}{suffix}"
         with tempfile.NamedTemporaryFile(mode="wb", suffix=temp_suffix,
                                          delete=False) as f_out:
             f_out.write(content)

@@ -15,6 +15,7 @@ aplica desde Python con `horizontalHeader().setStretchLastSection(True)`.
 """
 
 import os
+import shutil
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -397,6 +398,16 @@ class _FakeProcess:
         pass
 
 
+def _copy_min_fixture_config(source_dir, tmp_path):
+    """Config del fixture + sus inputs: validate_run_inputs los exige (F3.1)."""
+    config = tmp_path / "config.xml"
+    config.write_bytes(
+        (Path(source_dir) / "config.xml").read_bytes())
+    for input_name in ("network.xml", "population.xml"):
+        shutil.copy2(Path(source_dir) / input_name, tmp_path / input_name)
+    return config
+
+
 def test_run_simulation_task_inyecta_config_y_limpia_temporal(
         qgis_app, tmp_path, monkeypatch):
     """Flujo real del task sin Java: copia temporal → argv → borrado en finally."""
@@ -405,9 +416,8 @@ def test_run_simulation_task_inyecta_config_y_limpia_temporal(
 
     monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
 
-    fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
-    config = tmp_path / "config.xml"
-    config.write_bytes(fixture.read_bytes())
+    config = _copy_min_fixture_config(
+        REPO / "tests" / "fixtures" / "scenario_min", tmp_path)
     original = config.read_bytes()
     java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
@@ -444,9 +454,8 @@ def test_run_simulation_task_limpia_salida_y_genera_viz(
 
     monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
 
-    fixture = REPO / "tests" / "fixtures" / "scenario_min" / "config.xml"
-    config = tmp_path / "config.xml"
-    config.write_bytes(fixture.read_bytes())
+    config = _copy_min_fixture_config(
+        REPO / "tests" / "fixtures" / "scenario_min", tmp_path)
     java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")
@@ -503,9 +512,8 @@ def test_run_simulation_task_sin_red_no_genera_viz(
     from qgis2matsim import run_logic, tasks as tasks_module
 
     monkeypatch.setattr(tasks_module, "QProcess", _FakeProcess)
-    config = tmp_path / "config.xml"
-    config.write_bytes(
-        (REPO / "tests" / "fixtures" / "scenario_min" / "config.xml").read_bytes())
+    config = _copy_min_fixture_config(
+        REPO / "tests" / "fixtures" / "scenario_min", tmp_path)
     java = _fake_java(tmp_path / "java.exe")
     jar = tmp_path / "matsim.jar"
     jar.write_bytes(b"PK\x03\x04fake")

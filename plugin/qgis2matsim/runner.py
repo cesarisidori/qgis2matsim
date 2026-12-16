@@ -239,6 +239,9 @@ def validate_run_inputs(java, jar, mainclass, mem_gb, config, output,
         return (f"El config debe ser un XML de MATSim (config.xml del "
                 f"escenario); {config} no parece XML (¿apuntaste a "
                 "export.json?).")
+    error = check_config_inputs(config)
+    if error:
+        return error
     error = output_error(output)
     if error:
         return error
@@ -270,6 +273,67 @@ def output_error(output) -> str:
                     f"unidad (recibido: {output!r}); una ruta 'rooted' sin "
                     "unidad (\\out) depende del directorio actual y nunca se "
                     "usa como outputDirectory.")
+    return ""
+
+
+def check_config_inputs(config: str) -> str:
+    """Valida los archivos de entrada que declara el config.xml (F3.1).
+
+    Resuelve cada `<param name="input*File">` presente (con valor real, no
+    ``null``) respecto al directorio del config y verifica que exista y no
+    esté vacío. Para XML sin comprimir exige además contenido útil: una red
+    sin `<node>` o una población sin `<person>` es el andamiaje de un
+    proyecto nuevo que nunca se exportó — MATSim «correría» en segundos sin
+    agentes y el usuario vería éxito sin resultados (caso rosario_test
+    2026-12-16). Los archivos comprimidos solo se checan existencia/tamaño.
+
+    Devuelve "" si todo bien, o el motivo accionable que bloquea la corrida.
+    """
+    import xml.etree.ElementTree as _ET
+
+    config = (config or "").strip()
+    try:
+        root = _ET.parse(config).getroot()
+    except _ET.ParseError as exc:
+        return f"El config no es un XML bien formado: {config} ({exc})"
+    config_dir = os.path.dirname(_norm_path(config))
+    for module in root.findall("module"):
+        for param in module.findall("param"):
+            name = param.get("name") or ""
+            if not (name.startswith("input") and name.endswith("File")):
+                continue
+            value = (param.get("value") or "").strip()
+            if not value or value.lower() in ("null", "none"):
+                continue
+            if value.startswith(("http://", "https://")):
+                continue
+            path = value if os.path.isabs(value) else os.path.join(
+                config_dir, value)
+            hint = ("Exporta el escenario («Exportar escenario» escribe el "
+                    "GPKG con el journal aplicado) o corrige la ruta en el "
+                    "config.")
+            if not os.path.isfile(path):
+                return (f"El config declara {name}={value} pero el archivo "
+                        f"no existe: {path}. {hint}")
+            if os.path.getsize(path) == 0:
+                return (f"El config declara {name}={value} pero el archivo "
+                        f"está vacío (0 bytes): {path}. {hint}")
+            if not path.lower().endswith(".xml"):
+                continue
+            try:
+                input_root = _ET.parse(path).getroot()
+            except _ET.ParseError as exc:
+                return (f"El archivo {name}={value} no es un XML bien "
+                        f"formado: {path} ({exc}). {hint}")
+            if input_root.tag == "network":
+                if input_root.find("nodes/node") is None:
+                    return (f"El config declara {name}={value} pero esa red "
+                            f"no tiene NINGÚN nodo: {path}. {hint}")
+            elif input_root.tag in ("population", "plans"):
+                if next(input_root.iter("person"), None) is None:
+                    return (f"El config declara {name}={value} pero esa "
+                            f"población no tiene NINGÚN agente: {path}. "
+                            f"{hint}")
     return ""
 
 

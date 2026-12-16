@@ -521,6 +521,10 @@ def prepare_simulation_outputs(output_dir, crs_authid, *, k_factor=None,
                         warnings.append(
                             "La red no tiene links con geometría válida: "
                             f"{network_file}")
+                elif getattr(doc, "format", "") == "network":
+                    warnings.append(
+                        "La red de salida no tiene links/nodos (¿corrida sin "
+                        "agentes?): " + network_file)
                 else:
                     warnings.append(
                         "El archivo no es una red MATSim válida: "

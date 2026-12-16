@@ -948,6 +948,37 @@ def test_decompress_to_temp_is_registered_and_cleaned(qgis_app, tmp_path):
     assert not os.path.exists(temp_path)
 
 
+def test_decompress_to_temp_no_duplica_extension(qgis_app, tmp_path):
+    """`output_network.xml.gz` descomprime a `…_output_network.xml`, no a
+    `…xml.xml`: el nombre duplicado confundió el aviso de carga real
+    (rosario_test 2026-12-16)."""
+    import gzip
+
+    from qgis2matsim.layers import _decompress_to_temp, cleanup_temp_files
+
+    temp_paths = []
+    for name, content in (
+            ("output_network.xml.gz", b"<network/>"),
+            ("output_trips.csv.gz", b"a,b\n1,2\n"),
+            ("output_plans.xml.zst", b"<population/>")):
+        path = tmp_path / name
+        if name.endswith(".zst"):
+            pytest.importorskip("zstandard")
+            import zstandard
+            path.write_bytes(zstandard.compress(content))
+        else:
+            with gzip.open(path, "wb") as handle:
+                handle.write(content)
+        temp_path = _decompress_to_temp(str(path))
+        assert temp_path and os.path.isfile(temp_path), name
+        base = os.path.basename(temp_path)
+        assert not base.endswith(".xml.xml"), (name, base)
+        assert not base.endswith(".csv.csv"), (name, base)
+        assert base.endswith(".xml" if ".xml" in name else ".csv"), base
+        temp_paths.append(temp_path)
+    assert cleanup_temp_files(temp_paths) == len(temp_paths)
+
+
 #: Nodos reales en EPSG:32720 (UTM 20S, Montevideo) como los de la salida
 #: capturada: easting 702 516-726 207, northing 6 337 938-6 365 716.
 _UTM20S_NODES = ((702516.0, 6337938.0), (705000.0, 6340000.0),
