@@ -434,3 +434,148 @@ def test_apply_reconnect_link_journaliza_y_sincroniza(tmp_path):
         sc.conn.commit()
     finally:
         sc.close()
+
+
+# ------------------------------------------------ facilities (F5.2 Camino 2)
+
+
+def _facilities_layer(gpkg):
+    from qgis.core import QgsVectorLayer
+
+    layer = QgsVectorLayer(f"{gpkg}|layername=mk_facilities",
+                           "MATSim facilities", "ogr")
+    assert layer.isValid()
+    return layer
+
+
+def _facility_rows(layer):
+    return {f["id"]: (f["x"], f["y"]) for f in layer.getFeatures()}
+
+
+def test_registrar_facilities_alta_move_y_baja(tmp_path):
+    """La capa «MATSim facilities» entra al flujo de registro: altas,
+    movimientos y bajas journalizan y la tabla queda confirmada."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    layer = _facilities_layer(gpkg)
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
+    try:
+        assert layer.startEditing()
+        # ALTA: punto nuevo con id/coords explícitos (el autoid de la sesión
+        # no corre en este test: el feature viene armado, como tras el
+        # autollenado real).
+        nueva = QgsFeature(layer.fields())
+        nueva.setAttribute("id", "fnew")
+        nueva.setAttribute("x", 101.5)
+        nueva.setAttribute("y", 202.5)
+        nueva.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(101.5, 202.5)))
+        assert layer.addFeature(nueva)
+        # MOVE: f1 cambia de punto (x/y editados)
+        fid_f1 = next(f.id() for f in layer.getFeatures() if f["id"] == "f1")
+        fields = layer.fields()
+        layer.changeAttributeValue(fid_f1, fields.indexOf("x"), 111.0)
+        layer.changeAttributeValue(fid_f1, fields.indexOf("y"), 222.0)
+        plugin._register_network_edits()
+        assert iface.bar.critical == [], iface.bar.critical
+        assert not layer.isEditable()
+        rows = _facility_rows(layer)
+        assert rows["fnew"] == (101.5, 202.5)
+        assert rows["f1"] == (111.0, 222.0)
+        assert "fnew" in rows
+        # el journal de facilities queda DIFERIDO en edit_session (solo la
+        # red se reaplica): la verdad son las entradas y el export.
+        import sqlite3 as _sqlite3
+
+        conn = _sqlite3.connect(gpkg)
+        journal = conn.execute(
+            "SELECT entity_type, entity_id FROM mk_journal"
+            " WHERE group_id = 'edit' AND entity_type = 'facility'"
+            " ORDER BY gid").fetchall()
+        conn.close()
+        assert ("facility", "fnew") in journal
+        assert ("facility", "f1") in journal
+        # BAJA: f2 fuera, con actividad referenciada → aviso en el detalle
+        assert layer.startEditing()
+        fid_f2 = next(f.id() for f in layer.getFeatures() if f["id"] == "f2")
+        layer.deleteFeature(fid_f2)
+        plugin._register_network_edits()
+        assert iface.bar.critical == [], iface.bar.critical
+        assert "f2" not in _facility_rows(layer)
+        from matsimkit.cli import main as _cli_main
+
+        out = tmp_path / "out"
+        assert _cli_main(["export", "--gpkg", gpkg,
+                          "--out-dir", str(out)]) == 0
+        facilities = (out / "facilities.xml").read_text(encoding="utf-8")
+        assert 'id="fnew"' in facilities
+        assert 'id="f2"' not in facilities
+        # move_facility conserva el estilo del valor (111.0 float → "111.0")
+        assert 'x="111.0"' in facilities
+    finally:
+        if layer.isEditable():
+            layer.rollBack()
+
+
+def test_registrar_facilities_rechaza_edicion_de_attrs_json(tmp_path):
+    """Los cambios de attrs_json (y de otros campos no x/y) se rechazan con
+    motivo accionable y NADA se journaliza."""
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    layer = _facilities_layer(gpkg)
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
+    try:
+        assert layer.startEditing()
+        fid = next(f.id() for f in layer.getFeatures() if f["id"] == "f1")
+        layer.changeAttributeValue(fid, layer.fields().indexOf("attrs_json"),
+                                   '{"otro": "1"}')
+        plugin._register_network_edits()
+        # sin altas/moves/bajas no hay fallo: el rechazo viaja en el DETALLE
+        # del aviso y la capa queda sin confirmar (el usuario corrige).
+        assert iface.bar.critical == [], iface.bar.critical
+        text = " ".join(iface.bar.warning + iface.bar.success)
+        assert "attrs_json" in text
+        assert "no viaja por «Registrar" in text
+        assert layer.isEditable()  # sin confirmar
+    finally:
+        if layer.isEditable():
+            layer.rollBack()
+
+
+def test_registrar_facilities_baja_avisa_referencias(tmp_path):
+    """Borrar una facility con actividades de la población que la
+    referencian deja el aviso en el detalle del registro."""
+    import sqlite3
+
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    conn = sqlite3.connect(gpkg)
+    with conn:
+        conn.execute(
+            "INSERT INTO mk_activities (plan_id, type, link_id, facility_id,"
+            " x, y) VALUES ('p1', 'home', 'l1', 'f1', 100.0, 200.5)")
+    conn.close()
+    layer = _facilities_layer(gpkg)
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
+    try:
+        assert layer.startEditing()
+        fid = next(f.id() for f in layer.getFeatures() if f["id"] == "f1")
+        layer.deleteFeature(fid)
+        plugin._register_network_edits()
+        assert iface.bar.critical == [], iface.bar.critical
+        text = " ".join(iface.bar.warning + iface.bar.success)
+        assert "actividad(es) de la población" in text
+        assert "f1" not in _facility_rows(layer)
+    finally:
+        if layer.isEditable():
+            layer.rollBack()

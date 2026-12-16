@@ -19,7 +19,7 @@ import sqlite3
 
 from . import storage
 from .io.xmlmini import MNode
-from .model import Entity
+from .model import Entity, TypedDoc
 from .journal_base import (
     _JOURNAL_FORMATS,
     _append_entity,
@@ -111,7 +111,7 @@ class JournalReplayMixin:
         skipped: list[dict] = []
         for entry in entries:
             deletion = (entry["after"] is None
-                        and entry["entity_type"] in ("link", "node")
+                        and entry["entity_type"] in ("link", "node", "facility")
                         and isinstance(entry["before"], dict))
             if entry["after"] is None and (not deletion
                                            or entry["gid"] in superseded):
@@ -148,8 +148,8 @@ class JournalReplayMixin:
                         "before": after, "after": {"name": name, "value": None}}
             return {"entity_type": "module", "entity_id": entry["entity_id"],
                     "before": after, "after": dict(before)}
-        if entry["entity_type"] in ("link", "node") and before is None \
-                and isinstance(after, dict):
+        if entry["entity_type"] in ("link", "node", "facility") \
+                and before is None and isinstance(after, dict):
             # alta: la reversión es el BORRADO de la entidad (after=None);
             # `_replay_entry` lo interpreta como tal.
             return {"entity_type": entry["entity_type"], "entity_id": entry["entity_id"],
@@ -252,6 +252,27 @@ class JournalReplayMixin:
                     registry[eid] = Entity(node, eid)
                     doc.info.edited = True
                     return None
+        elif etype == "facility":
+            if after is None:
+                # BORRADO (reversión de una alta): quitar la facility.
+                if not isinstance(before, dict):
+                    return "after ausente o inválido"
+                return self._replay_delete(etype, eid)
+            if not before and isinstance(after, dict):
+                # CREACIÓN (alta del journal): crear si aún no existe; si ya
+                # existe cae al camino normal de edición (reescritura de attrs).
+                container, fac_doc = self._facility_doc_and_container()
+                if container is None:
+                    return "facilities no cargadas o contenedor inexistente"
+                if eid not in {entity.id for entity in fac_doc.facilities}:
+                    stash = self._removed_entities.pop((etype, eid), None)
+                    if stash is not None:
+                        node = _restore_entity(stash, etype, dict(after))
+                    else:
+                        node = _append_entity(container, etype, dict(after))
+                    fac_doc.facilities.append(Entity(node, eid))
+                    fac_doc.info.edited = True
+                    return None
         if not isinstance(after, dict):
             return "after ausente o inválido"
         if etype == "module":
@@ -300,12 +321,57 @@ class JournalReplayMixin:
         doc.info.edited = True
         return None
 
+    def _facility_doc_and_container(self):
+        """(contenedor ``<facilities>``, FacilitiesDoc) o ``(None, None)``.
+
+        El contenedor es la raíz del doc cargado; ``None`` si el formato no
+        está en la sesión (el replay se descarta con motivo, nunca aborta).
+        """
+        doc = self.docs.get("facilities")
+        if not (isinstance(doc, TypedDoc) and doc.format == "facilities"):
+            return None, None
+        container = doc.root if doc.root.tag == "facilities" \
+            else doc.root.find("facilities")
+        if container is None:
+            return None, None
+        return container, doc
+
+    def _replay_delete_facility(self, eid: str) -> str | None:
+        """Baja de una facility en el replay: idempotente (como red).
+
+        Quita la Entity de ``doc.facilities`` y su ``<facility>`` del
+        contenedor; guarda posición/attrs/hijos en el stash para que una
+        recreación con el mismo id restaure el XML original byte-idéntico.
+        """
+        _container, doc = self._facility_doc_and_container()
+        if doc is None:
+            return "facilities no cargadas"
+        entity = next((e for e in doc.facilities if e.id == eid), None)
+        if entity is None:
+            return None  # idempotente: ya no existe
+        container = doc.root if doc.root.tag == "facilities" \
+            else doc.root.find("facilities")
+        doc.facilities.remove(entity)
+        if container is not None:
+            try:
+                index = container.children.index(entity.node)
+            except ValueError:
+                doc.info.edited = True
+                return None
+            container.children.remove(entity.node)
+            self._removed_entities[("facility", eid)] = (
+                container, index, entity.node)
+        doc.info.edited = True
+        return None
+
     def _replay_delete(self, etype: str, eid: str) -> str | None:
         """Replay de un BORRADO (reversión de una alta): idempotente.
 
         Quitar una entidad que ya no existe no es error (devuelve None): la
         entrada del journal puede reaplicarse tras un replay parcial.
         """
+        if etype == "facility":
+            return self._replay_delete_facility(eid)
         doc = self.docs.get("network")
         if doc is None:
             return "red no cargada"

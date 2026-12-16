@@ -22,6 +22,7 @@ from qgis.core import (Qgis, QgsFeatureRequest, QgsMessageLog)
 
 from .action_errors import report_action_error
 from .edit_logic import (attr_text, format_rejections, format_undo_result,
+                         facility_create_rows, facility_delete_rows,
                          layer_gpkg_path, link_create_rows, link_edit_rows,
                          link_delete_rows, node_create_rows, node_delete_rows,
                          session_table)
@@ -190,6 +191,43 @@ def _edit_buffer_counts(layer) -> dict:
     }
 
 
+def _facility_reference_notes(gpkg: str, deletes: list) -> list:
+    """Avisos de actividades de la población que referencian facilities borradas.
+
+    La baja de una facility NO rompe la export (cada actividad lleva su
+    propio link/x/y), pero el ``facility_id`` de esas actividades queda sin
+    destinatario: el usuario debe verlo al registrar la baja, no al exportar.
+    Lee el GPKG con sqlite3 directo (hilo GUI, una query por baja).
+    """
+    import sqlite3
+
+    if not deletes or not gpkg:
+        return []
+    try:
+        conn = sqlite3.connect(gpkg)
+    except sqlite3.Error:
+        return []
+    notes: list[str] = []
+    try:
+        for entry in deletes:
+            facility_id = entry["facility_id"]
+            row = conn.execute(
+                "SELECT COUNT(*) FROM mk_activities WHERE facility_id = ?",
+                (facility_id,)).fetchone()
+            count = int(row[0]) if row else 0
+            if count:
+                notes.append(
+                    f"la facility '{facility_id}' tiene {count} actividad(es) "
+                    "de la población que la referencian (el export las "
+                    "mantiene con su link/x/y; su facility_id queda sin "
+                    "destinatario)")
+        return notes
+    except sqlite3.Error:
+        return notes
+    finally:
+        conn.close()
+
+
 class NetworkEdits:
     """Slots de edición de red (mixin de `MatsimPlugin`): journal y undo."""
 
@@ -233,18 +271,18 @@ class NetworkEdits:
             if layer is None or gpkg is None or table is None:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
-                    "Activa una capa «MATSim links» o «MATSim nodes» del "
-                    "GPKG importado antes de registrar ediciones (la capa "
-                    "activa no es de un GeoPackage de sesión).")
+                    "Activa una capa «MATSim links», «MATSim nodes» o "
+                    "«MATSim facilities» del GPKG importado antes de "
+                    "registrar ediciones (la capa activa no es de un "
+                    "GeoPackage de sesión).")
                 return
             buffer = layer.editBuffer()
             if buffer is None:
                 self.iface.messageBar().pushCritical(
                     "QGIS2MATSim",
                     f"«{layer.name()}» no está en edición: activa «Conmutar "
-                    "edición», cambia capacity/freespeed/length/permlanes/modes "
-                    "en la tabla de atributos o dibuja nodos/links y vuelve a "
-                    "ejecutar «Registrar ediciones de red».")
+                    "edición», cambia los atributos en la tabla o dibuja y "
+                    "vuelve a ejecutar «Registrar ediciones de red».")
                 return
             changed = buffer.changedAttributeValues()
             added = buffer.addedFeatures()
@@ -277,7 +315,10 @@ class NetworkEdits:
             # Solo la rama de nodos los llena; se definen aquí para que el
             # mensaje/rechazos finales no dependan de la rama.
             node_moves: list[dict] = []
+            facility_moves: list[dict] = []
             move_rejected: list[dict] = []
+            edits: list[dict] = []
+            edit_rejected: list[dict] = []
             if table == "mk_links":
                 creates, create_rejected = link_create_rows(created_plain,
                                                             created_ids)
@@ -292,6 +333,100 @@ class NetworkEdits:
                 # Bajas: ids confirmados del provider para borrados
                 link_ids_deleted = _committed_ids(layer, deleted)
                 deletes, delete_rejected = link_delete_rows(link_ids_deleted)
+            elif table == "mk_facilities":
+                # F5.2 Camino 2: facilities con journal completo. Los únicos
+                # cambios registrables son ALTAS (dibujar un punto), MOVES
+                # (x/y editados y/o geometría desplazada) y BAJAS: los demás
+                # campos (attrs_json) se rechazan con motivo accionable.
+                creates, create_rejected = facility_create_rows(
+                    created_plain, created_ids)
+                plain_changed = {fid: {names[index]: value
+                                       for index, value in per_field.items()}
+                                 for fid, per_field in changed.items()}
+                committed_facility_ids = _committed_ids(
+                    layer, [fid for fid in sorted(set(changed)
+                                                  | set(changed_geometries))
+                            if fid not in added])
+                facility_moves: list[dict] = []
+                for fid in sorted(set(changed) | set(changed_geometries)):
+                    if fid in added:
+                        continue
+                    values = plain_changed.get(fid, {})
+                    geometry = changed_geometries.get(fid)
+                    if geometry is None and not ({"x", "y"} & set(values)):
+                        # attrs_json u otro campo: no es un movimiento → se
+                        # rechaza (la edición de <attributes> de facilities
+                        # no viaja por este registro todavía).
+                        for field in values:
+                            create_rejected.append({
+                                "fid": fid, "field": field,
+                                "reason": "la edición de <attributes> de una "
+                                          "facility no viaja por «Registrar "
+                                          "ediciones de red» (todavía)"})
+                        continue
+                    geometry_point = None
+                    if geometry is not None and not geometry.isEmpty():
+                        geometry_point = geometry.asPoint()
+                    explicit = {"x", "y"} <= set(values)
+                    if explicit:
+                        raw_x, raw_y = values["x"], values["y"]
+                    elif geometry is not None:
+                        if geometry_point is None:
+                            move_rejected.append({
+                                "fid": fid, "field": "facility",
+                                "reason": "la geometría movida está vacía"})
+                            continue
+                        raw_x, raw_y = geometry_point.x(), geometry_point.y()
+                    else:
+                        raw_x, raw_y = values.get("x"), values.get("y")
+                        if raw_x is None or raw_y is None:
+                            request = QgsFeatureRequest(fid)
+                            feats = list(
+                                layer.dataProvider().getFeatures(request))
+                            committed = feats[0] if feats else None
+                            if committed is None:
+                                move_rejected.append({
+                                    "fid": fid, "field": "facility",
+                                    "reason": "la facility ya no existe en "
+                                              "la tabla"})
+                                continue
+                            if raw_x is None:
+                                raw_x = committed["x"]
+                            if raw_y is None:
+                                raw_y = committed["y"]
+                    try:
+                        x_value, y_value = float(raw_x), float(raw_y)
+                    except (TypeError, ValueError):
+                        move_rejected.append({
+                            "fid": fid, "field": "x/y",
+                            "reason": "coordenadas no numéricas al mover la "
+                                      "facility"})
+                        continue
+                    if not (math.isfinite(x_value) and math.isfinite(y_value)):
+                        move_rejected.append({
+                            "fid": fid, "field": "x/y",
+                            "reason": "coordenadas no finitas al mover la "
+                                      "facility"})
+                        continue
+                    if explicit and geometry is not None:
+                        if geometry_point is None or not (
+                                math.isclose(x_value, geometry_point.x(),
+                                             rel_tol=1e-9, abs_tol=1e-9)
+                                and math.isclose(y_value, geometry_point.y(),
+                                                 rel_tol=1e-9, abs_tol=1e-9)):
+                            move_rejected.append({
+                                "fid": fid, "field": "x/y",
+                                "reason": "los x/y editados y la geometría "
+                                          "movida de la facility discrepan: "
+                                          "corrige uno de los dos"})
+                            continue
+                    facility_moves.append({
+                        "fid": fid,
+                        "facility_id": committed_facility_ids.get(fid),
+                        "x": x_value, "y": y_value})
+                facility_ids_deleted = _committed_ids(layer, deleted)
+                deletes, delete_rejected = facility_delete_rows(
+                    facility_ids_deleted)
             else:
                 creates, create_rejected = node_create_rows(created_plain,
                                                             created_ids)
@@ -437,6 +572,7 @@ class NetworkEdits:
                 "creates": creates,
                 "edits": edits,
                 "node_moves": node_moves,
+                "facility_moves": facility_moves,
                 "deletes": deletes,
                 "sibling": sibling is not None,
                 "sibling_creates": sibling_creates,
@@ -444,7 +580,8 @@ class NetworkEdits:
                 "sibling_drawn": sibling_drawn,
             }
             total_items = (len(sibling_creates) + len(creates) + len(edits)
-                           + len(node_moves) + len(deletes))
+                           + len(node_moves) + len(facility_moves)
+                           + len(deletes))
 
             def work(task=None):
                 """Worker: sesión + journal en lote, sin tocar capas QGIS."""
@@ -490,6 +627,20 @@ class NetworkEdits:
                     return
                 failed = result.get("failed") or []
                 node_altas = result.get("node_altas") or []
+                if not (creates or edits or node_moves or facility_moves
+                        or deletes or node_altas):
+                    # Todo el buffer fue rechazado: no hay nada que journalizar
+                    # NI que confirmar. Confirmar escribiría a ciegas los
+                    # cambios rechazados en la tabla SIN journal.
+                    self._network_edits_running = False
+                    self.iface.messageBar().pushWarning(
+                        "QGIS2MATSim",
+                        f"«{layer.name()}» no tenía cambios registrables: "
+                        "NADA quedó registrado y la capa sigue sin confirmar. "
+                        "Rechazos: " + format_rejections(
+                            create_rejected + edit_rejected + delete_rejected
+                            + move_rejected))
+                    return
                 if failed:
                     detail = "; ".join(failed[:5])
                     if len(failed) > 5:
@@ -541,7 +692,7 @@ class NetworkEdits:
                             sibling_committed = sibling.commitChanges()
                 finally:
                     set_journal_commit(False)
-                if committed and node_moves:
+                if committed and (node_moves or facility_moves):
                     # El UPDATE de mk_nodes por id no refresca el cache de la
                     # capa (solo la tabla): recargar deja x/y/geometría a la vista.
                     # Contrato de composición: `_reload_network_layers` lo aporta
@@ -571,7 +722,8 @@ class NetworkEdits:
                     self.iface.messageBar().pushWarning(
                         "QGIS2MATSim",
                         f"Registradas {len(creates) + len(node_altas)} alta(s), "
-                        f"{len(edits)} cambio(s) y {len(node_moves)} movimiento(s) "
+                        f"{len(edits)} cambio(s) y "
+                        f"{len(node_moves) + len(facility_moves)} movimiento(s) "
                         "en el journal del GPKG, pero "
                         "QGIS no pudo confirmar " + " y ".join(problems)
                         + ": las tablas mk_* quedaron desincronizadas. Confirma "
@@ -581,12 +733,17 @@ class NetworkEdits:
                          f"«{sibling.name()}», capa hermana confirmada)"
                          if node_altas else "")
                 message = (f"Registradas {len(creates)} alta(s), {len(edits)} "
-                           f"cambio(s), {len(node_moves)} movimiento(s) y "
-                           f"{len(deletes)} baja(s){extra} en el "
-                           "journal: el export los aplicará y la capa quedó "
-                           "confirmada.")
+                           f"cambio(s), {len(node_moves) + len(facility_moves)} "
+                           f"movimiento(s) y {len(deletes)} baja(s){extra} en "
+                           "el journal: el export los aplicará y la capa "
+                           "quedó confirmada.")
                 detail = format_rejections(create_rejected + edit_rejected
                                            + delete_rejected + move_rejected)
+                if table == "mk_facilities" and deletes:
+                    detail = "; ".join(filter(None, [
+                        detail,
+                        *_facility_reference_notes(
+                            layer_gpkg_path(layer.source()), deletes)]))
                 if node_altas and sibling is not None:
                     # M1: el commit de la hermana confirma TODO su buffer, pero
                     # solo las ALTAS viajan al journal — el resto queda solo en
@@ -700,6 +857,9 @@ class NetworkEdits:
                     return
                 sc.sync_links_table()
                 sc.sync_nodes_table()
+                # las facilities del journal (F5.2 Camino 2) también mutan
+                # el árbol con undo/redo: la tabla se reescribe entera.
+                sc.sync_facilities_table()
                 sc.conn.commit()
             finally:
                 sc.close()
@@ -707,10 +867,11 @@ class NetworkEdits:
             layer.triggerRepaint()
             from .session_layers import _sibling_session_layer
 
-            nodes = _sibling_session_layer(layer, "mk_nodes")
-            if nodes is not None:
-                nodes.reload()
-                nodes.triggerRepaint()
+            for sibling_table in ("mk_nodes", "mk_facilities"):
+                sibling = _sibling_session_layer(layer, sibling_table)
+                if sibling is not None:
+                    sibling.reload()
+                    sibling.triggerRepaint()
             message = (f"Deshechas {format_undo_result(result)} del journal: "
                        "el export ya no las aplicará."
                        if undo else

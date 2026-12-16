@@ -10,12 +10,46 @@ allí. Sin qgis/PyQt.
 from __future__ import annotations
 
 from . import storage
-from .io.readers import _coord, network_rows
+from .io.readers import _coord, network_rows, facilities_rows
 from .model import TypedDoc, parse_epsg
 
 
 class JournalTablesMixin:
-    """Reescritura de ``mk_links``/``mk_nodes`` desde la red cargada."""
+    """Reescritura de ``mk_links``/``mk_nodes``/``mk_facilities`` desde el árbol."""
+
+    def sync_facilities_table(self) -> int:
+        """Reescribe ``mk_facilities`` (y ``mk_facility_links``) desde el doc.
+
+        Espejo de `sync_links_table` para facilities: undo/redo y bajas/altas
+        de facilities mutan el árbol sin pasar por el buffer de QGIS, así que
+        la tabla solo llega al estado vivo reescribiéndola entera (DELETE +
+        un insert, misma decisión de Hito 2.2). ``mk_facility_links`` se
+        reconstruye de las facilities vivas: una baja desaparece también de
+        ahí; un alta sin ``linkId`` no deja fila. Geometría POINT con el CRS
+        confirmado de la sesión. No hace commit (el caller decide). Devuelve
+        el número de facilities reescritas.
+        """
+        fac = self.docs.get("facilities")
+        if self.conn is None or not (isinstance(fac, TypedDoc)
+                                     and fac.format == "facilities"):
+            return 0
+        srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
+        self.conn.execute("DELETE FROM mk_facilities")
+        self.conn.execute("DELETE FROM mk_facility_links")
+        rows: list[dict] = []
+        geoms: list[bytes | None] = []
+        for kind, row in facilities_rows(fac):
+            if kind == "facility":
+                rows.append({key: row[key] for key in
+                             ("id", "x", "y", "attrs_json")})
+                geoms.append(storage.point_blob(row["x"], row["y"], srs_id)
+                             if srs_id else None)
+            else:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO mk_facility_links"
+                    "(facility_id, link_id) VALUES (?,?)",
+                    (row["facility_id"], row["link_id"]))
+        return storage.insert_features(self.conn, "mk_facilities", rows, geoms)
 
     def sync_links_table(self) -> int:
         """Reescribe ``mk_links`` del GPKG de sesión desde la red cargada.

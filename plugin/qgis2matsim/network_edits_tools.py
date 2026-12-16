@@ -250,7 +250,7 @@ class NetworkEditsTools:
         from .layers import _sibling_session_layer
 
         targets = [layer]
-        for table in ("mk_links", "mk_nodes"):
+        for table in ("mk_links", "mk_nodes", "mk_facilities"):
             sibling = _sibling_session_layer(layer, table)
             if sibling is not None and sibling is not layer:
                 targets.append(sibling)

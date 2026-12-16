@@ -298,7 +298,7 @@ def _session_autofill(layer, fid):
         geometry = feature.geometry()
         if geometry is None or geometry.isEmpty():
             return
-        if table == "mk_nodes":
+        if table in ("mk_nodes", "mk_facilities"):
             point = geometry.constGet()
             if not hasattr(point, "x"):
                 return
@@ -409,6 +409,12 @@ def _session_commit_guard(layer):
                 fields = layer.fields()
                 editable = {fields.indexOf(name)
                             for name in EDITABLE_LINK_ATTRS}
+            elif table == "mk_facilities":
+                # CUALQUIER cambio de facility (x/y = movimiento, attrs_json
+                # = atributos) viaja al XML: el guardado directo sin journal
+                # desincroniza la tabla del árbol, igual que en links.
+                fields = layer.fields()
+                editable = set(range(fields.count()))
             committed = _committed_features_by_fid(
                 layer, [fid for fid in changed if fid >= 0])
             for fid, changes in changed.items():

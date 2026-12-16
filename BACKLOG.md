@@ -46,7 +46,10 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   validación DTD real de MATSim estos fixtures fallarían.
   (`docs/auditoria-f1.md`)
 - **Asignación estática (F4.4)**: módulo rápido de flujos sin lanzar la
-  simulación completa; sigue pendiente. (`docs/notas-f4.md`)
+  simulación completa; sigue pendiente. NOTA (2026-12-16, usuario): evaluar
+  integrar **aequilibrae** (asignación estática probada, Python) en vez de
+  generar un algoritmo propio; queda como decisión de diseño a futuro.
+  (`docs/notas-f4.md`)
 
 ## Calibración (F4)
 

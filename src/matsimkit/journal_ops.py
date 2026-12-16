@@ -185,6 +185,9 @@ class JournalOpsMixin:
                 "register_network_edits requiere una sesión con GPKG "
                 "(Scenario.edit_session).")
         table = plan.get("table") or "mk_links"
+        if table == "mk_facilities":
+            return self._register_facility_edits(plan, progress=progress,
+                                                 is_cancelled=is_cancelled)
         creates = list(plan.get("creates") or [])
         edits = list(plan.get("edits") or [])
         node_moves = list(plan.get("node_moves") or [])
@@ -383,6 +386,151 @@ class JournalOpsMixin:
                 self.rollback_journal_since(pre_max)
             raise
 
+    def _register_facility_edits(self, plan: dict, progress=None,
+                                 is_cancelled=None) -> dict:
+        """Rama facilities de `register_network_edits` (F5.2, Camino 2).
+
+        MISMO contrato que la rama de red: transacción propia si no había una
+        abierta, un solo commit, ``rollback_journal_since`` ante fallo o
+        cancelación. Orden: altas (``add_facility``), ediciones de atributo
+        (`edit_attrs_bulk` sobre ``facilities``), movimientos de punto
+        (`move_facility` + UPDATE de la tabla) y bajas (`delete_facility`).
+
+        ``plan``: ``table='mk_facilities'``, ``creates`` (``{"facility_id",
+        "attrs"}`` con ``attrs`` de columnas mk_facilities), ``edits``
+        (``{"facility_id", "attr", "value"}``), ``facility_moves``
+        (``{"fid", "facility_id", "x", "y"}``) y ``deletes``
+        (``{"facility_id"}``). Devuelve ``{"failed": [...], "node_altas": [],
+        "processed": n}`` (``node_altas`` vacío: las facilities no tienen
+        hermana dibujada).
+        """
+        creates = list(plan.get("creates") or [])
+        edits = list(plan.get("edits") or [])
+        moves = list(plan.get("facility_moves") or [])
+        deletes = list(plan.get("deletes") or [])
+        processed = 0
+
+        def _check_cancelled():
+            if is_cancelled is not None and is_cancelled():
+                raise storage.OperationCancelled(processed)
+
+        def _advance():
+            nonlocal processed
+            processed += 1
+            if progress is not None:
+                progress(processed)
+
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN")
+        pre_max = self.conn.execute(
+            "SELECT COALESCE(MAX(gid), 0) FROM mk_journal").fetchone()[0]
+        fac_doc = self.docs.get("facilities")
+        known: set[str] = ({entity.id for entity in fac_doc.facilities}
+                           if isinstance(fac_doc, TypedDoc)
+                           and fac_doc.format == "facilities" else set())
+        failed: list[str] = []
+        try:
+            for entry in creates:
+                _check_cancelled()
+                eid = entry["facility_id"]
+                attrs = entry["attrs"]
+                if eid in known:
+                    failed.append(f"{eid}: id de facility duplicado")
+                elif not self.add_facility(eid, attrs):
+                    failed.append(
+                        f"{eid}: las facilities no aceptaron el alta "
+                        "(faltan coordenadas x/y válidas o el id está "
+                        "duplicado)")
+                    known.add(eid)  # evita duplicar el motivo de otra fila
+                else:
+                    known.add(eid)
+                _advance()
+            edits_base = processed
+
+            def _edits_progress(within):
+                if progress is not None:
+                    progress(edits_base + within)
+
+            try:
+                missing = self.edit_attrs_bulk(
+                    "facilities",
+                    [(e["facility_id"], e["attr"], e["value"]) for e in edits],
+                    progress=_edits_progress, is_cancelled=is_cancelled)
+            except storage.OperationCancelled as exc:
+                raise storage.OperationCancelled(
+                    edits_base + exc.processed) from exc
+            processed = edits_base + len(edits)
+            for facility_id in missing:
+                failed.append(
+                    f"{facility_id}: la facility no existe en el escenario")
+            move_srs = (parse_epsg(self.meta.crs)
+                        if self.meta.crs_confirmed else None)
+            for move in moves:
+                _check_cancelled()
+                if not move["facility_id"]:
+                    failed.append(
+                        f"fid {move['fid']}: la facility movida no tiene id "
+                        "confirmado en la tabla")
+                    _advance()
+                    continue
+                try:
+                    applied_move = self.move_facility(
+                        move["facility_id"], move["x"], move["y"])
+                except ValueError as exc:
+                    failed.append(f"{move['facility_id']}: {exc}")
+                    _advance()
+                    continue
+                if not applied_move:
+                    failed.append(f"{move['facility_id']}: la facility no "
+                                  "existe en el escenario para mover")
+                    _advance()
+                    continue
+                # UPDATE dirigido (NO sync_facilities_table: reescribiría la
+                # tabla completa chocando con las altas aún en el buffer).
+                if move_srs:
+                    self.conn.execute(
+                        "UPDATE mk_facilities SET x=?, y=?, geom=? WHERE id=?",
+                        (float(move["x"]), float(move["y"]),
+                         storage.point_blob(
+                             float(move["x"]), float(move["y"]), move_srs),
+                         move["facility_id"]))
+                else:
+                    self.conn.execute(
+                        "UPDATE mk_facilities SET x=?, y=? WHERE id=?",
+                        (float(move["x"]), float(move["y"]),
+                         move["facility_id"]))
+                _advance()
+            for entry in deletes:
+                _check_cancelled()
+                if not self.delete_facility(entry["facility_id"]):
+                    failed.append(f"{entry['facility_id']}: la facility no "
+                                  "existe en el escenario para borrar")
+                _advance()
+            if failed:
+                if owns_tx:
+                    self.conn.rollback()
+                    self.rollback_journal_since(pre_max)
+                    return {"failed": failed, "node_altas": [],
+                            "processed": processed}
+                raise RuntimeError(
+                    "el registro falló con la transacción del llamante "
+                    "abierta (reviértela vos): " + "; ".join(failed[:5]))
+            if owns_tx:
+                self.conn.commit()
+            return {"failed": [], "node_altas": [], "processed": processed}
+        except storage.OperationCancelled as exc:
+            if owns_tx:
+                self.conn.rollback()
+                self.rollback_journal_since(pre_max)
+                raise storage.OperationCancelled(exc.processed) from exc
+            raise
+        except BaseException:
+            if owns_tx:
+                self.conn.rollback()
+                self.rollback_journal_since(pre_max)
+            raise
+
     def _edit_config(self, doc, module_id: str, attr: str, value: str,
                      group_id: str) -> bool:
         """config: `param:<name>` journaliza el <param> afectado (no el <module>)."""
@@ -488,6 +636,146 @@ class JournalOpsMixin:
                 storage.journal_append(self.conn, group_id, etype, entity_id,
                                        None, dict(xml_attrs))
                 storage.set_meta(self.conn, f"file:{doc.info.name}:edited", "1")
+        return True
+
+    # ------------------------------------------------ facilities (F5.2)
+
+    def _facilities_doc(self):
+        """FacilitiesDoc cargado, o ``None`` (el formato no está en la sesión)."""
+        doc = self.docs.get("facilities")
+        return doc if (isinstance(doc, TypedDoc)
+                       and doc.format == "facilities") else None
+
+    def _facility_container(self, doc):
+        """Contenedor de los ``<facility>`` (la raíz ``<facilities>``)."""
+        return doc.root if doc.root.tag == "facilities" \
+            else doc.root.find("facilities")
+
+    def _facility_by_id(self, doc, entity_id: str):
+        for entity in doc.facilities:
+            if entity.id == entity_id:
+                return entity
+        return None
+
+    def add_facility(self, entity_id: str, attrs: dict,
+                     group_id: str = "edit") -> bool:
+        """Alta de una ``<facility>`` vía journal (F5.2, Camino 2).
+
+        ``attrs`` usa los NOMBRES de columna de ``mk_facilities``: ``x``/``y``
+        obligatorios y parseables (``id`` va en ``entity_id``); cualquier otra
+        clave pasa como atributo XML tal cual (``linkId``, ``desc``…), sin la
+        columna de proyección ``attrs_json``. Rechaza (``False``, sin escribir
+        nada) un id duplicado o coordenadas ausentes/inválidas. La facility
+        nueva va al FINAL del contenedor sin ``<activity>`` hijos: el export
+        incluye el ``<facility>`` solo.
+
+        Nota de alcance: una facility sin ``<activity>`` es válida como
+        ubicación de referencia, pero MATSim la usa para la demanda solo con
+        actividades; las actividades viven en la población, no acá.
+        """
+        doc = self._facilities_doc()
+        if doc is None:
+            return False
+        container = self._facility_container(doc)
+        if container is None:
+            return False
+        if entity_id in {entity.id for entity in doc.facilities}:
+            return False
+        x, y = attrs.get("x"), attrs.get("y")
+        if x is None or y is None or not (_float_ok(x) and _float_ok(y)):
+            return False
+        xml_attrs: dict[str, str] = {"id": str(entity_id)}
+        for column, value in attrs.items():
+            if column == "id" or column == "attrs_json" or value is None:
+                continue
+            xml_attrs[_CREATE_ATTR_MAP.get(column, column)] = str(value)
+        node = _append_entity(container, "facility", xml_attrs)
+        doc.facilities.append(Entity(node, str(entity_id)))
+        doc.info.edited = True
+        if self.conn is not None:
+            with storage.transactional(self.conn):
+                storage.journal_append(self.conn, group_id, "facility",
+                                       str(entity_id), None, dict(xml_attrs))
+                storage.set_meta(self.conn,
+                                 f"file:{doc.info.name}:edited", "1")
+        return True
+
+    def delete_facility(self, entity_id: str, group_id: str = "edit") -> bool:
+        """Baja de una ``<facility>`` PREEXISTENTE vía journal (F5.2).
+
+        Journaliza el borrado (``before=attrs actuales``, ``after=None``) y
+        quita la entidad del árbol vivo en la MISMA transacción; conserva
+        POSICIÓN y orden de atributos vía ``_removed_entities`` (incluidos los
+        hijos ``<activity>``, que el undo restaura byte-idénticos). Devuelve
+        ``False`` si la facilities no está cargada o el id no existe.
+
+        El CORE no chequea referencias (actividades de la población,
+        ``mk_facility_links``): el replay del export las tolera (una actividad
+        con ``facility_id`` huérfano sigue llevando su link/x/y); el PLUGIN
+        avisa el conteo de referencias antes de confirmar la baja.
+        """
+        doc = self._facilities_doc()
+        if doc is None:
+            return False
+        entity = self._facility_by_id(doc, entity_id)
+        if entity is None:
+            return False
+        before = dict(entity.node.attrs)
+        with storage.transactional(self.conn) if self.conn else _null_ctx():
+            if self.conn is not None:
+                storage.journal_append(self.conn, group_id, "facility",
+                                       entity.id, before, None)
+                storage.set_meta(self.conn,
+                                 f"file:{doc.info.name}:edited", "1")
+            reason = self._replay_delete("facility", entity.id)
+        if reason is not None:  # imposible tras comprobar que existe
+            raise RuntimeError(
+                f"no se pudo borrar la facility '{entity_id}': {reason}")
+        return True
+
+    def move_facility(self, entity_id: str, new_x, new_y,
+                      group_id: str = "edit") -> bool:
+        """Mueve una ``<facility>``: solo cambia ``x``/``y`` (F5.2).
+
+        El ``linkId`` referenciado se CONSERVA (decisión 2026-12-11 del
+        BACKLOG): mover el punto no reasocia la facility a otro link. Journaliza
+        UNA entrada ``facility`` con before/after exactos (undo byte-idéntico,
+        R0). Devuelve ``False`` si no existe; ``ValueError`` (sin escribir nada)
+        si las coordenadas no son finitas o la facility no declara ``x``/``y``.
+        """
+        doc = self._facilities_doc()
+        if doc is None:
+            return False
+        entity = self._facility_by_id(doc, entity_id)
+        if entity is None:
+            return False
+        x_value = self._split_number(new_x, "la coordenada x")
+        y_value = self._split_number(new_y, "la coordenada y")
+        x_text = _numeric_text(new_x, x_value)
+        y_text = _numeric_text(new_y, y_value)
+        before = dict(entity.node.attrs)
+        if "x" not in before or "y" not in before:
+            raise ValueError(
+                f"la facility '{entity_id}' no declara x/y: moverla añadiría "
+                "atributos que el undo no podría retirar (R0).")
+        after = dict(before)
+        after["x"] = x_text
+        after["y"] = y_text
+        if after == before:
+            return True  # no-op: sin diff ni entrada
+        with storage.transactional(self.conn) if self.conn else _null_ctx():
+            reason = self._replay_entry(
+                {"entity_type": "facility", "entity_id": entity.id,
+                 "before": before, "after": after})
+            if reason is not None:
+                raise RuntimeError(
+                    f"no se pudo mover la facility '{entity_id}': {reason}")
+            if self.conn is not None:
+                storage.journal_append(self.conn, group_id, "facility",
+                                       entity.id, before, after)
+                storage.set_meta(self.conn,
+                                 f"file:{doc.info.name}:edited", "1")
+        doc.info.edited = True
         return True
 
     # ------------------------------------------------- bajas y cortes (F5.4)

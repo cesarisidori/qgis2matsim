@@ -38,6 +38,7 @@ NODE_DEFAULTS: dict[str, str] = {"x": "$x", "y": "$y"}
 MANDATORY_FIELDS: dict[str, tuple[str, ...]] = {
     "mk_nodes": ("id",),
     "mk_links": ("id", "from_id", "to_id"),
+    "mk_facilities": ("id",),
 }
 
 def parse_numeric_id(value) -> int | None:
@@ -67,6 +68,8 @@ def table_of(values: dict) -> str:
     """
     if "from_id" in values or "to_id" in values:
         return "mk_links"
+    # mk_nodes/mk_facilities/mk_stops comparten los mismos obligatorios ("id"):
+    # el default alcanza.
     return "mk_nodes"
 
 
@@ -127,14 +130,16 @@ LINK_CREATE_COLUMNS = ("from_id", "to_id", "length", "freespeed",
 NODE_CREATE_COLUMNS = ("x", "y")
 
 #: Columnas de altas que DEBEN parsear a número cuando vienen (vacío = ausente
-#: en el link, obligatorio en el nodo).
+#: en el link, obligatorio en el nodo/facility).
 _LINK_CREATE_NUMERIC = ("length", "freespeed", "capacity", "permlanes")
 _NODE_CREATE_NUMERIC = ("x", "y")
+_FACILITY_CREATE_COLUMNS = ("x", "y")
+_FACILITY_CREATE_NUMERIC = ("x", "y")
 
 
 def session_table(source: str) -> str | None:
-    """Tabla de sesión de una capa OGR (mk_links/mk_nodes) desde su URI, o ``None``."""
-    for table in ("mk_links", "mk_nodes"):
+    """Tabla de sesión de una capa OGR desde su URI, o ``None``."""
+    for table in ("mk_links", "mk_nodes", "mk_facilities"):
         if f"layername={table}" in (source or ""):
             return table
     return None
@@ -170,11 +175,11 @@ def _create_rows(added: dict, ids: dict, id_key: str, columns: tuple[str, ...],
                 continue
             if field in numeric:
                 if not text:
-                    if kind == "node":
-                        row_rejects.append({"fid": fid, "field": field,
-                                            "reason": f"alta sin {field}: un "
-                                                      "nodo necesita "
-                                                      "coordenadas"})
+                    if kind in ("node", "facility"):
+                        row_rejects.append(
+                            {"fid": fid, "field": field,
+                             "reason": f"alta sin {field}: una {kind} "
+                                       "necesita coordenadas"})
                     continue
                 try:
                     float(text)
@@ -230,6 +235,21 @@ def node_create_rows(added: dict, node_ids: dict) -> tuple[list[dict], list[dict
     """
     return _create_rows(added, node_ids, "node_id", NODE_CREATE_COLUMNS,
                         _NODE_CREATE_NUMERIC, "node")
+def facility_create_rows(added: dict, facility_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Features AÑADIDOS a «MATSim facilities» → altas del journal (F5.2).
+
+    Args:
+        added: ``{fid: {campo: valor_qgis}}`` del buffer de edición.
+        facility_ids: ``{fid: id}`` (campo ``id`` del feature del buffer).
+
+    Returns:
+        ``(entradas, rechazos)``: entradas ``{"fid", "facility_id", "attrs"}``
+        (attrs = ``x``/``y``, texto XML) listas para `Scenario.add_facility`;
+        rechazos ``{"fid", "field", "reason"}``, nunca descartados en silencio.
+    """
+    return _create_rows(added, facility_ids, "facility_id",
+                        _FACILITY_CREATE_COLUMNS, _FACILITY_CREATE_NUMERIC,
+                        "facility")
 
 
 def link_edit_rows(changed: dict, link_ids: dict) -> tuple[list[dict], list[dict]]:
@@ -300,6 +320,26 @@ def link_delete_rows(deleted_ids: dict) -> tuple[list[dict], list[dict]]:
                              "reason": "no se pudo leer el id del link borrado"})
             continue
         entries.append({"fid": fid, "link_id": str(link_id)})
+    return entries, rejected
+
+
+def facility_delete_rows(deleted_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Bajas del buffer de QGIS → entradas del journal (facilities, F5.2).
+
+    Returns:
+        ``(entradas, rechazos)``: entradas ``{"fid", "facility_id"}`` listas
+        para `Scenario.delete_facility`; rechazos ``{"fid", "field",
+        "reason"}``.
+    """
+    entries: list[dict] = []
+    rejected: list[dict] = []
+    for fid, facility_id in deleted_ids.items():
+        if facility_id is None:
+            rejected.append({"fid": fid, "field": "id",
+                             "reason": "no se pudo leer el id de la "
+                                       "facility borrada"})
+            continue
+        entries.append({"fid": fid, "facility_id": str(facility_id)})
     return entries, rejected
 
 

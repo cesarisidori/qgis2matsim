@@ -86,7 +86,9 @@ def test_edit_session_solo_parsea_el_network(tmp_path, fx):
     gpkg = _gpkg(tmp_path, fx)
     sc = Scenario.edit_session(gpkg)
     try:
-        assert list(sc.docs) == ["network"]
+        # network SIEMPRE; facilities para el journal de facilities (F5.2
+        # Camino 2). population/transit/config siguen sin parsear.
+        assert list(sc.docs) == ["network", "facilities"]
         assert sc.gpkg_path == gpkg
         assert sc.conn is not None
     finally:

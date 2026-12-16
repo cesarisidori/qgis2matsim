@@ -277,6 +277,24 @@ class Scenario(_ScenarioGpkgMixin, JournalMixin):
                     raise ValueError(
                         f"no se pudo parsear la red '{path}': {exc}") from exc
                 sc.docs[doc.format] = doc
+            # Facilities: necesarias para el journal de facilities (F5.2
+            # Camino 2). Un parseo que falla NO mata la sesión de red: las
+            # operaciones de facilities devolverán "no cargadas" y el export
+            # seguirá aplicando su journal con la carga completa.
+            fac_paths = []
+            for (key,) in conn.execute(
+                    "SELECT key FROM mk_scenario_meta"
+                    " WHERE key LIKE '%:format' AND value = 'facilities'"
+                ).fetchall():
+                path = storage.get_meta(conn, f"{key[:-7]}:path")
+                if path and os.path.exists(path):
+                    fac_paths.append(path)
+            for path in fac_paths:
+                try:
+                    doc = load_file(path, meta)
+                except Exception:  # noqa: BLE001 - la red manda; facilities sin doc
+                    continue
+                sc.docs[doc.format] = doc
         except sqlite3.Error as exc:
             conn.close()
             raise ValueError(
