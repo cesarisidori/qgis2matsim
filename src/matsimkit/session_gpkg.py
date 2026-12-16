@@ -199,15 +199,25 @@ class _ScenarioGpkgMixin:
         fac = self.docs.get("facilities")
         if isinstance(fac, TypedDoc) and fac.format == "facilities":
             srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
+            # link_id del <facility> va como columna real de mk_facilities:
+            # es el campo editable en la capa («linkId» referenciado).
+            fac_links: dict[str, str] = {}
             for kind, row in facilities_rows(fac):
-                if kind == "facility":
-                    geom = storage.point_blob(row["x"], row["y"], srs_id) if srs_id else None
-                    storage.insert_feature(conn, "mk_facilities", row["id"],
-                                           {k: row[k] for k in
-                                            ("id", "x", "y", "attrs_json")}, geom)
-                else:
+                if kind == "facility_link":
+                    fac_links[row["facility_id"]] = row["link_id"]
+            for kind, row in facilities_rows(fac):
+                if kind != "facility":
+                    continue
+                geom = storage.point_blob(row["x"], row["y"], srs_id) if srs_id else None
+                facility_row = {k: row[k] for k in
+                                ("id", "x", "y", "attrs_json")}
+                facility_row["link_id"] = fac_links.get(row["id"], "")
+                storage.insert_feature(conn, "mk_facilities", row["id"],
+                                       facility_row, geom)
+                link_id = fac_links.get(row["id"])
+                if link_id:
                     conn.execute("INSERT OR IGNORE INTO mk_facility_links(facility_id, link_id) VALUES (?,?)",
-                                 (row["facility_id"], row["link_id"]))
+                                 (row["id"], link_id))
         ts = self.docs.get("transitSchedule")
         if isinstance(ts, TypedDoc) and ts.format == "transitSchedule":
             srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None

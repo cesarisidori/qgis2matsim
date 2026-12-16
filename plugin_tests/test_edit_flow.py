@@ -542,8 +542,40 @@ def test_registrar_facilities_rechaza_edicion_de_attrs_json(tmp_path):
         assert iface.bar.critical == [], iface.bar.critical
         text = " ".join(iface.bar.warning + iface.bar.success)
         assert "attrs_json" in text
-        assert "no viaja por «Registrar" in text
+        assert "NADA quedó registrado" in text
         assert layer.isEditable()  # sin confirmar
+    finally:
+        if layer.isEditable():
+            layer.rollBack()
+
+
+def test_registrar_facilities_cambia_link_id(tmp_path):
+    """El ``linkId`` referenciado es editable en la tabla: edit_attr sobre
+    el doc facilities journaliza el cambio y el export lo aplica."""
+    from qgis2matsim.mainPlugin import MatsimPlugin
+
+    gpkg = _session_gpkg(tmp_path)
+    layer = _facilities_layer(gpkg)
+    iface = _Iface(layer)
+    plugin = MatsimPlugin(iface)
+    plugin._submit_task = _run_task_inline
+    try:
+        assert layer.startEditing()
+        fid = next(f.id() for f in layer.getFeatures() if f["id"] == "f1")
+        layer.changeAttributeValue(
+            fid, layer.fields().indexOf("link_id"), "l2")
+        plugin._register_network_edits()
+        assert iface.bar.critical == [], iface.bar.critical
+        assert not layer.isEditable()
+        rows = {f["id"]: f["link_id"] for f in layer.getFeatures()}
+        assert rows["f1"] == "l2"
+        from matsimkit.cli import main as _cli_main
+
+        out = tmp_path / "out"
+        assert _cli_main(["export", "--gpkg", gpkg,
+                          "--out-dir", str(out)]) == 0
+        facilities = (out / "facilities.xml").read_text(encoding="utf-8")
+        assert 'id="f1" x="100.0" y="200.5" linkId="l2"' in facilities
     finally:
         if layer.isEditable():
             layer.rollBack()

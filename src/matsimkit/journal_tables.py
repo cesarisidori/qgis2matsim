@@ -36,19 +36,27 @@ class JournalTablesMixin:
         srs_id = parse_epsg(self.meta.crs) if self.meta.crs_confirmed else None
         self.conn.execute("DELETE FROM mk_facilities")
         self.conn.execute("DELETE FROM mk_facility_links")
+        links: dict[str, str] = {}
+        for kind, row in facilities_rows(fac):
+            if kind == "facility_link":
+                links[row["facility_id"]] = row["link_id"]
         rows: list[dict] = []
         geoms: list[bytes | None] = []
         for kind, row in facilities_rows(fac):
-            if kind == "facility":
-                rows.append({key: row[key] for key in
-                             ("id", "x", "y", "attrs_json")})
-                geoms.append(storage.point_blob(row["x"], row["y"], srs_id)
-                             if srs_id else None)
-            else:
+            if kind != "facility":
+                continue
+            facility_row = {key: row[key] for key in
+                            ("id", "x", "y", "attrs_json")}
+            facility_row["link_id"] = links.get(row["id"], "")
+            rows.append(facility_row)
+            geoms.append(storage.point_blob(row["x"], row["y"], srs_id)
+                         if srs_id else None)
+            link_id = links.get(row["id"])
+            if link_id:
                 self.conn.execute(
                     "INSERT OR IGNORE INTO mk_facility_links"
                     "(facility_id, link_id) VALUES (?,?)",
-                    (row["facility_id"], row["link_id"]))
+                    (row["id"], link_id))
         return storage.insert_features(self.conn, "mk_facilities", rows, geoms)
 
     def sync_links_table(self) -> int:

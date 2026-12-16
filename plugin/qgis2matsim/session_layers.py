@@ -306,6 +306,23 @@ def _session_autofill(layer, fid):
                 index = fields.indexOf(name)
                 if index >= 0 and _blank(feature[name]):
                     layer.changeAttributeValue(fid, index, value)
+            if table == "mk_facilities":
+                # link_id del link más cercano (radio _STOP_SNAP_METERS,
+                # mismo criterio que el linkRefId de los stops): una facility
+                # dibujada sobre una calle queda asociada a ella; sin link
+                # dentro del radio queda a mano (el export la deja sin
+                # linkReference).
+                links = _sibling_session_layer(layer, "mk_links")
+                if links is not None:
+                    from qgis.core import QgsPointXY
+
+                    link_id = _nearest_link_id(
+                        links, QgsPointXY(point.x(), point.y()),
+                        _meter_tolerance(layer) * _STOP_SNAP_METERS)
+                    index = fields.indexOf("link_id")
+                    if link_id is not None and index >= 0 \
+                            and _blank(feature["link_id"]):
+                        layer.changeAttributeValue(fid, index, link_id)
             return
         if table == "mk_stops":
             # F5.3: el stop se crea dibujando un punto; x/y salen de la
@@ -642,6 +659,17 @@ def add_gpkg_layers(gpkg_path, layer_names):
         ``(cargadas, ausentes)``: nombres agregados o refrescados y nombres que
         el proveedor OGR no pudo abrir.
     """
+    # migración de columnas nuevas (mk_facilities.link_id, F5.2) ANTES de
+    # abrir las capas: un GPKG de una versión anterior ya ve ``link_id`` al
+    # refrescar. sqlite3 concurrente con OGR es seguro para ALTER breve.
+    try:
+        from matsimkit.storage import ensure_columns
+
+        import sqlite3 as _sqlite3
+
+        ensure_columns(_sqlite3.connect(gpkg_path))
+    except Exception:  # noqa: BLE001 - sin migración, edit_session la aplica igual
+        pass
     project = QgsProject.instance()
     existing = {layer.source(): layer for layer in project.mapLayers().values()}
     loaded, missing = [], []

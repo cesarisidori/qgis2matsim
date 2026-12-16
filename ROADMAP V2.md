@@ -2,6 +2,14 @@
 
 Este documento registra ideas, mejoras de UX y funcionalidades avanzadas inspiradas en herramientas como MobilityStudio, 02Route 3D y 02TODLab, para ser implementadas una vez que el núcleo (Fases 1-4) esté 100% validado.
 
+## 🤖 0. Asistente IA dentro del plugin (idea, 2026-12-16, usuario)
+- [ ] **Chat para operar el plugin vía IA**: un panel de chat que ejecute las
+  acciones (importar, editar, calibrar, simular) a partir de instrucciones en
+  lenguaje natural. Requiere pensar el modelo de herramientas expuestas
+  (las acciones del plugin como funciones invocables) y el backend (local
+  vs. API). Queda como línea de exploración futura; nada de la publicación
+  depende de esto.
+
 ## 🏗️ 1. Integración con Eqasim (Generación de Modelos)
 - [ ] **Generador de Escenario Base**: Un botón en QGIS que ejecute el pipeline de Eqasim (Python) para generar `network.xml`, `population.xml` y `facilities.xml` a partir de datos de censo, matrices OD y uso de suelo.
 

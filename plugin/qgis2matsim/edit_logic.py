@@ -133,8 +133,12 @@ NODE_CREATE_COLUMNS = ("x", "y")
 #: en el link, obligatorio en el nodo/facility).
 _LINK_CREATE_NUMERIC = ("length", "freespeed", "capacity", "permlanes")
 _NODE_CREATE_NUMERIC = ("x", "y")
-_FACILITY_CREATE_COLUMNS = ("x", "y")
+_FACILITY_CREATE_COLUMNS = ("x", "y", "link_id")
 _FACILITY_CREATE_NUMERIC = ("x", "y")
+
+#: Único campo EDITABLE de una facility existente por ahora: el link
+#: referenciado (la columna ``link_id`` viaja al XML como ``linkId``).
+EDITABLE_FACILITY_ATTRS = ("link_id",)
 
 
 def session_table(source: str) -> str | None:
@@ -250,6 +254,49 @@ def facility_create_rows(added: dict, facility_ids: dict) -> tuple[list[dict], l
     return _create_rows(added, facility_ids, "facility_id",
                         _FACILITY_CREATE_COLUMNS, _FACILITY_CREATE_NUMERIC,
                         "facility")
+
+
+def facility_edit_rows(changed: dict, facility_ids: dict) -> tuple[list[dict], list[dict]]:
+    """Cambios del buffer de facilities → entradas del journal (F5.2).
+
+    Por ahora solo el ``link_id`` (el ``linkId`` referenciado del XML) es
+    editable en una facility existente; los demás campos se rechazan con
+    motivo (los x/y viajan como MOVIMIENTO, no acá).
+
+    Args:
+        changed: ``{fid: {campo: valor_qgis}}`` del buffer de edición.
+        facility_ids: ``{fid: facility_id}`` confirmado del provider.
+
+    Returns:
+        ``(entradas, rechazos)``: entradas ``{"fid", "facility_id", "attr",
+        "value"}`` listas para `Scenario.edit_attr("facilities", ...)`.
+    """
+    entries: list[dict] = []
+    rejected: list[dict] = []
+    for fid, attrs in changed.items():
+        facility_id = facility_ids.get(fid)
+        for field, value in attrs.items():
+            if field in ("x", "y"):
+                # los movimientos los maneja el caller (no son ediciones)
+                continue
+            if field == "link_id":
+                if facility_id is None:
+                    rejected.append({"fid": fid, "field": field,
+                                     "reason": "no se pudo leer el id de la "
+                                               "facility"})
+                    continue
+                entries.append({"fid": fid, "facility_id": str(facility_id),
+                                "attr": "linkId", "value": attr_text(value)})
+                continue
+            if field in _PROJECTION_FIELDS:
+                reason = "campo de proyección de la capa, no del escenario"
+            else:
+                reason = ("los x/y de una facility viajan como MOVIMIENTO, "
+                          "no como edición"
+                          if field in ("x", "y")
+                          else f"campo no editable por ahora: {field!r}")
+            rejected.append({"fid": fid, "field": field, "reason": reason})
+    return entries, rejected
 
 
 def link_edit_rows(changed: dict, link_ids: dict) -> tuple[list[dict], list[dict]]:

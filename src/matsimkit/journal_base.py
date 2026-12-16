@@ -22,7 +22,7 @@ _JOURNAL_FORMATS = {
 
 
 #: Columnas mk_* de altas cuyo atributo XML cambia de nombre.
-_CREATE_ATTR_MAP = {"from_id": "from", "to_id": "to"}
+_CREATE_ATTR_MAP = {"from_id": "from", "to_id": "to", "link_id": "linkId"}
 
 
 def _existing_gpkg_state(path: str) -> tuple[int, int]:

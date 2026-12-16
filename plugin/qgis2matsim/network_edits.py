@@ -23,9 +23,9 @@ from qgis.core import (Qgis, QgsFeatureRequest, QgsMessageLog)
 from .action_errors import report_action_error
 from .edit_logic import (attr_text, format_rejections, format_undo_result,
                          facility_create_rows, facility_delete_rows,
-                         layer_gpkg_path, link_create_rows, link_edit_rows,
-                         link_delete_rows, node_create_rows, node_delete_rows,
-                         session_table)
+                         facility_edit_rows, layer_gpkg_path,
+                         link_create_rows, link_edit_rows, link_delete_rows,
+                         node_create_rows, node_delete_rows, session_table)
 from .session_layers import _pythonize
 
 
@@ -343,26 +343,29 @@ class NetworkEdits:
                 plain_changed = {fid: {names[index]: value
                                        for index, value in per_field.items()}
                                  for fid, per_field in changed.items()}
+                changed_fids = sorted(set(changed) | set(changed_geometries))
                 committed_facility_ids = _committed_ids(
-                    layer, [fid for fid in sorted(set(changed)
-                                                  | set(changed_geometries))
-                            if fid not in added])
+                    layer, [fid for fid in changed_fids if fid not in added])
+                # EDICIONES de link_id (linkId referenciado): el único campo
+                # editable de una facility existente por ahora; edit_attr
+                # journaliza el before/after del XML.
+                facility_edits: list[dict] = []
+                link_edits, link_edit_rejected = facility_edit_rows(
+                    {fid: plain_changed[fid] for fid in changed_fids
+                     if fid not in added and fid in plain_changed},
+                    committed_facility_ids)
+                facility_edits.extend(link_edits)
+                create_rejected.extend(link_edit_rejected)
                 facility_moves: list[dict] = []
-                for fid in sorted(set(changed) | set(changed_geometries)):
+                for fid in changed_fids:
                     if fid in added:
                         continue
                     values = plain_changed.get(fid, {})
                     geometry = changed_geometries.get(fid)
                     if geometry is None and not ({"x", "y"} & set(values)):
-                        # attrs_json u otro campo: no es un movimiento → se
-                        # rechaza (la edición de <attributes> de facilities
-                        # no viaja por este registro todavía).
-                        for field in values:
-                            create_rejected.append({
-                                "fid": fid, "field": field,
-                                "reason": "la edición de <attributes> de una "
-                                          "facility no viaja por «Registrar "
-                                          "ediciones de red» (todavía)"})
+                        # solo link_id cambió (viaja como EDICIÓN) u otro
+                        # campo rechazado por facility_edit_rows: no hay
+                        # movimiento que registrar.
                         continue
                     geometry_point = None
                     if geometry is not None and not geometry.isEmpty():
@@ -427,6 +430,9 @@ class NetworkEdits:
                 facility_ids_deleted = _committed_ids(layer, deleted)
                 deletes, delete_rejected = facility_delete_rows(
                     facility_ids_deleted)
+                # las EDICIONES de facilities viajan por el mismo cauce que
+                # las de red: edit_attrs_bulk sobre el doc "facilities".
+                edits = facility_edits
             else:
                 creates, create_rejected = node_create_rows(created_plain,
                                                             created_ids)

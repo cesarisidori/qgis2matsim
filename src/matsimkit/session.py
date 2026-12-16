@@ -295,6 +295,10 @@ class Scenario(_ScenarioGpkgMixin, JournalMixin):
                 except Exception:  # noqa: BLE001 - la red manda; facilities sin doc
                     continue
                 sc.docs[doc.format] = doc
+            # migración de columnas nuevas (mk_facilities.link_id, F5.2):
+            # un GPKG de una versión anterior se actualiza al abrir en modo
+            # edición; las lecturas puras no tocan el esquema.
+            storage.ensure_columns(conn)
         except sqlite3.Error as exc:
             conn.close()
             raise ValueError(

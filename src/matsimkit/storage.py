@@ -93,7 +93,8 @@ _MK_TABLES: dict[str, str] = {
                 " from_id TEXT, to_id TEXT, length REAL, freespeed REAL, capacity REAL,"
                 " permlanes REAL, modes TEXT, geom BLOB, attrs_json TEXT DEFAULT '{}')",
     "mk_facilities": "(fid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"
-                     " x REAL, y REAL, geom BLOB, attrs_json TEXT DEFAULT '{}')",
+                     " x REAL, y REAL, link_id TEXT DEFAULT '',"
+                     " geom BLOB, attrs_json TEXT DEFAULT '{}')",
     "mk_stops": "(fid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,"
                 " x REAL, y REAL, name TEXT, geom BLOB, attrs_json TEXT DEFAULT '{}')",
     # no espaciales
@@ -142,11 +143,32 @@ _SPATIAL_GEOM = {  # tabla → (tipo geométrico)
 }
 
 
+def ensure_columns(conn: sqlite3.Connection) -> None:
+    """Migración idempotente de columnas nuevas en GPKGs ya creados.
+
+    ``CREATE TABLE IF NOT EXISTS`` no agrega columnas a tablas existentes:
+    sin esto, un GPKG de una versión anterior seguiría sin ``link_id`` y el
+    editor de facilities no podría journalizar el cambio de link referenciado
+    (F5.2). ``ALTER TABLE ADD COLUMN`` es seguro para OGR/GPKG (columna
+    nueva, no modifica geometría registrada).
+    """
+    for table, column, decl in (("mk_facilities", "link_id", "TEXT DEFAULT ''"),):
+        try:
+            columns = {row[1] for row in conn.execute(
+                f"PRAGMA table_info({table})").fetchall()}
+        except sqlite3.Error:
+            continue
+        if columns and column not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+    conn.commit()
+
+
 def init_gpkg(path: str, srs_id: int | None = None, crs_wkt: str | None = None,
               crs_name: str | None = None) -> sqlite3.Connection:
     """Crea/abre un GPKG matsimkit. srs_id: EPSG confirmado o None (sin capas espaciales)."""
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys = ON")
+    ensure_columns(conn)
     for stmt, args in _SCHEMA_META:
         if stmt.startswith("PRAGMA"):
             conn.execute(f"{stmt} = {args}")
