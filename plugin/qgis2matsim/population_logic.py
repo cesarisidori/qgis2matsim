@@ -10,8 +10,9 @@ GUI (`population_actions.py`) ANTES de llamar aquí; este módulo nunca toca un
 Pipeline (`run_pipeline`), decisiones del diseño §1/§2.6:
 
 1. Radios/buildings/POIs dicts → `Radio`/`Building`/`Poi` (H2, matsimkit).
-2. `classify_buildings` → alturas (H2b: con tile 3D-GloBFP,
-   `allocate_with_heights`; sin tile, `allocate_population`) → placements.
+2. Alturas (H2b: con tile 3D-GloBFP, `apply_heights` sobre TODOS los
+   edificios) → `classify_buildings` (aptitud + exclusiones POI con los
+   pisos ya reales) → `allocate_population` → placements.
 3. Composición (H4, camino B): `build_dims_from_variables` → `ControlZone`s
    → `degenerate_seed` (sin microdatos, D-4) → `synthesize_population` →
    `write_canonical_csvs` en una carpeta temporal.
@@ -67,10 +68,10 @@ import time
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
 
-from matsimkit.crs import CrsError, transform_point
+from matsimkit.crs import CrsError, NoCrsBackendError, require_backend
 from matsimkit.building_heights import (
     GlobfpRecord,
-    allocate_with_heights,
+    apply_heights,
     read_globfp_shapefile,
 )
 from matsimkit.building_localization import (
@@ -109,6 +110,7 @@ __all__ = [
     "resolve_globfp_shp",
     "reproject_globfp_records",
     "prepare_globfp_records",
+    "parse_setting_bool",
     "PopulationInputs",
     "DIMS_DEFAULT",
     "KEY_OD_CSV",
@@ -198,6 +200,13 @@ POPULATION_SETTINGS_KEYS = (
 _MODES = ("auto", "od")
 
 
+def parse_setting_bool(value) -> bool:
+    """Parser EXPLÍCITO de casillas persistidas: ``"1"/"true"/"yes"/"on"``
+    → True; ``"0"/"false"/"no"/""/None`` → False. Nunca truthiness (un
+    ``"0"`` de QString es truthy)."""
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def stored_population_settings(settings) -> dict:
     """Lee las claves del dominio población de un ``QgsSettings``-like.
 
@@ -232,8 +241,8 @@ def stored_population_settings(settings) -> dict:
         "poi_category_field": str(
             settings.value(KEY_POI_CATEGORY_FIELD, "") or ""),
         "globfp_shp": str(settings.value(KEY_GLOBFP_SHP, "") or ""),
-        "use_globfp": str(settings.value(KEY_USE_GLOBFP, "") or "").strip()
-        .lower() in ("1", "true", "yes"),
+        "use_globfp": parse_setting_bool(
+            settings.value(KEY_USE_GLOBFP, "")),
     }
 
 
@@ -273,8 +282,8 @@ def save_population_settings(settings, values) -> dict:
             normalized["mode"] = mode
             settings.setValue(key, mode)
         elif name == "use_globfp":
-            normalized[name] = bool(value)
-            settings.setValue(key, "1" if value else "0")
+            normalized[name] = parse_setting_bool(value)
+            settings.setValue(key, "1" if normalized[name] else "0")
         else:
             normalized[name] = str(value or "")
             settings.setValue(key, normalized[name])
@@ -312,8 +321,9 @@ class PopulationInputs:
       geometría/zone_id); van al reporte, nunca se descartan en silencio.
     - ``globfp_shp``: ruta del .shp del tile 3D-GloBFP (o de la carpeta
       donde se descargó; acepta carpeta, ver `resolve_globfp_shp`). Si
-      viene, `run_pipeline` llama `allocate_with_heights` (H2b): la cadena
-      de alturas corre en el worker (leer + reproyectar el tile es puro).
+      viene, `run_pipeline` aplica `apply_heights` (H2b) ANTES de la
+      aptitud: la cadena de alturas corre en el worker (leer + reproyectar
+      el tile es puro).
     """
 
     radios: tuple = ()
@@ -858,32 +868,75 @@ def drafts_from_households(households):
 # --------------------------------------------------------------------------- #
 
 
+#: Cota defensiva del escaneo de carpetas al resolver el tile (protege la
+#: apertura del diálogo contra carpetas gigantes; el layout real de la
+#: descarga es `<destino>/tile_<grid_id>/*.shp`).
+GLOBFP_MAX_SCAN_DIRS = 200
+
+
+def _globfp_shp_candidates(folder: str) -> list[str]:
+    """`.shp` DIRECTOS de `folder` + directos de cada subcarpeta `tile_*`.
+
+    SIN walk recursivo: el layout de la descarga tiene un solo nivel bajo
+    `tile_<grid_id>/`; escanear recursivamente carpetas enormes (un `last_dir`
+    de usuario puede ser cualquier cosa) frenaría la apertura del diálogo.
+    """
+    found: list[str] = []
+    try:
+        entries = sorted(os.listdir(folder))
+    except OSError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no se pudo leer la carpeta '{folder}' ({exc}).") \
+            from exc
+    found.extend(os.path.join(folder, name) for name in entries
+                 if name.lower().endswith(".shp")
+                 and os.path.isfile(os.path.join(folder, name)))
+    scanned = 0
+    for name in entries:
+        sub = os.path.join(folder, name)
+        if not name.startswith("tile_") or not os.path.isdir(sub):
+            continue
+        scanned += 1
+        if scanned > GLOBFP_MAX_SCAN_DIRS:
+            break
+        for inner in sorted(os.listdir(sub)):
+            candidate = os.path.join(sub, inner)
+            if inner.lower().endswith(".shp") and os.path.isfile(candidate):
+                found.append(candidate)
+    return found
+
+
 def resolve_globfp_shp(path) -> str:
     """Ruta del .shp del tile 3D-GloBFP; acepta el .shp o una CARPETA.
 
     La descarga (`GlobfpDownloadTask`) extrae a ``<destino>/tile_<grid_id>/``:
-    si `path` es carpeta, se buscan los ``*.shp`` (recursivo) y:
+    si `path` es carpeta, se miran los ``*.shp`` DIRECTOS y los directos de
+    cada subcarpeta ``tile_*`` (ver `_globfp_shp_candidates`), y:
 
     - exactamente 1 → ese;
     - varios → si solo UNO vive en una subcarpeta ``tile_<grid_id>`` → ese
       (el resto suelen ser .shp sueltos de otras fuentes);
     - 0 o ambiguo → `PopulationError` accionable.
+
+    Un archivo que NO termina en ``.shp`` también es error accionable (el
+    lector exige el par .shp/.dbf).
     """
     p = str(path or "").strip()
     if not p:
         return None
     if os.path.isfile(p):
+        if not p.lower().endswith(".shp"):
+            raise PopulationError(
+                f"3D-GloBFP: '{p}' no es un .shp de tile: elegí el .shp "
+                "descargado (la descarga lo deja en "
+                "tile_<grid_id>/, junto a su .dbf).")
         return p
     if not os.path.isdir(p):
         raise PopulationError(
             f"3D-GloBFP: no existe el .shp o la carpeta '{p}'. Descargá el "
             "tile con el diálogo «Descargar alturas 3D-GloBFP» o elegí el "
             ".shp del tile.")
-    found: list[str] = []
-    for root, _dirs, files in os.walk(p):
-        for name in sorted(files):
-            if name.lower().endswith(".shp"):
-                found.append(os.path.join(root, name))
+    found = _globfp_shp_candidates(p)
     if len(found) == 1:
         return found[0]
     if not found:
@@ -902,16 +955,24 @@ def resolve_globfp_shp(path) -> str:
         "(la descarga lo deja en tile_<grid_id>/).")
 
 
-def _xform_ring(ring, src, dst):
-    """Anillo reproyectado VÉRTICE a vértice (transform_point, backend CRS).
+def _xform_ring(ring, backend, src, dst):
+    """Anillo reproyectado VÉRTICE a vértice con el backend dado.
 
     APROXIMACIÓN documentada: la transformación es por vértice (el borde de
     la huella se considera recto en ambos CRS). Para alturas LoD1 el solape
     es robusto a esa distorsión: los edificios y los registros ocupan la
     misma zona a escala de manzana.
     """
-    coords = [transform_point(float(x), float(y), src, dst)
-              for x, y in ring.coords]
+    coords = []
+    for x, y in ring.coords:
+        tx, ty = backend.transform(float(x), float(y), src, dst)
+        if not (math.isfinite(tx) and math.isfinite(ty)):
+            raise PopulationError(
+                f"3D-GloBFP: la reproyección de {src} a {dst} produjo una "
+                f"coordenada no finita en ({x!r}, {y!r}): el vértice queda "
+                "fuera del área válida del CRS destino. Revisá el CRS del "
+                "escenario o la extensión del tile.")
+        coords.append((tx, ty))
     # el anillo cerrado se mantiene cerrado
     if coords and coords[0] != coords[-1]:
         coords.append(coords[0])
@@ -921,17 +982,16 @@ def _xform_ring(ring, src, dst):
 def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     """`GlobfpRecord`s NUEVOS con `polygon` llevada de src_crs a dst_crs.
 
-    Puro (worker): cada vértice pasa por `matsimkit.crs.transform_point`
-    (backend inyectado por QGIS: osr; CLI/tests: pyproj). El tile 3D-GloBFP
-    viene en WGS84 (EPSG:4326) y los edificios están en un CRS proyectado
-    en metros: sin esta reproyección el solape no encuentra candidatos y
-    TODO cae al default (nota GH-W004 de `apply_heights`).
+    Puro (worker): cada vértice pasa por el backend de `matsimkit.crs`
+    (inyectado por QGIS: osr; CLI/tests: pyproj), resuelto UNA vez antes del
+    loop. El tile 3D-GloBFP viene en WGS84 (EPSG:4326) y los edificios están
+    en un CRS proyectado en metros: sin esta reproyección el solape no
+    encuentra candidatos y TODO cae al default (nota GH-W004 de
+    `apply_heights`).
 
     La transformación de POLÍGONOS es por vértice (los bordes se asumen
     rectos en ambos CRS; ver `_xform_ring`): aceptable para alturas LoD1.
     """
-    from matsimkit.crs import NoCrsBackendError
-
     src = str(src_crs or "").strip()
     dst = str(dst_crs or "").strip()
     if not records or src == dst:
@@ -939,6 +999,7 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     sp = _shapely_or_raise()
     out: list[GlobfpRecord] = []
     try:
+        backend = require_backend()
         for rec in records:
             poly = rec.polygon
             if poly is None or poly.is_empty:
@@ -947,15 +1008,16 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
             gt = poly.geom_type
             if gt == "Polygon":
                 new = sp.Polygon(
-                    _xform_ring(poly.exterior, src, dst),
-                    [_xform_ring(r, src, dst) for r in poly.interiors])
+                    _xform_ring(poly.exterior, backend, src, dst),
+                    [_xform_ring(r, backend, src, dst)
+                     for r in poly.interiors])
             elif gt in ("MultiPolygon", "GeometryCollection"):
                 parts = []
                 for sub in poly.geoms:
                     if sub.geom_type == "Polygon":
                         parts.append(sp.Polygon(
-                            _xform_ring(sub.exterior, src, dst),
-                            [_xform_ring(r, src, dst)
+                            _xform_ring(sub.exterior, backend, src, dst),
+                            [_xform_ring(r, backend, src, dst)
                              for r in sub.interiors]))
                 new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
             else:
@@ -966,24 +1028,34 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
             out.append(GlobfpRecord(rec.bid, new, rec.height_m))
     except PopulationError:
         raise
-    except CrsError as exc:
-        raise PopulationError(
-            f"3D-GloBFP: no se pudo reproyectar el tile de {src} a {dst} "
-            f"({exc}); revisá que ambos CRS sean válidos.") from exc
-    except NoCrsBackendError as exc:
+    except NoCrsBackendError as exc:   # SUBCLASE de CrsError: primero
         raise PopulationError(
             f"3D-GloBFP: no hay backend de CRS para reproyectar el tile a "
             f"{dst} ({exc}); dentro de QGIS el backend se registra solo; "
             "en la CLI instala pyproj.") from exc
+    except CrsError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no se pudo reproyectar el tile de {src} a {dst} "
+            f"({exc}); revisá que ambos CRS sean válidos.") from exc
+    except Exception as exc:
+        # Último recurso: ValueError de osr ("CRS no válido"), ProjError de
+        # pyproj y errores de geometría del ensamblado. PopulationError
+        # (ValueError) y CrsError ya se relevaron arriba con mensajes
+        # específicos; esto evita que un CRS/fuente rota llegue como
+        # traceback crudo al usuario.
+        raise PopulationError(
+            f"3D-GloBFP: no se pudo reproyectar el tile de {src} a {dst} "
+            f"({type(exc).__name__}: {exc}); revisá que ambos CRS sean "
+            "válidos.") from exc
     return out
 
 
 def prepare_globfp_records(inputs, notes):
     """Lee + reproyecta el tile de `inputs.globfp_shp` al CRS de los
-    edificios. Devuelve los `GlobfpRecord` listos para `allocate_with_heights`
+    edificios. Devuelve los `GlobfpRecord` listos para `apply_heights`
     o ``None`` si no aplica.
 
-    El CRS GEográfico NO aplica alturas: se avisa (nota en `notes`) y se
+    El CRS geográfico NO aplica alturas: se avisa (nota en `notes`) y se
     omite en lugar de forzar joins en un CRS equivocado. (En la práctica el
     gate CRS-001 de `run_pipeline` ya rechaza el CRS geográfico; el chequeo
     queda para el helper puro y para `validate_population_inputs`.)
@@ -1048,6 +1120,24 @@ def _crs_gate(inputs, radios, buildings):
             "en el proyecto) y regenerá los insumos.")
 
 
+#: Mensaje del marcador de cancelación (el diálogo lo muestra tal cual).
+POPULATION_CANCELLED_MSG = "Generación de población cancelada."
+
+
+def _check_cancelled(task) -> None:
+    """Aborta el pipeline si el `QgsTask` fue cancelado (hito de etapa).
+
+    Nunca escribe salida a medias: la excepción sale ANTES de la escritura
+    (`write_population` es la última etapa). Headless (``task=None``) es
+    no-op.
+    """
+    if task is None:
+        return
+    is_cancelled = getattr(task, "isCanceled", None)
+    if callable(is_cancelled) and is_cancelled():
+        raise PopulationError(POPULATION_CANCELLED_MSG)
+
+
 def run_pipeline(inputs, *, rng_seed=None, task=None):
     """ORQUESTADOR del flujo híbrido (datos planos SOLO; hilo de worker).
 
@@ -1078,23 +1168,27 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     pois = _pois_from_dicts(inputs.pois) if inputs.pois else None
     _crs_gate(inputs, radios, buildings)
 
-    progress(5, "clasificando edificios")
-    apt = classify_buildings(buildings, pois)
-
-    # H2b: alturas 3D-GloBFP (leer el tile + reproyectarlo es puro: worker).
-    # Orden correcto: classify_buildings (exclusiones POI) → alturas →
-    # reparto; `allocate_with_heights` hace apply_heights + reparto sobre
-    # los edificios YA clasificados.
+    # H2b: alturas 3D-GloBFP ANTES de la aptitud (leer el tile +
+    # reproyectarlo es puro: worker). Un footprint >500 m² cuya ÚNICA altura
+    # viene del tile ya entra a la aptitud con pisos reales (regla >500 m²
+    # solo si floors >= 3) y las reglas POI ven los pisos correctos:
+    # apply_heights sobre TODOS los edificios, luego classify.
     globfp_notes: list[str] = []
     records = prepare_globfp_records(inputs, globfp_notes)
+    _check_cancelled(task)
+    if records is not None:
+        enriched, heights_report = apply_heights(
+            buildings, records=records)
+    else:
+        enriched, heights_report = buildings, None
+
+    progress(5, "clasificando edificios")
+    apt = classify_buildings(enriched, pois)
+    _check_cancelled(task)
 
     progress(15, "repartiendo población por edificio")
-    if records is not None:
-        result: AllocationResult = allocate_with_heights(
-            radios, apt, records=records, rng=rng)
-    else:
-        result = allocate_population(radios, apt, rng=rng)
-    heights_report = result.heights_report
+    result: AllocationResult = allocate_population(radios, apt, rng=rng)
+    _check_cancelled(task)
     alloc_report = {
         f.name: getattr(result.report, f.name)
         for f in dc_fields(result.report)

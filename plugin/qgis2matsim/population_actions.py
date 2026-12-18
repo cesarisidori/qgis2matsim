@@ -50,6 +50,7 @@ from .population_logic import (
     cached_globfp_index,
     globfp_tile_for_bbox,
     KEY_USE_GLOBFP,
+    parse_setting_bool,
     resolve_globfp_shp,
     save_population_settings,
     stored_population_settings,
@@ -466,8 +467,7 @@ class PopulationDialog(QDialog):
             # sin preferencia guardada: pre-marcada si hay tile default
             self.useGlobfp.setChecked(bool(default_shp))
         else:
-            self.useGlobfp.setChecked(
-                str(stored_use).strip().lower() in ("1", "true", "yes"))
+            self.useGlobfp.setChecked(parse_setting_bool(stored_use))
         crs = QgsProject.instance().crs()
         self.crsLabel.setText(crs.authid() if crs.isValid() else "(inválido)")
         self._project_crs_text = crs.authid() if crs.isValid() else ""
@@ -1008,10 +1008,12 @@ class GlobfpDialog(QDialog):
     def _on_done(self):
         task = self.task
         self.task = None
-        self.okButton.setEnabled(True)
         if self._closed or task is None:
             return
+        # Detached (diálogo cerrado con la tarea en vuelo): NADA de GUI.
+        # El botón vive dentro del try: un C++ borrado no tumba el slot.
         try:
+            self.okButton.setEnabled(True)
             QMessageBox.information(
                 self, GLOBFP_TITLE,
                 "Tile 3D-GloBFP descargado:\n" + "\n".join(task.shp_paths)
@@ -1023,11 +1025,11 @@ class GlobfpDialog(QDialog):
     def _on_fail(self):
         task = self.task
         self.task = None
-        self.okButton.setEnabled(True)
         if self._closed or task is None:
             return
         message = task.error_msg or "La descarga falló."
         try:
+            self.okButton.setEnabled(True)
             if message == "Descarga cancelada.":
                 QMessageBox.information(self, GLOBFP_TITLE, message)
             else:

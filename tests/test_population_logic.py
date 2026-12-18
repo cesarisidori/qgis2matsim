@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import gzip
 import os
+from pathlib import Path
 
 import pytest
 
 from matsimkit import Scenario
 from matsimkit.validation import ValidationCtx, run_rules
 from qgis2matsim import population_logic as pl
-from fixtures_shp import _box_rings, _tile as _write_tile
 
-pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+try:
+    from fixtures_shp import _box_rings, _tile as _write_tile
+except ImportError:  # pytest importlib-mode: el dir de tests no está en sys.path
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fixtures_shp import _box_rings, _tile as _write_tile
 
 pytest.importorskip("shapely")
 
@@ -403,9 +408,21 @@ def test_cached_globfp_index_cancel_between_articles(tmp_path, monkeypatch):
 # 3D-GloBFP: wiring del tile en `run_pipeline` (H2b)
 # --------------------------------------------------------------------------- #
 
+#: Esquina suroeste de la escena: coordenadas PROYECTADAS dentro del dominio
+#: válido de EPSG:32719 (UTM 19S: false easting 500000, zona -66..-60W).
+#: Las fixtures abstractas del resto del suite (x≈0) quedan fuera del área
+#: válida del CRS; para el tile reproyectado la escena vive cerca del origen
+#: real del zone.
+GLOBFP_X0 = 500000.0
+GLOBFP_Y0 = 5800000.0
+
+
 def _lonlat_of_utm(x0, y0, x1, y1):
-    """Esquinas UTM 19S → WGS84 (pyproj directo: la fixture se escribe en
-    grados y el pipeline la reproyecta de vuelta al CRS de los edificios)."""
+    """Esquinas UTM 19S → WGS84 (pyproj directo: la fixture del tile se
+    escribe en grados y el pipeline la reproyecta de vuelta). Skip si no
+    hay pyproj: los tests del tile son los únicos que lo necesitan."""
+    pytest.importorskip(
+        "pyproj", reason="reproyección del tile 3D-GloBFP")
     from pyproj import Transformer
 
     tr = Transformer.from_crs("EPSG:32719", "EPSG:4326", always_xy=True)
@@ -414,19 +431,30 @@ def _lonlat_of_utm(x0, y0, x1, y1):
     return min(lon0, lon1), min(lat0, lat1), max(lon0, lon1), max(lat0, lat1)
 
 
-def _globfp_inputs(tmp_path, *, shp, **kw):
-    """Edificios con altura explícita SALVO b0, que queda bajo el tile."""
+def _globfp_inputs(tmp_path, *, shp, no_heights=False, **kw):
+    """Escena IN-DOMAIN (UTM 19S real): radios y edificios cerca del origen
+    del zone. Edificios con altura explícita SALVO b0, que queda bajo el
+    tile (con `no_heights`, ninguno tiene altura)."""
     buildings = []
     for i in range(12):
-        b = _building(f"b{i}", 10.0 + i * 40, 10.0)
-        if i:
+        b = _building(f"b{i}", GLOBFP_X0 + 10.0 + i * 40, GLOBFP_Y0 + 10.0)
+        if i and not no_heights:
             b["height_m"] = 9.0
         buildings.append(b)
-    return _inputs(tmp_path, buildings=buildings, globfp_shp=shp, **kw)
+    radios = [
+        _radio("R1", GLOBFP_X0, GLOBFP_Y0, 100),
+        _radio("R2", GLOBFP_X0 + 1000.0, GLOBFP_Y0, 50),
+    ]
+    return pl.PopulationInputs(
+        radios=tuple(radios), buildings=tuple(buildings),
+        crs=CRS, out_dir=str(tmp_path), crs_confirmed=True,
+        globfp_shp=shp, **kw)
 
 
 def test_run_pipeline_with_globfp_tile(tmp_path):
-    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
     shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
                 [{"height": "9.5"}])
     result = pl.run_pipeline(_globfp_inputs(tmp_path, shp=shp), rng_seed=7)
@@ -439,6 +467,9 @@ def test_run_pipeline_with_globfp_tile(tmp_path):
 
 
 def test_run_pipeline_globfp_changes_split(tmp_path):
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
     # sin tile: el edificio cae al default (floors_of ⇒ 1 piso);
     # out_dirs SEPARADOS: population_path es fijo por carpeta de salida
     a = pl.run_pipeline(
@@ -448,7 +479,6 @@ def test_run_pipeline_globfp_changes_split(tmp_path):
     assert a["report"]["heights"] == {}
     # con tile de 27 m (≈9 pisos): el peso área×pisos de b0 cambia y con
     # ello la ubicación de hogares en edificios
-    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
     (tmp_path / "tile27").mkdir()
     shp27 = _write_tile(tmp_path / "tile27",
                         [_box_rings(lon0, lat0, lon1, lat1)],
@@ -463,8 +493,42 @@ def test_run_pipeline_globfp_changes_split(tmp_path):
     assert ta != tb
 
 
+def test_run_pipeline_aborts_when_task_cancelled(tmp_path):
+    """`isCanceled()` en los hitos de etapa ⇒ error de cancelación y SIN
+    population.xml.gz (la escritura es la última etapa)."""
+
+    class _CancelledTask:
+        def setProgress(self, v):
+            pass
+
+        def isCanceled(self):
+            return True
+
+    inputs = _globfp_inputs(tmp_path, shp=None)
+    with pytest.raises(pl.PopulationError, match="cancelada"):
+        pl.run_pipeline(inputs, task=_CancelledTask())
+    assert not (tmp_path / "population.xml.gz").exists()
+
+
+def test_run_pipeline_globfp_all_invalid_heights_falls_back(tmp_path):
+    """Tile con TODAS las alturas inválidas: notas GH-W001 y default."""
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                [{"height": "-3.0"}])
+    result = pl.run_pipeline(
+        _globfp_inputs(tmp_path, shp=shp, no_heights=True), rng_seed=7)
+    heights = result["report"]["heights"]
+    assert heights == {"default": 12}
+    warnings_text = "\n".join(result["report"]["warnings"])
+    assert "GH-W001" in warnings_text
+
+
 def test_run_pipeline_globfp_folder_resolution(tmp_path):
-    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
     folder = tmp_path / "descargas"
     (folder / "tile_373").mkdir(parents=True)
     shp = _write_tile(folder / "tile_373",
@@ -503,6 +567,13 @@ def test_resolve_globfp_shp_prefers_tile_subfolder(tmp_path):
         pl.resolve_globfp_shp(str(tmp_path / "falta"))
 
 
+def test_resolve_globfp_shp_rejects_non_shp_file(tmp_path):
+    other = tmp_path / "data.csv"
+    other.touch()
+    with pytest.raises(pl.PopulationError, match="no es un .shp"):
+        pl.resolve_globfp_shp(str(other))
+
+
 def test_prepare_globfp_records_skips_geographic(tmp_path):
     shp = _write_tile(tmp_path, [_box_rings(-58.4, -34.6, -58.39, -34.59)],
                 [{"height": "9.5"}])
@@ -514,7 +585,9 @@ def test_prepare_globfp_records_skips_geographic(tmp_path):
 
 
 def test_reproject_globfp_records_projects_vertices(tmp_path):
-    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
     shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
                 [{"height": "9.5"}])
     notes = []
@@ -526,8 +599,72 @@ def test_reproject_globfp_records_projects_vertices(tmp_path):
     for x, y in reproj[0].polygon.exterior.coords:
         xs.append(x)
         ys.append(y)
-    assert min(xs) > 0 and max(xs) < 1000   # UTM 19S cerca del origen
-    assert min(ys) > 0
+    # vuelve a coordenadas proyectadas reales del zone UTM 19S
+    assert GLOBFP_X0 < min(xs) and max(xs) < GLOBFP_X0 + 1000
+    assert GLOBFP_Y0 < min(ys) and max(ys) < GLOBFP_Y0 + 1000
     # idempotente: misma fuente y destino devuelve los registros intactos
     same = pl.reproject_globfp_records(records, "EPSG:4326", "EPSG:4326")
     assert [r.bid for r in same] == [r.bid for r in records]
+
+
+def test_reproject_globfp_records_multipolygon_with_holes():
+    pytest.importorskip(
+        "pyproj", reason="reproyección del tile 3D-GloBFP")
+    import shapely
+
+    # IN-DOMAIN: lon/lat del meridiano central de UTM 19S (lon -69°)
+    LON, LAT = -69.0, -37.63
+    inner = shapely.Polygon(
+        [(LON - 0.005, LAT - 0.005), (LON - 0.005, LAT - 0.0045),
+         (LON - 0.0045, LAT - 0.0045), (LON - 0.0045, LAT - 0.005),
+         (LON - 0.005, LAT - 0.005)])
+    part_a = shapely.Polygon(
+        [(LON - 0.01, LAT - 0.01), (LON - 0.01, LAT), (LON, LAT),
+         (LON, LAT - 0.01), (LON - 0.01, LAT - 0.01)],
+        holes=[list(inner.exterior.coords)])
+    part_b = shapely.Polygon(
+        [(LON + 0.01, LAT - 0.01), (LON + 0.01, LAT), (LON + 0.02, LAT),
+         (LON + 0.02, LAT - 0.01), (LON + 0.01, LAT - 0.01)])
+    record = pl.GlobfpRecord(
+        "mp", shapely.MultiPolygon([part_a, part_b]), 12.0)
+    out = pl.reproject_globfp_records([record], "EPSG:4326", CRS)
+    assert len(out) == 1 and out[0].bid == "mp"
+    new = out[0].polygon
+    assert new.geom_type == "MultiPolygon"
+    parts = list(new.geoms)
+    assert len(parts) == 2
+    assert len(parts[0].interiors) == 1      # el agujero sobrevive
+    assert len(parts[1].interiors) == 0
+    # los vértices reproyectados caen en el zone UTM 19S real
+    x0, y0, x1, y1 = parts[0].bounds
+    assert GLOBFP_X0 - 100000 < x0 < GLOBFP_X0 + 100000
+    assert GLOBFP_Y0 - 100000 < y0 < GLOBFP_Y0 + 100000
+
+
+def test_reproject_globfp_records_nan_coordinates_raise():
+    """Guard de vértices no finitos: backend que devuelve NaN → error
+    accionable (el backend es inyectable: se stubbea, sin pyproj)."""
+    import shapely
+    from matsimkit import crs as mk_crs
+
+    class _NaNBackend:
+        name = "nan-stub"
+
+        def transform(self, x, y, src, dst):
+            return (float("nan"), float("nan"))
+
+        def epsg_of(self, crs):
+            return None
+
+        def to_wkt(self, crs):
+            return ""
+
+    mk_crs.set_backend(_NaNBackend())
+    try:
+        poly = shapely.Polygon(
+            [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)])
+        record = pl.GlobfpRecord("nan", poly, 9.0)
+        with pytest.raises(pl.PopulationError, match="no finita"):
+            pl.reproject_globfp_records([record], "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)   # restaura el default (pyproj) del suite

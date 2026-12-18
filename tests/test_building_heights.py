@@ -1,8 +1,8 @@
 """Alturas de edificios desde 3D-GloBFP (H2b): parser SHP/DBF puro + cadena.
 
-Fixtures SHP/DBF escritas en el test con escritores puros (stdlib struct):
-el lector de `building_heights` ignora el .shx, así que las fixtures no lo
-escriben (o escriben uno corrupto para probar el ignore).
+Fixtures SHP/DBF escritas con los escritores puros de `fixtures_shp.py`
+(stdlib struct): el lector de `building_heights` ignora el .shx, así que
+las fixtures no lo escriben (o escriben uno corrupto para probar el ignore).
 """
 import math
 import struct
@@ -29,14 +29,14 @@ from matsimkit.building_localization import (  # noqa: E402
     allocate_population,
     floors_of,
 )
-from fixtures_shp import (  # noqa: E402
-    _box_rings,
-    _dbf,
-    _poly_content,
-    _polyz_content,
-    _shp,
-    _tile,
-)
+try:
+    from fixtures_shp import _box_rings, _polyz_content, _tile
+except ImportError:  # pytest importlib-mode: el dir de tests no está en sys.path
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from fixtures_shp import _box_rings, _polyz_content, _tile
 
 
 # --------------------------------------------------------------------------- #
