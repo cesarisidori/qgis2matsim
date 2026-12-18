@@ -49,6 +49,8 @@ from .population_logic import (
     PopulationInputs,
     cached_globfp_index,
     globfp_tile_for_bbox,
+    KEY_GLOBFP_LAST_DIR,
+    KEY_GLOBFP_LAST_SHP,
     KEY_USE_GLOBFP,
     parse_setting_bool,
     resolve_globfp_shp,
@@ -72,8 +74,8 @@ DIALOG_ATTRS = ("population_dialog", "globfp_dialog")
 
 LOG_TAG = "QGIS2MATSim/población"
 
-#: Ajustes propios de la descarga GloBFP (fuera del dominio `population/`).
-KEY_GLOBFP_LAST_DIR = "QGIS2MATSim/globfp/last_dir"
+#: Ajuste propio de caché de la descarga GloBFP (las rutas `last_dir`/
+#: `last_shp` viven en `population_logic`, fuente única).
 KEY_GLOBFP_CACHE_DIR = "QGIS2MATSim/globfp/cache_dir"
 
 #: Filtro del selector de CSV OD.
@@ -446,7 +448,13 @@ class PopulationDialog(QDialog):
         self.buildingsCombo.layerChanged.connect(self.heightField.setLayer)
         self.buildingsCombo.layerChanged.connect(self.floorsField.setLayer)
         self.poisCombo.layerChanged.connect(self.poiCategoryField.setLayer)
+        self.globfpWidget.fileChanged.connect(self._sync_globfp_checkbox)
         self._restore_settings()
+
+    def _sync_globfp_checkbox(self, path=""):
+        """Sin tile elegido la casilla GloBFP no aplica; el widget sigue
+        editable para poder seleccionar o descartar la ruta."""
+        self.useGlobfp.setEnabled(bool(str(path).strip()))
 
     # ---------------------------------------------------------- settings
 
@@ -458,8 +466,13 @@ class PopulationDialog(QDialog):
         self.modeCombo.setCurrentText(values.get("mode") or "auto")
         self.outWidget.setFilePath(values.get("output_dir") or "")
         self.odWidget.setFilePath(values.get("od_csv") or "")
-        # alturas 3D-GloBFP: default = tile de la última descarga
-        default_shp = (values.get("globfp_shp")
+        # alturas 3D-GloBFP: default = .shp concreto del último tile
+        # descargado (`last_shp`); si falta o no existe, el comportamiento
+        # previo (ruta guardada → carpeta `last_dir`).
+        last_shp = str(self._settings.value(KEY_GLOBFP_LAST_SHP, "") or "")
+        if not (last_shp and os.path.isfile(last_shp)):
+            last_shp = ""
+        default_shp = (last_shp or values.get("globfp_shp")
                        or default_globfp_shp(self._settings))
         self.globfpWidget.setFilePath(default_shp)
         stored_use = self._settings.value(KEY_USE_GLOBFP, None, type=str)
@@ -468,6 +481,7 @@ class PopulationDialog(QDialog):
             self.useGlobfp.setChecked(bool(default_shp))
         else:
             self.useGlobfp.setChecked(parse_setting_bool(stored_use))
+        self.useGlobfp.setEnabled(bool(default_shp))
         crs = QgsProject.instance().crs()
         self.crsLabel.setText(crs.authid() if crs.isValid() else "(inválido)")
         self._project_crs_text = crs.authid() if crs.isValid() else ""
@@ -783,16 +797,19 @@ class GlobfpDownloadTask(QgsTask):
     el hilo GUI: ``shp_paths``, ``error_msg``, ``tile_name``, ``grid_id``.
     """
 
-    def __init__(self, bbox, target_dir, *, cache_dir=None, refresh=False):
+    def __init__(self, bbox, target_dir, *, cache_dir=None, refresh=False,
+                 settings=None):
         super().__init__(GLOBFP_TITLE, QgsTask.CanCancel)
         self.bbox = tuple(float(v) for v in bbox)
         self.target_dir = str(target_dir or "")
         self.cache_dir = cache_dir
         self.refresh = bool(refresh)
+        self._settings = settings
         self.shp_paths: list[str] = []
         self.error_msg = ""
         self.tile_name = ""
         self.grid_id = None
+        self._extract_dir = ""
 
     def _cancelled(self, temp_path="", extract_dir=""):
         self.error_msg = "Descarga cancelada."
@@ -825,6 +842,7 @@ class GlobfpDownloadTask(QgsTask):
             self.setProgress(15)
             zip_path = os.path.join(self.target_dir, f"globfp_{grid_id}.zip")
             extract_dir = os.path.join(self.target_dir, f"tile_{grid_id}")
+            self._extract_dir = extract_dir
             if not self._download(url, zip_path) or self.isCanceled():
                 return self._cancelled(zip_path)
             self.setProgress(92)
@@ -850,6 +868,34 @@ class GlobfpDownloadTask(QgsTask):
             if extract_dir and os.path.isdir(extract_dir):
                 shutil.rmtree(extract_dir, ignore_errors=True)
             return False
+
+    def _last_shp_path(self) -> str:
+        """`.shp` concreto del tile: `shp_paths[0]` o el único de
+        `extract_dir`."""
+        if self.shp_paths:
+            return self.shp_paths[0]
+        extract_dir = self._extract_dir
+        if not extract_dir or not os.path.isdir(extract_dir):
+            return ""
+        try:
+            names = sorted(os.listdir(extract_dir))
+        except OSError:
+            return ""
+        shps = [os.path.join(extract_dir, name) for name in names
+                if name.lower().endswith(".shp")
+                and os.path.isfile(os.path.join(extract_dir, name))]
+        return shps[0] if len(shps) == 1 else ""
+
+    def finished(self, result):
+        """Hilo GUI: si la descarga terminó OK, persiste el `.shp` concreto.
+
+        `last_dir` guarda la carpeta y es ambiguo si hay >1 tile; `last_shp`
+        fija el último tile descargado para el default del diálogo.
+        """
+        if result and self._settings is not None:
+            shp = self._last_shp_path()
+            if shp:
+                self._settings.setValue(KEY_GLOBFP_LAST_SHP, shp)
 
     def _download(self, url, zip_path):
         """Baja el ZIP; ``False`` si se canceló (el parcial se borra arriba)."""
@@ -994,7 +1040,8 @@ class GlobfpDialog(QDialog):
         task = GlobfpDownloadTask(
             bbox, self.dirWidget.filePath(),
             cache_dir=self._settings.value(KEY_GLOBFP_CACHE_DIR, "") or "",
-            refresh=self.refreshIndex.isChecked())
+            refresh=self.refreshIndex.isChecked(),
+            settings=self._settings)
         self.task = task
         submit = getattr(self._host, "_submit_task", None)
         if submit is not None:

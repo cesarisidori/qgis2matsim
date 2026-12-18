@@ -19,6 +19,14 @@ from qgis.PyQt.QtCore import QVariant
 from qgis2matsim import population_actions as pa
 from qgis2matsim import population_logic as pl
 
+try:
+    from fixtures_shp import _box_rings, _tile as _write_tile
+except ImportError:  # pytest importlib-mode: el dir de tests no está en sys.path
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+    from fixtures_shp import _box_rings, _tile as _write_tile
+
 
 def _polygon_layer(crs, *, with_attrs=True):
     layer = QgsVectorLayer(
@@ -164,6 +172,29 @@ def _register_layer(qgis_app, name):
     return layer
 
 
+def _add_building(layer, x0, y0, bid, size=12.0):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromPolygonXY([[
+        QgsPointXY(x0, y0), QgsPointXY(x0 + size, y0),
+        QgsPointXY(x0 + size, y0 + size), QgsPointXY(x0, y0 + size),
+        QgsPointXY(x0, y0)]]))
+    if layer.fields().indexFromName("id") >= 0:
+        feature.setAttributes([bid, 0])
+    layer.dataProvider().addFeature(feature)
+    layer.updateExtents()
+    return feature
+
+
+def _lonlat_box(x0, y0, x1, y1):
+    pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+    from pyproj import Transformer
+
+    tr = Transformer.from_crs("EPSG:32719", "EPSG:4326", always_xy=True)
+    lon0, lat0 = tr.transform(x0, y0)
+    lon1, lat1 = tr.transform(x1, y1)
+    return min(lon0, lon1), min(lat0, lat1), max(lon0, lon1), max(lat0, lat1)
+
+
 def test_population_dialog_settings_round_trip(qgis_app, tmp_path):
     """Todos los combos (capas y campos) y el resto del dominio persisten."""
     from qgis.PyQt.QtWidgets import QDialog
@@ -290,6 +321,70 @@ def test_population_dialog_globfp_checked_without_shp_rejects(qgis_app):
         QgsProject.instance().removeMapLayer(layer.id())
 
 
+def test_population_dialog_globfp_flow_wires_inputs_and_pipeline(
+        qgis_app, tmp_path):
+    """Diálogo → `PopulationInputs.globfp_shp` → `run_pipeline` con tile.
+
+    Casilla marcada con un tile sintético: `_build_inputs` conserva el .shp
+    y el pipeline lo aplica (el edificio sin altura toma la del tile).
+    Casilla desmarcada: sin `globfp_shp` y sin reporte de alturas.
+    """
+    x0, y0 = 500000.0, 5800000.0
+    QgsProject.instance().setCrs(
+        QgsCoordinateReferenceSystem("EPSG:32719"))
+    radios = _polygon_layer("EPSG:32719")
+    _add_radio(radios, x0, y0, "R1", 100)
+    radios.setName("radios_globfp_flow")
+    buildings = _polygon_layer("EPSG:32719")
+    _add_building(buildings, x0 + 10.0, y0 + 10.0, "B1")
+    buildings.setName("buildings_globfp_flow")
+    QgsProject.instance().addMapLayer(radios)
+    QgsProject.instance().addMapLayer(buildings)
+    try:
+        tile_dir = tmp_path / "globfp"
+        tile_dir.mkdir()
+        lon0, lat0, lon1, lat1 = _lonlat_box(
+            x0 + 5.0, y0 + 5.0, x0 + 30.0, y0 + 30.0)
+        shp = _write_tile(tile_dir, [_box_rings(lon0, lat0, lon1, lat1)],
+                          [{"height": "27.0"}])
+        dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+        dialog.radiosCombo.setLayer(radios)
+        dialog.buildingsCombo.setLayer(buildings)
+        dialog.zoneField.setField("id")
+        dialog.populationField.setField("pob")
+        dialog.heightField.setField("")
+        dialog.floorsField.setField("")
+        dialog.crsConfirm.setChecked(True)
+        out_pos = tmp_path / "out_pos"
+        out_pos.mkdir()
+        dialog.outWidget.setFilePath(str(out_pos))
+        dialog.useGlobfp.setChecked(True)
+        dialog.globfpWidget.setFilePath(shp)
+
+        inputs = dialog._build_inputs()
+        assert inputs.globfp_shp == shp
+        result = pl.run_pipeline(inputs, rng_seed=7)
+        assert result["report"]["heights"].get("globfp", 0) >= 1
+        # el reporte de reparto expone la FUENTE de altura del edificio apto:
+        # sin altura explícita, queda con la del tile.
+        assert result["report"]["allocation"]["height_sources"].get(
+            "globfp", 0) >= 1
+
+        # negativo: casilla desmarcada ⇒ sin tile y sin reporte de alturas
+        out_neg = tmp_path / "out_neg"
+        out_neg.mkdir()
+        dialog.useGlobfp.setChecked(False)
+        dialog.outWidget.setFilePath(str(out_neg))
+        inputs_neg = dialog._build_inputs()
+        assert inputs_neg.globfp_shp is None
+        result_neg = pl.run_pipeline(inputs_neg, rng_seed=7)
+        assert result_neg["report"]["heights"] == {}
+        dialog.hide()
+    finally:
+        QgsProject.instance().removeMapLayer(radios.id())
+        QgsProject.instance().removeMapLayer(buildings.id())
+
+
 # --------------------------------------------------------------------------- GloBFP download (mock urllib)
 
 class _FakeResponse:
@@ -396,3 +491,54 @@ def test_globfp_download_task_cancellation(qgis_app, tmp_path, monkeypatch):
     assert not ok
     assert task.error_msg == "Descarga cancelada."
     assert not os.path.exists(os.path.join(str(tmp_path), "globfp_373.zip"))
+
+def test_globfp_download_persists_last_shp_as_dialog_default(
+        qgis_app, tmp_path, monkeypatch):
+    """El .shp concreto descargado (`last_shp`) es el default del diálogo.
+
+    Aunque `last_dir` tenga 2 tiles (su resolución es ambigua ⇒ default "")
+    y haya un `globfp_shp` viejo guardado, `_restore_settings` usa
+    `last_shp`, lo pre-marca y la casilla queda habilitada.
+    """
+    import io
+    import urllib.request
+    import zipfile as zf
+
+    listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+                "download_url": "https://ndownloader.figshare.com/files/59226989",
+                "size": 1}]
+    monkeypatch.setattr(pl, "fetch_globfp_index",
+                        lambda ids=None, timeout=60.0: listing)
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("tile_373.shp", b"shp")
+        archive.writestr("tile_373.dbf", b"dbf")
+    payload = buffer.getvalue()
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda request, timeout=60: _FakeResponse(payload, []))
+
+    target = tmp_path / "descargas"
+    settings = _FakeSettings()
+    settings.values[pl.KEY_GLOBFP_LAST_DIR] = str(target)
+    settings.values[pl.KEY_GLOBFP_SHP] = str(tmp_path / "viejo.shp")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(target),
+        cache_dir=str(tmp_path / "cache"), settings=settings)
+    ok = task.run()
+    assert ok, task.error_msg
+    task.finished(ok)
+    last_shp = settings.values[pl.KEY_GLOBFP_LAST_SHP]
+    assert last_shp == task.shp_paths[0]
+    assert os.path.isfile(last_shp)
+
+    # segundo tile en la misma carpeta: `last_dir` queda ambiguo (default "")
+    (target / "tile_999").mkdir()
+    (target / "tile_999" / "otro.shp").touch()
+    assert pa.default_globfp_shp(settings) == ""
+
+    dialog = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog.globfpWidget.filePath() == last_shp
+    assert dialog.useGlobfp.isChecked()
+    assert dialog.useGlobfp.isEnabled()
+    dialog.hide()

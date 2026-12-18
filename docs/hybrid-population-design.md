@@ -26,7 +26,7 @@ el escritor se comparten.
 
 | # | Decisión | Efecto |
 |---|---|---|
-| D-1 | **Alturas 2020 de 3D-GloBFP** (CC BY 4.0) aceptadas como tradeoff: alturas desactualizadas donde hubo torres nuevas. | `building_heights.py` usa GloBFP como fuente principal; GBA (CC BY-NC) queda opt-in con aviso. |
+| D-1 | **Alturas 2020 de 3D-GloBFP** (CC BY 4.0) aceptadas como tradeoff: alturas desactualizadas donde hubo torres nuevas. | `building_heights.py` resuelve alturas con la cadena real `floors` → Overture (`num_floors`/`height_m`) → GloBFP → default; GBA (CC BY-NC) queda opt-in con aviso. |
 | D-2 | **3D-GloBFP bajo demanda por el plugin**: acción «Descargar alturas 3D-GloBFP» (descarga del tile figshare correspondiente, no se empaqueta). | Un tile SHP ~103 MB por grid; el join se hace por solapamiento (STRtree). |
 | D-3 | **shapely como extra `geo` de matsimkit** y bootstrap del plugin instala `matsimkit[geo]`. | Única dependencia nueva; import perezoso con mensaje accionable. |
 | D-4 | **Semilla sintética degenerada** para el IPU (hogares tipológicos desde los propios marginales), documentando el reemplazo por EPH/REDATAM. | Camino B funciona sin microdatos; R2 queda cerrado. |
@@ -467,8 +467,9 @@ fatal si hay población):
 
 CRS: la función asume metros y **no** transforma; el gate `CRS-001`/`CRS-002`
 (comprobación de magnitud de coordenadas) corre en `population_logic.py`
-antes de llamarla. Transformaciones reales via backend `crs.py` en el hilo
-GUI.
+antes de llamarla. Transformaciones reales vía backend `crs.py`; en H2b el
+tile 3D-GloBFP se reproyecta en el worker (`reproject_globfp_records` usa
+`OsrCrsBackend` con lock: seguro fuera del hilo GUI).
 
 ---
 

@@ -106,6 +106,8 @@ __all__ = [
     "GLOBFP_README_URL",
     "PopulationError",
     "KEY_GLOBFP_SHP",
+    "KEY_GLOBFP_LAST_DIR",
+    "KEY_GLOBFP_LAST_SHP",
     "KEY_USE_GLOBFP",
     "resolve_globfp_shp",
     "reproject_globfp_records",
@@ -176,6 +178,10 @@ KEY_FLOORS_FIELD = _KEY_BASE + "floors_field"
 KEY_POI_CATEGORY_FIELD = _KEY_BASE + "poi_category_field"
 KEY_GLOBFP_SHP = _KEY_BASE + "globfp_shp"
 KEY_USE_GLOBFP = _KEY_BASE + "use_globfp"
+#: Ajustes de la descarga 3D-GloBFP (fuera del dominio `population/`):
+#: carpeta destino de la última descarga y .shp concreto del último tile.
+KEY_GLOBFP_LAST_DIR = "QGIS2MATSim/globfp/last_dir"
+KEY_GLOBFP_LAST_SHP = "QGIS2MATSim/globfp/last_shp"
 
 #: Todas las claves del dominio, en orden de diálogo.
 POPULATION_SETTINGS_KEYS = (
@@ -899,7 +905,11 @@ def _globfp_shp_candidates(folder: str) -> list[str]:
         scanned += 1
         if scanned > GLOBFP_MAX_SCAN_DIRS:
             break
-        for inner in sorted(os.listdir(sub)):
+        try:
+            inner_entries = sorted(os.listdir(sub))
+        except OSError:
+            continue
+        for inner in inner_entries:
             candidate = os.path.join(sub, inner)
             if inner.lower().endswith(".shp") and os.path.isfile(candidate):
                 found.append(candidate)
@@ -1061,7 +1071,7 @@ def prepare_globfp_records(inputs, notes):
     queda para el helper puro y para `validate_population_inputs`.)
     """
     notes = notes if notes is not None else []
-    if not inputs.globfp_shp:
+    if not str(inputs.globfp_shp or "").strip():
         return None
     crs = str(inputs.crs or "").strip()
     if is_geographic_crs(crs):
@@ -1141,9 +1151,11 @@ def _check_cancelled(task) -> None:
 def run_pipeline(inputs, *, rng_seed=None, task=None):
     """ORQUESTADOR del flujo híbrido (datos planos SOLO; hilo de worker).
 
-    Orden: H2 (clasificar + repartir) → H4 (semilla degenerada + IPU + CSV
-    canónico) → puente (`load_households_csv`) → ubicación de hogares →
-    H3 (destinos OD/gravitatorio) → H1 (`write_population`, ``.gz``).
+    Orden: H2b (alturas 3D-GloBFP: `prepare_globfp_records` →
+    `apply_heights`) → H2 (`classify_buildings` → `allocate_population`) →
+    H4 (semilla degenerada + IPU + CSV canónico) → puente
+    (`load_households_csv`) → ubicación de hogares → H3 (destinos
+    OD/gravitatorio) → H1 (`write_population`, ``.gz``).
 
     ``task``: `QgsTask` opcional para reportar progreso (setProgress); nunca
     se consulta Qt desde aquí salvo ese setter seguro.

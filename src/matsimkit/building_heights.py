@@ -698,11 +698,17 @@ def allocate_with_heights(
     rng=None,
     fallback_radius_m: float = DEFAULT_FALLBACK_RADIUS_M,
 ) -> AllocationResult:
-    """Conveniencia H2b para el plugin: `apply_heights` + `allocate_population`
-    en una llamada. Los edificios con altura de la cadena entran al reparto
-    de H2 con su peso área×pisos real (los pisos salen de la altura GloBFP).
+    """Conveniencia H2b: `apply_heights` + `allocate_population` en una
+    llamada. NO se usa en el flujo del plugin: `run_pipeline` hace el orden
+    completo `apply_heights` → `classify_buildings` → `allocate_population`.
 
-    Devuelve `AllocationResult` con `heights_report` (campo opcional de
+    OJO: esta conveniencia SALTA `classify_buildings`, así que NO aplica
+    exclusiones por POI ni clasificación de aptitud (esas reglas se perderían
+    en silencio). Para el flujo completo usá el orden inline del pipeline.
+
+    Los edificios con altura de la cadena entran al reparto de H2 con su
+    peso área×pisos real (los pisos salen de la altura GloBFP). Devuelve
+    `AllocationResult` con `heights_report` (campo opcional de
     `AllocationResult`) para reportar los contadores de la cadena. Parámetros
     de reparto idénticos a `allocate_population`; parámetros de lectura
     idénticos a `apply_heights` cuando `records` es una ruta.

@@ -538,6 +538,15 @@ def test_run_pipeline_globfp_folder_resolution(tmp_path):
     assert result["report"]["heights"].get("globfp") == 1
 
 
+def test_run_pipeline_globfp_whitespace_is_absent(tmp_path):
+    """`globfp_shp` de solo espacios = sin tile: no TypeError, heights {}."""
+    result = pl.run_pipeline(
+        _globfp_inputs(tmp_path, shp="   "), rng_seed=7)
+    assert result["report"]["heights"] == {}
+    assert result["report"]["counts"]["persons"] == 150
+    assert os.path.isfile(result["population_path"])
+
+
 def test_run_pipeline_globfp_bad_folder_is_actionable(tmp_path):
     folder = tmp_path / "vacio"
     folder.mkdir()
