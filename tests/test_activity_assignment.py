@@ -16,7 +16,11 @@ from matsimkit import Scenario
 from matsimkit.activity_assignment import (SCHOOL_AGE_MIN, DEFAULT_D0,
                                            DEFAULT_TYPICALS,
                                            ActivityAssignmentError,
-                                           PersonDraft, assign_destinations,
+                                           DEFAULT_CATEGORY_WEIGHTS,
+                                           PersonDraft,
+                                           aggregate_attractor_weights,
+                                           aggregate_attractor_weights_with_report,
+                                           assign_destinations,
                                            draw_end_times, load_households_csv,
                                            load_od_matrix)
 from matsimkit.building_localization import HouseholdPlace
@@ -494,6 +498,172 @@ def test_written_population_roundtrip_attributes(tmp_path):
         xml = fh.read().decode("utf-8")
     assert 'name="householdId"' in xml
     assert 'name="subpopulation"' in xml
+
+
+# ---------------------------------------------------------------- atractores
+
+def _square_wkt(x0, y0, x1, y1):
+    return (f"POLYGON(({x0} {y0}, {x1} {y0}, {x1} {y1}, "
+            f"{x0} {y1}, {x0} {y0}))")
+
+
+def test_aggregate_attractor_weights_polygons_and_category_priority():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones = {"Z1": shapely.from_wkt(_square_wkt(0, 0, 10_000, 10_000))}
+    features = [
+        # capacity gana sobre área×categoría
+        {"category": "Hospital", "capacity": 50.0, "area_m2": 40_000.0,
+         "wkt": _square_wkt(100, 100, 300, 300)},
+        # polígono sin capacity: área × factor (hospital = 3)
+        {"category": "HOSPITAL", "area_m2": 40_000.0,
+         "wkt": _square_wkt(400, 400, 600, 600)},
+        # polígono sin area_m2: se usa el área del WKT (100×50=5000) × 2
+        {"category": "EDUCACIÓN",
+         "wkt": _square_wkt(700, 700, 800, 750)},
+        # punto sin capacity: peso directo por categoría (empleo = 1.5)
+        {"category": "empleo", "wkt": "POINT (1000 1000)"},
+        # categoría desconocida → other (1.0) + nota
+        {"category": "mineria", "wkt": "POINT (1100 1100)"},
+    ]
+    weights, notes = aggregate_attractor_weights(features, zones)
+    assert weights == {"Z1": 50.0 + 120_000.0 + 10_000.0 + 1.5 + 1.0}
+    assert any("categoría desconocida" in note for note in notes)
+    assert DEFAULT_CATEGORY_WEIGHTS["hospital"] == 3.0
+    assert DEFAULT_CATEGORY_WEIGHTS["other"] == 1.0
+
+
+def test_aggregate_attractor_weights_out_of_zones_counted():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones = {"Z1": shapely.from_wkt(_square_wkt(0, 0, 1_000, 1_000))}
+    features = [
+        {"category": "hospital", "wkt": "POINT (50 50)"},
+        {"category": "hospital", "wkt": "POINT (50000 50000)"},
+        {"category": "comercio", "wkt": "POINT (60000 60000)"},
+    ]
+    weights, notes, stats = aggregate_attractor_weights_with_report(
+        features, zones)
+    assert weights == {"Z1": 3.0}
+    assert "2 atractor(es) fuera de las zonas" in notes
+    assert stats == {
+        "capacity": 0, "area": 0, "category": 1,
+        "fallback_zones": 0, "features_out": 2,
+    }
+
+
+def test_aggregate_attractor_weights_capacity_invalid_and_accented_category():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones = {"Z1": shapely.from_wkt(_square_wkt(0, 0, 1_000, 1_000))}
+    features = [
+        {"category": "hospital", "capacity": 0, "wkt": "POINT (10 10)"},
+        {"category": "hospital", "capacity": -5, "wkt": "POINT (20 10)"},
+        {"category": "hospital", "capacity": float("nan"),
+         "wkt": "POINT (30 10)"},
+        {"category": "hospital", "capacity": float("inf"),
+         "wkt": "POINT (40 10)"},
+        {"category": "hospital", "capacity": "abc",
+         "wkt": "POINT (50 10)"},
+        # acento real: normaliza a "comercio" (1.5)
+        {"category": "COMÉRCIO", "wkt": "POINT (60 10)"},
+    ]
+    weights, notes = aggregate_attractor_weights(features, zones)
+    assert weights == {"Z1": 5 * 3.0 + 1.5}
+    assert not notes
+
+
+def test_aggregate_attractor_polygon_major_intersection_and_tangency():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones = {
+        "Z1": shapely.from_wkt(_square_wkt(0, 0, 1_000, 1_000)),
+        "Z2": shapely.from_wkt(_square_wkt(1_000, 0, 2_000, 1_000)),
+    }
+    features = [
+        # cruza Z1/Z2, pero la mayor intersección positiva es con Z2
+        {"category": "hospital", "capacity": 10.0,
+         "wkt": _square_wkt(900, 100, 1_500, 300)},
+        # tangencia exacta con el borde x=2000 de Z2: área de solape 0
+        {"category": "hospital", "capacity": 20.0,
+         "wkt": _square_wkt(2_000, 100, 2_100, 200)},
+    ]
+    weights, notes, stats = aggregate_attractor_weights_with_report(
+        features, zones)
+    assert weights == {"Z2": 10.0}
+    assert stats["features_out"] == 1
+    assert stats["capacity"] == 1
+    assert "1 atractor(es) fuera de las zonas" in notes
+
+
+def test_aggregate_attractor_invalid_wkt_has_separate_note():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones = {"Z1": shapely.from_wkt(_square_wkt(0, 0, 1_000, 1_000))}
+    features = [
+        {"category": "hospital", "capacity": 5.0, "wkt": "NOT_A_WKT"},
+        {"category": "hospital", "capacity": 7.0, "wkt": "POINT (50 50)"},
+        {"category": "hospital", "capacity": 9.0, "wkt": "POINT (9999 9999)"},
+    ]
+    weights, notes, stats = aggregate_attractor_weights_with_report(
+        features, zones)
+    assert weights == {"Z1": 7.0}
+    assert stats["features_out"] == 1
+    assert "1 atractor(es) con geometría inválida" in notes
+    assert "1 atractor(es) fuera de las zonas" in notes
+
+
+def test_aggregate_attractor_capacity_changes_gravity_destination_counts():
+    pytest.importorskip("shapely", reason="agregación de atractores requiere shapely")
+    import shapely
+
+    zones_geom = {
+        "Z0": shapely.from_wkt(_square_wkt(-500, -500, 500, 500)),
+        "Z1": shapely.from_wkt(_square_wkt(1_000, -500, 2_000, 500)),
+        "Z2": shapely.from_wkt(_square_wkt(-2_000, -500, -1_000, 500)),
+    }
+    zone_points = {
+        "Z0": (0.0, 0.0),
+        "Z1": (1_500.0, 0.0),
+        "Z2": (-1_500.0, 0.0),
+    }
+    features = [
+        {"category": "empleo", "capacity": 100.0, "wkt": "POINT (1500 0)"},
+        {"category": "empleo", "capacity": 300.0, "wkt": "POINT (-1500 0)"},
+    ]
+    weights, _ = aggregate_attractor_weights(features, zones_geom)
+    assert weights == {"Z1": 100.0, "Z2": 300.0}
+
+    n = 1_000
+    places = [HouseholdPlace(
+        household_id=f"h{i}", building_id=f"b{i}", zone_id="Z0",
+        x=0.1, y=0.1) for i in range(n)]
+    households = {
+        f"h{i}": [PersonDraft(pid=f"p{i}", age=40, employed=True)]
+        for i in range(n)}
+
+    def count_destinations(attractors):
+        plans = assign_destinations(
+            places, households, attractors=attractors,
+            zone_points=zone_points, rng=random.Random(7))
+        counts = {"Z1": 0, "Z2": 0}
+        for plan in plans:
+            work = next(act for act in plan.plan
+                        if isinstance(act, Act) and act.type == "work")
+            counts["Z1" if work.x > 0 else "Z2"] += 1
+        return counts
+
+    equal = count_destinations({"Z1": 300.0, "Z2": 300.0})
+    weighted = count_destinations(weights)
+    # con pesos 100:300 la proporción de destinos sigue ~1:3
+    share_z2 = weighted["Z2"] / n
+    assert 0.70 <= share_z2 <= 0.80
+    assert weighted["Z2"] > equal["Z2"] + 100
 
 
 # ---------------------------------------------------------------- escala

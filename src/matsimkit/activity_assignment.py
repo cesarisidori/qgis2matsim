@@ -49,7 +49,8 @@ OD deben matchear `zone_points` y las desconocidas son error accionable
 `SCHOOL_AGE_MIN`) produce un plan de actividad única `home` (válido: POP-006
 no aplica porque el plan no continúa).
 
-Puro: sin QGIS/PyQt, solo stdlib (csv + random).
+Puro: sin QGIS/PyQt; stdlib (csv + random + unicodedata) y shapely solo
+de forma perezosa en `aggregate_attractor_weights`.
 """
 
 from __future__ import annotations
@@ -73,6 +74,9 @@ __all__ = [
     "load_households_csv",
     "assign_destinations",
     "draw_end_times",
+    "DEFAULT_CATEGORY_WEIGHTS",
+    "aggregate_attractor_weights",
+    "aggregate_attractor_weights_with_report",
     "DEFAULT_D0",
     "DEFAULT_TYPICALS",
     "SCHOOL_AGE_MIN",
@@ -90,6 +94,24 @@ DEFAULT_TYPICALS: dict[str, str] = {"work": "08:00:00", "education": "06:00:00"}
 
 #: Edad escolar mínima: estudiante con ``age < 6`` no viaja (plan home único).
 SCHOOL_AGE_MIN = 6
+
+#: Pesos por categoría de atractor (H3, cadena de prioridad de
+#: `aggregate_attractor_weights`): se resuelven case/acentos-insensitive y las
+#: categorías desconocidas caen a ``"other"`` (con nota en el reporte).
+DEFAULT_CATEGORY_WEIGHTS: dict[str, float] = {
+    "hospital": 3.0,
+    "salud": 3.0,
+    "universidad": 2.5,
+    "educacion": 2.0,
+    "comercio": 1.5,
+    "empleo": 1.5,
+    "industria": 1.5,
+    "oficina": 1.5,
+    "gobierno": 1.0,
+    "deporte": 1.0,
+    "recreacion": 1.0,
+    "other": 1.0,
+}
 
 #: Propósitos ruteables y sus sinónimos en la columna `proposito` del CSV.
 _PURPOSE_SYNONYMS = {
@@ -728,3 +750,207 @@ def _destination(origin: str, purpose: str, od, attractors,
         return None
     positive = [(z, w) for z, w in weighted if w > 0]
     return _choose(positive or weighted, rng)
+
+
+# --------------------------------------------------------------------------- #
+# Capa de atractores (H3): features → pesos agregados por zona
+
+def _shapely_for_attractors():
+    """Import perezoso de shapely (patrón H2/H2b)."""
+    try:
+        import shapely
+    except ImportError as exc:  # pragma: no cover - entorno sin extra geo
+        raise ActivityAssignmentError(
+            "aggregate_attractor_weights requiere 'shapely' (extra 'geo'): "
+            "instalá el extra o cargá la capa de atractores desde QGIS.") from exc
+    return shapely
+
+
+def _fold_category(value) -> str:
+    """Categoría comparable: minúsculas, sin acentos y sin espacios extremos."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.strip().lower()
+
+
+def _attractor_zone(geometry, zones, sp) -> str | None:
+    """Zona que contiene al atractor: puntos → `covers`; polígonos → mayor
+    intersección positiva. Empates resueltos por zone_id ascendente."""
+    if geometry.is_empty:
+        return None
+    geom_type = geometry.geom_type
+    if geom_type in ("Point", "MultiPoint"):
+        point = geometry if geom_type == "Point" \
+            else geometry.representative_point()
+        for zone_id in sorted(zones):
+            zone_geom = zones[zone_id]
+            if zone_geom is None:
+                continue
+            try:
+                if zone_geom.covers(point):
+                    return zone_id
+            except Exception:  # noqa: BLE001 - geometría singular: probar contains
+                try:
+                    if zone_geom.contains(point):
+                        return zone_id
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+    if geom_type in ("Polygon", "MultiPolygon"):
+        best_zone = None
+        best_area = 0.0
+        for zone_id in sorted(zones):
+            zone_geom = zones[zone_id]
+            if zone_geom is None:
+                continue
+            try:
+                overlap = float(sp.area(geometry.intersection(zone_geom)))
+            except Exception:  # noqa: BLE001 - zona inválida: se ignora
+                continue
+            if overlap > best_area:
+                best_area = overlap
+                best_zone = zone_id
+        return best_zone
+    return None
+
+
+def _attractor_weight(feature, geometry, sp):
+    """Peso de UNA feature y su fuente, con la cadena de prioridad documentada:
+
+    1. ``capacity`` mapeada y float > 0 → peso = capacity.
+    2. polígono sin capacity válida → peso = área × factor de categoría.
+    3. resto (puntos sin capacity, polígonos sin área > 0) → peso = factor.
+    """
+    raw_category = feature.get("category")
+    category = _fold_category(raw_category)
+    unknown = bool(category) and category not in DEFAULT_CATEGORY_WEIGHTS
+    if not category or unknown:
+        category = "other"
+    factor = DEFAULT_CATEGORY_WEIGHTS[category]
+
+    raw_capacity = feature.get("capacity")
+    if raw_capacity is not None and raw_capacity != "":
+        try:
+            capacity = float(raw_capacity)
+        except (TypeError, ValueError):
+            capacity = None
+        if capacity is not None and math.isfinite(capacity) and capacity > 0:
+            return capacity, "capacity", unknown
+
+    if geometry.geom_type in ("Polygon", "MultiPolygon"):
+        area = None
+        raw_area = feature.get("area_m2")
+        if raw_area is not None and raw_area != "":
+            try:
+                candidate = float(raw_area)
+            except (TypeError, ValueError):
+                candidate = None
+            if candidate is not None and math.isfinite(candidate) \
+                    and candidate > 0:
+                area = candidate
+        if area is None:
+            try:
+                candidate = float(sp.area(geometry))
+            except Exception:  # noqa: BLE001 - geometría inválida
+                candidate = 0.0
+            if math.isfinite(candidate) and candidate > 0:
+                area = candidate
+        if area is not None:
+            return area * factor, "area", unknown
+
+    return factor, "category", unknown
+
+
+def _aggregate_attractor_weights(attractor_features, zones):
+    """Implementación común: devuelve ``(weights, notes, stats)``."""
+    sp = _shapely_for_attractors()
+    zones = dict(zones or {})
+    stats = {"capacity": 0, "area": 0, "category": 0,
+             "fallback_zones": 0, "features_out": 0}
+    notes: list[str] = []
+    weights: dict[str, float] = {}
+    unknown_categories = 0
+    invalid_geometry = 0
+    for feature in attractor_features or ():
+        if not isinstance(feature, Mapping):
+            invalid_geometry += 1
+            continue
+        wkt = feature.get("wkt")
+        geometry = None
+        if wkt:
+            try:
+                geometry = sp.from_wkt(str(wkt))
+            except Exception:  # noqa: BLE001 - WKT roto: geometría inválida
+                geometry = None
+        if geometry is None or geometry.is_empty:
+            invalid_geometry += 1
+            continue
+        zone_id = _attractor_zone(geometry, zones, sp)
+        if zone_id is None:
+            stats["features_out"] += 1
+            continue
+        weight, source, unknown = _attractor_weight(feature, geometry, sp)
+        if unknown:
+            unknown_categories += 1
+        stats[source] += 1
+        weights[zone_id] = weights.get(zone_id, 0.0) + float(weight)
+    stats["fallback_zones"] = sum(1 for z in zones if z not in weights)
+    if stats["features_out"]:
+        notes.append(
+            f"{stats['features_out']} atractor(es) fuera de las zonas")
+    if invalid_geometry:
+        notes.append(
+            f"{invalid_geometry} atractor(es) con geometría inválida")
+    if unknown_categories:
+        notes.append(
+            f"{unknown_categories} atractor(es) con categoría desconocida: "
+            "se usa 'other'.")
+    return weights, notes, stats
+
+
+def aggregate_attractor_weights(attractor_features, zones):
+    """Agrega atractores H3 por zona de radio.
+
+    Insumos:
+    - ``attractor_features``: dicts planos ``{"category", "capacity"?,
+      "area_m2"?, "wkt"}`` ya reproyectados al CRS del proyecto. ``area_m2``
+      es opcional y solo aplica a polígonos; si falta se usa el área del WKT.
+    - ``zones``: ``{zone_id: shapely_polygon}`` de los radios (CRS plano).
+
+    Asignación a zona: puntos → la zona que los cubre; polígonos → la zona con
+    la mayor intersección positiva. Un feature sin solape (o WKT inválido) se
+    descarta y se cuenta con la nota ``"N atractor(es) fuera de las zonas"``.
+
+    Cadena EXACTA de prioridad del peso de CADA feature:
+    1. ``capacity`` mapeada y float > 0 → peso = ``capacity``.
+    2. polígono sin ``capacity`` válida → peso = ``área_m2`` × factor de
+       categoría (``DEFAULT_CATEGORY_WEIGHTS``); si ``area_m2`` no viene o no
+       es > 0, se usa el área del polígono WKT.
+    3. resto (puntos sin capacity, polígonos sin área > 0) → peso = factor de
+       categoría tal cual.
+
+    Categorías: resolución case/acentos-insensitive contra
+    ``DEFAULT_CATEGORY_WEIGHTS``; desconocidas → ``"other"`` y nota contada.
+
+    Devuelve ``(weights, notes)``: ``weights`` es ``{zone_id: suma}`` solo
+    con las zonas que recibieron ≥1 feature (las demás no aparecen y quedan
+    cubiertas por el fallback del caller); ``notes`` son strings para el
+    reporte.
+    """
+    weights, notes, _ = _aggregate_attractor_weights(
+        attractor_features, zones)
+    return weights, notes
+
+
+def aggregate_attractor_weights_with_report(attractor_features, zones):
+    """Igual que `aggregate_attractor_weights` pero devuelve también el
+    desglose para ``report["attractors"]``:
+
+    ``(weights, notes, {"capacity", "area", "category", "fallback_zones",
+    "features_out"})``. Los contadores ``capacity``/``area``/``category``
+    cuentan features asignados según la rama que fijó su peso;
+    ``fallback_zones`` cuenta zonas sin features que caen al atractor por
+    zona/población; ``features_out`` cuenta features descartados por no caer
+    en ninguna zona (o WKT inválido).
+    """
+    return _aggregate_attractor_weights(attractor_features, zones)

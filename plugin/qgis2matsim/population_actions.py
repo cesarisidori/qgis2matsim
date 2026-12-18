@@ -29,6 +29,7 @@ sus callbacks y libera la referencia, de modo que `unload()` pueda
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import zipfile
@@ -44,6 +45,7 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
 from qgis.gui import (QgsFieldComboBox, QgsFileWidget, QgsMapLayerComboBox)
 
 from .plugin_tasks import _CallbackTask
+from .qt_compat import GEOMETRY_POLYGON
 from .population_logic import (
     PopulationError,
     PopulationInputs,
@@ -52,10 +54,15 @@ from .population_logic import (
     KEY_GLOBFP_LAST_DIR,
     KEY_GLOBFP_LAST_SHP,
     KEY_USE_GLOBFP,
+    POPULATION_MODE_DENSITY_HA,
+    POPULATION_MODE_DENSITY_KM2,
+    POPULATION_MODE_POPULATION,
+    POPULATION_MODES,
     parse_setting_bool,
     resolve_globfp_shp,
     save_population_settings,
     stored_population_settings,
+    suggest_zone_fields,
     validate_bbox,
     validate_population_inputs,
 )
@@ -206,8 +213,37 @@ def _transform_for(layer):
                                   QgsProject.instance())
 
 
-def _wkt_of_geometry(feature, transform):
-    """WKT del punto/polígono del feature, reproyectado al CRS del proyecto."""
+def _straighten_geometry(geometry):
+    """Segmenta curvas (CircularString/CurvePolygon) en sitio si hace falta.
+
+    Devuelve ``False`` si la geometría requiere segmentarse y no se pudo
+    convertir (fallback: el feature se salta con warning contado).
+    """
+    requires = getattr(
+        geometry, "requiresConversionToStraightSegments", None)
+    try:
+        curved = bool(requires()) if callable(requires) else False
+    except Exception:  # noqa: BLE001
+        curved = False
+    if not curved:
+        return True
+    convert = getattr(geometry, "convertToStraightSegment", None)
+    if not callable(convert):
+        return False
+    try:
+        convert()
+    except Exception:  # noqa: BLE001 - conversión fallida
+        return False
+    after = getattr(
+        geometry, "requiresConversionToStraightSegments", None)
+    try:
+        return not bool(after()) if callable(after) else True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _geometry_in_project(feature, transform):
+    """Geometría del feature en el CRS del proyecto (o ``None`` si inválida)."""
     geometry = feature.geometry()
     if geometry is None or geometry.isEmpty():
         return None
@@ -216,12 +252,23 @@ def _wkt_of_geometry(feature, transform):
             geometry.transform(transform)
         except Exception:  # noqa: BLE001 - geometría fuera del área del CRS
             return None
+    if not _straighten_geometry(geometry):
+        return None
+    return geometry
+
+
+def _wkt_of_geometry(feature, transform):
+    """WKT del punto/polígono del feature, reproyectado al CRS del proyecto."""
+    geometry = _geometry_in_project(feature, transform)
+    if geometry is None:
+        return None
     return geometry.constGet().asWkt()
 
 
 def extract_radios(layer, *, zone_field, population_field,
                    households_field="", attractor_field="",
-                   variables_fields=()):
+                   variables_fields=(),
+                   population_mode=POPULATION_MODE_POPULATION):
     """Radios → dicts planos (GUI): zone_id, population, variables y WKT.
 
     SOLO los campos listados en ``variables_fields`` pasan como variables
@@ -230,25 +277,60 @@ def extract_radios(layer, *, zone_field, population_field,
     degenerada uniforme 1-4); mapearlas es para un `spec` de
     `build_dims_from_variables` (H6/documentado allí).
 
+    ``population_mode``: ``"population"`` (default, el campo se castea a int)
+    o ``"density_ha"`` / ``"density_km2"`` (el campo es densidad y
+    ``population = densidad × área_m² / 10000`` o ``/ 1e6``, redondeada a
+    entero; el área es la del polígono ya en el CRS del proyecto). Densidad
+    no numérica/negativa o área ≤ 0 ⇒ warning contado y ``population=None``
+    (el pipeline lo reporta como insumo faltante, igual que hoy).
+
     Devuelve ``(rows, attractors, warnings)``; un feature sin geometría
     válida o sin zone_id NO se descarta en silencio: queda contado en
     ``warnings``.
     """
+    if population_mode not in POPULATION_MODES:
+        raise PopulationError(
+            f"Modo de población desconocido: {population_mode!r}.")
     rows, attractors, warnings = [], {}, []
     transform = _transform_for(layer)
     dropped_geo = dropped_id = 0
+    invalid_density = invalid_area = overflow_density = 0
     mapped = {zone_field, population_field, households_field,
               attractor_field}
+    density_mode = population_mode != POPULATION_MODE_POPULATION
     for feature in layer.getFeatures():
-        wkt = _wkt_of_geometry(feature, transform)
-        if wkt is None:
+        geometry = _geometry_in_project(feature, transform)
+        if geometry is None:
             dropped_geo += 1
             continue
+        wkt = geometry.constGet().asWkt()
         zone_id = _field_value(feature, zone_field, str)
         if not zone_id:
             dropped_id += 1
             continue
-        population = _field_value(feature, population_field, int)
+        if not density_mode:
+            population = _field_value(feature, population_field, int)
+        else:
+            density = _field_value(feature, population_field, float)
+            if (density is None or not math.isfinite(density)
+                    or density < 0):
+                invalid_density += 1
+                population = None
+            else:
+                area_m2 = float(geometry.area())
+                if not math.isfinite(area_m2) or area_m2 <= 0:
+                    invalid_area += 1
+                    population = None
+                else:
+                    divisor = 10000.0 \
+                        if population_mode == POPULATION_MODE_DENSITY_HA \
+                        else 1_000_000.0
+                    product = density * area_m2
+                    if not math.isfinite(product):
+                        overflow_density += 1
+                        population = None
+                    else:
+                        population = int(round(product / divisor))
         variables = {}
         for name in variables_fields or ():
             if name in mapped or name in variables:
@@ -278,6 +360,18 @@ def extract_radios(layer, *, zone_field, population_field,
         warnings.append(
             f"{dropped_id} radio(s) sin {zone_field!r} (valor vacío): se "
             "saltan y quedan en el reporte.")
+    if invalid_density:
+        warnings.append(
+            f"{invalid_density} radio(s) con densidad no numérica o negativa: "
+            "population vacía (se reporta y el pipeline la rechaza).")
+    if invalid_area:
+        warnings.append(
+            f"{invalid_area} radio(s) con área ≤ 0 para densidad: population "
+            "vacía (se reporta y el pipeline la rechaza).")
+    if overflow_density:
+        warnings.append(
+            f"{overflow_density} radio(s) con densidad×área no finita: "
+            "population vacía (se reporta y el pipeline la rechaza).")
     return rows, attractors, warnings
 
 
@@ -325,6 +419,72 @@ def extract_pois(layer, *, category_field=""):
     return rows, warnings
 
 
+def extract_attractors(layer, *, category_field="", capacity_field=""):
+    """Atractores → dicts planos (GUI): category, capacity?, area_m2?, WKT.
+
+    Allowlist explícita: solo ``category_field`` y ``capacity_field`` se
+    leen del feature (nada de passthrough silencioso). Categoría vacía ⇒
+    ``"other"``. ``capacity_field`` vacío ⇒ no se lee; valor no numérico,
+    no finito o ≤ 0 ⇒ se omite ``capacity`` con warning contado (la cadena
+    de pesos pura sigue sin capacity). Polígonos incluyen ``area_m2`` en el
+    CRS del proyecto; puntos no. Features sin geometría se saltan con
+    warning contado.
+    """
+    rows, warnings = [], []
+    transform = _transform_for(layer)
+    dropped_geo = nonnumeric_capacity = 0
+    layer_fields = set(layer.fields().names())
+    if category_field and category_field not in layer_fields:
+        warnings.append(
+            f"Aviso: el campo '{category_field}' no existe en la capa "
+            f"'{layer.name()}': se ignora (categoría 'other').")
+        category_field = ""
+    if capacity_field and capacity_field not in layer_fields:
+        warnings.append(
+            f"Aviso: el campo '{capacity_field}' no existe en la capa "
+            f"'{layer.name()}': se ignora (se usa la cadena sin capacity).")
+        capacity_field = ""
+    for feature in layer.getFeatures():
+        geometry = _geometry_in_project(feature, transform)
+        if geometry is None:
+            dropped_geo += 1
+            continue
+        row = {
+            "category": (
+                str(_field_value(feature, category_field, str) or "")
+                .strip() or "other"),
+            "wkt": geometry.constGet().asWkt(),
+        }
+        is_polygon = geometry.type() == GEOMETRY_POLYGON
+        if is_polygon:
+            row["area_m2"] = float(geometry.area())
+        if capacity_field:
+            raw_capacity = None
+            try:
+                raw_capacity = feature[capacity_field]
+            except Exception:  # noqa: BLE001 - campo ausente
+                raw_capacity = None
+            if raw_capacity is not None and str(raw_capacity).strip() != "":
+                try:
+                    capacity = float(raw_capacity)
+                except (TypeError, ValueError):
+                    capacity = None
+                if (capacity is not None and math.isfinite(capacity)
+                        and capacity > 0):
+                    row["capacity"] = capacity
+                else:
+                    nonnumeric_capacity += 1
+        rows.append(row)
+    if dropped_geo:
+        warnings.append(
+            f"{dropped_geo} atractor(es) sin geometría: se saltan.")
+    if nonnumeric_capacity:
+        warnings.append(
+            f"{nonnumeric_capacity} atractor(es) con capacity no numérica o "
+            "≤ 0: se ignora capacity y se usa la cadena sin capacity.")
+    return rows, warnings
+
+
 def _crs_is_geographic(crs) -> bool:
     """Aviso GUI de CRS geográfico (pattern `project_actions`)."""
     type_fn = getattr(crs, "type", None)
@@ -343,8 +503,14 @@ def _crs_is_geographic(crs) -> bool:
 #: Campos que el diálogo restaura/guarda (todos los combos de campos).
 _FIELD_WIDGETS = ("zoneField", "populationField", "householdsField",
                   "attractorField", "heightField", "floorsField",
-                  "poiCategoryField")
-_LAYER_WIDGETS = ("radiosCombo", "buildingsCombo", "poisCombo")
+                  "poiCategoryField", "attractorCategoryField",
+                  "attractorCapacityField")
+_LAYER_WIDGETS = ("radiosCombo", "buildingsCombo", "poisCombo",
+                  "attractorsCombo")
+
+#: Widgets de la capa de zonas que reciben autocompletado de alias.
+_ZONE_FIELD_WIDGETS = ("zoneField", "populationField", "householdsField",
+                       "attractorField")
 
 
 class PopulationDialog(QDialog):
@@ -358,6 +524,9 @@ class PopulationDialog(QDialog):
         self.result_summary = None
         self.task = None
         self._closed = False
+        self._restoring_settings = False
+        self._updating_fields = False
+        self._manual_fields = set()
         self.setWindowTitle(ACTION_TITLE)
         self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
@@ -367,15 +536,40 @@ class PopulationDialog(QDialog):
         self.radiosCombo = _layer_combo()
         form.addRow("Capa de radios censales", self.radiosCombo)
         self.zoneField = _field_combo()
+        self.zoneField.setToolTip(
+            "Campo identificador de la zona. Se autocompleta con la "
+            "sugerencia de alias al elegir la capa de radios; editable a "
+            "mano (una elección manual no se pisa al cambiar de capa).")
         form.addRow("Campo zone id", self.zoneField)
         self.populationField = _field_combo()
+        self.populationField.setToolTip(
+            "Campo de población o de densidad según «Población de zonas». "
+            "Se autocompleta con la sugerencia de alias al elegir la capa "
+            "de radios; editable a mano.")
         form.addRow("Campo population", self.populationField)
+        self.populationModeCombo = QComboBox()
+        self.populationModeCombo.addItem(
+            "Campo de población", POPULATION_MODE_POPULATION)
+        self.populationModeCombo.addItem(
+            "Densidad (hab/ha)", POPULATION_MODE_DENSITY_HA)
+        self.populationModeCombo.addItem(
+            "Densidad (hab/km²)", POPULATION_MODE_DENSITY_KM2)
+        self.populationModeCombo.setToolTip(
+            "Interpretación del campo de población de zonas: conteo de "
+            "personas (default) o densidad (hab/ha o hab/km²); con densidad "
+            "population = densidad × área_m² / 10000 (ha) o / 1e6 (km²), "
+            "usando el área del polígono en el CRS del proyecto.")
+        form.addRow("Población de zonas", self.populationModeCombo)
         self.householdsField = _field_combo(optional=True)
+        self.householdsField.setToolTip(
+            "Campo opcional de hogares de la zona. Se autocompleta con la "
+            "sugerencia de alias al elegir la capa; editable a mano.")
         form.addRow("Campo hogares (opcional)", self.householdsField)
         self.attractorField = _field_combo(optional=True)
         self.attractorField.setToolTip(
             "Campo opcional del radio con el atractor por zona (empleo). "
-            "Vacío = población del radio como atractor.")
+            "Se autocompleta con la sugerencia de alias al elegir la capa; "
+            "editable a mano. Vacío = población del radio como atractor.")
         form.addRow("Campo atractor (opcional)", self.attractorField)
         # --- edificios
         self.buildingsCombo = _layer_combo()
@@ -399,6 +593,29 @@ class PopulationDialog(QDialog):
         form.addRow("Capa de POIs (opcional)", self.poisCombo)
         self.poiCategoryField = _field_combo(optional=True)
         form.addRow("Campo categoría POI", self.poiCategoryField)
+        # --- atractores (opcional)
+        form.addRow(QLabel("<b>Atractores (opcional)</b>"))
+        self.attractorsCombo = _layer_combo()
+        self.attractorsCombo.setToolTip(
+            "Capa opcional de atractores (puntos o polígonos con categoría "
+            "y/o capacidad) que pondera los destinos H3 por zona. NO "
+            "reemplaza a la capa de POIs: los POIs excluyen edificios no "
+            "aptos en la aptitud; los atractores ponderan destinos.")
+        form.addRow("Capa de atractores (opcional)", self.attractorsCombo)
+        self.attractorCategoryField = _field_combo(optional=True)
+        self.attractorCategoryField.setToolTip(
+            "Campo de categoría del atractor (hospital, salud, universidad, "
+            "educación, comercio, empleo, industria, oficina, gobierno, "
+            "deporte, recreación; desconocidas → 'other'). Vacío → 'other'.")
+        form.addRow("Campo categoría atractor",
+                    self.attractorCategoryField)
+        self.attractorCapacityField = _field_combo(optional=True)
+        self.attractorCapacityField.setToolTip(
+            "Campo opcional de capacidad del atractor (float > 0). Si falta "
+            "o no es numérica se usa área×categoría (polígonos) o el peso "
+            "por categoría (puntos).")
+        form.addRow("Campo capacidad atractor (opcional)",
+                    self.attractorCapacityField)
         # --- OD
         self.odWidget = _file_widget(filter_text=OD_FILTER)
         form.addRow("Matriz OD (CSV, opcional)", self.odWidget)
@@ -441,15 +658,125 @@ class PopulationDialog(QDialog):
         self._buttons = buttons
         layout.addWidget(buttons)
 
-        self.radiosCombo.layerChanged.connect(self.zoneField.setLayer)
-        self.radiosCombo.layerChanged.connect(self.populationField.setLayer)
-        self.radiosCombo.layerChanged.connect(self.householdsField.setLayer)
-        self.radiosCombo.layerChanged.connect(self.attractorField.setLayer)
+        self.radiosCombo.layerChanged.connect(
+            self._on_radios_layer_changed)
+        for widget_name in _ZONE_FIELD_WIDGETS:
+            combo = getattr(self, widget_name)
+            combo.currentTextChanged.connect(
+                lambda _text, name=widget_name: self._on_field_edited(name))
+        self.populationModeCombo.currentIndexChanged.connect(
+            self._on_population_mode_changed)
         self.buildingsCombo.layerChanged.connect(self.heightField.setLayer)
         self.buildingsCombo.layerChanged.connect(self.floorsField.setLayer)
         self.poisCombo.layerChanged.connect(self.poiCategoryField.setLayer)
+        self.attractorsCombo.layerChanged.connect(
+            self.attractorCategoryField.setLayer)
+        self.attractorsCombo.layerChanged.connect(
+            self.attractorCapacityField.setLayer)
         self.globfpWidget.fileChanged.connect(self._sync_globfp_checkbox)
         self._restore_settings()
+
+    # ------------------------------------------------ autocompletado zonas
+
+    def _current_population_mode(self):
+        data = self.populationModeCombo.currentData()
+        if data in POPULATION_MODES:
+            return str(data)
+        return POPULATION_MODE_POPULATION
+
+    def _set_population_mode(self, mode):
+        if mode not in POPULATION_MODES:
+            mode = POPULATION_MODE_POPULATION
+        index = self.populationModeCombo.findData(mode)
+        if index >= 0:
+            self.populationModeCombo.setCurrentIndex(index)
+
+    def _on_field_edited(self, widget_name):
+        """Marca elección manual del usuario (no la pisa el autocompletado)."""
+        if self._updating_fields or self._restoring_settings:
+            return
+        self._manual_fields.add(widget_name)
+
+    def _on_population_mode_changed(self, *_args):
+        if self._updating_fields or self._restoring_settings:
+            return
+        self._apply_zone_field_suggestions()
+
+    def _on_radios_layer_changed(self, layer=None):
+        """Re-ancla los combos de campos y autocompleta sugerencias."""
+        names = set(layer.fields().names()) if layer is not None else set()
+        # Limpiar el flag manual SOLO de combos cuyo campo elegido no existe
+        # en la capa nueva (si el campo sí existe, la elección se preserva).
+        for widget_name in list(self._manual_fields):
+            if widget_name not in _ZONE_FIELD_WIDGETS:
+                continue
+            combo = getattr(self, widget_name)
+            current = combo.currentField()
+            if current == "" and combo.allowEmptyFieldName():
+                continue  # vaciar un campo opcional es elección manual válida
+            if current not in names:
+                self._manual_fields.discard(widget_name)
+        self._updating_fields = True
+        try:
+            for widget_name in _ZONE_FIELD_WIDGETS:
+                getattr(self, widget_name).setLayer(layer)
+        finally:
+            self._updating_fields = False
+        if self._restoring_settings:
+            return
+        self._apply_zone_field_suggestions(layer)
+
+    def _set_auto_field(self, widget_name, target):
+        combo = getattr(self, widget_name)
+        target = target or ""
+        current = combo.currentField()
+        if target:
+            if current == target:
+                return
+            self._updating_fields = True
+            try:
+                combo.setField(target)
+            finally:
+                self._updating_fields = False
+            self._manual_fields.discard(widget_name)
+        elif current:
+            self._updating_fields = True
+            try:
+                combo.setField("")
+            finally:
+                self._updating_fields = False
+            self._manual_fields.discard(widget_name)
+
+    def _apply_zone_field_suggestions(self, layer=None):
+        """Autocompleta alias ES+EN sin pisar elecciones manuales."""
+        layer = layer if layer is not None \
+            else self.radiosCombo.currentLayer()
+        names = list(layer.fields().names()) if layer is not None else []
+        names_set = set(names)
+        suggestion = suggest_zone_fields(names)
+        mode = self._current_population_mode()
+        population_key = "density" \
+            if mode in (POPULATION_MODE_DENSITY_HA,
+                        POPULATION_MODE_DENSITY_KM2) \
+            else "population"
+        targets = {
+            "zoneField": suggestion["zone"],
+            "populationField": suggestion[population_key],
+            "householdsField": suggestion["households"],
+            "attractorField": suggestion["attractor"],
+        }
+        for widget_name, target in targets.items():
+            combo = getattr(self, widget_name)
+            current = combo.currentField()
+            if widget_name in self._manual_fields:
+                # En opcionales, vaciar también es elección manual: respetar.
+                if current == "" and combo.allowEmptyFieldName():
+                    continue
+                if current and current in names_set:
+                    continue
+                # campo manual ausente en la capa nueva: se descarta el flag
+                self._manual_fields.discard(widget_name)
+            self._set_auto_field(widget_name, target)
 
     def _sync_globfp_checkbox(self, path=""):
         """Sin tile elegido la casilla GloBFP no aplica; el widget sigue
@@ -460,10 +787,20 @@ class PopulationDialog(QDialog):
 
     def _restore_settings(self):
         """Restaura capas, TODOS los combos de campos y los archivos."""
+        self._restoring_settings = True
+        try:
+            self._restore_settings_body()
+        finally:
+            self._restoring_settings = False
+        self._apply_zone_field_suggestions()
+
+    def _restore_settings_body(self):
         values = stored_population_settings(self._settings)
         seed = values.get("seed")
         self.seedSpin.setValue(-1 if seed is None else seed)
         self.modeCombo.setCurrentText(values.get("mode") or "auto")
+        self._set_population_mode(
+            values.get("population_mode") or POPULATION_MODE_POPULATION)
         self.outWidget.setFilePath(values.get("output_dir") or "")
         self.odWidget.setFilePath(values.get("od_csv") or "")
         # alturas 3D-GloBFP: default = .shp concreto del último tile
@@ -488,7 +825,8 @@ class PopulationDialog(QDialog):
         # capas: por nombre (el modelo de QgsMapLayerComboBox guarda el texto)
         for widget_name, key in (("radiosCombo", "radios_layer"),
                                  ("buildingsCombo", "buildings_source"),
-                                 ("poisCombo", "pois_layer")):
+                                 ("poisCombo", "pois_layer"),
+                                 ("attractorsCombo", "attractors_layer")):
             combo = getattr(self, widget_name)
             name = values.get(key) or ""
             index = combo.findText(name)
@@ -505,58 +843,72 @@ class PopulationDialog(QDialog):
             "heightField": self.buildingsCombo.currentLayer(),
             "floorsField": self.buildingsCombo.currentLayer(),
             "poiCategoryField": self.poisCombo.currentLayer(),
+            "attractorCategoryField": self.attractorsCombo.currentLayer(),
+            "attractorCapacityField": self.attractorsCombo.currentLayer(),
         }
-        for widget_name, key in (("zoneField", "zone_field"),
-                                 ("populationField", "population_field"),
-                                 ("householdsField", "households_field"),
-                                 ("attractorField", "attractor_field"),
-                                 ("heightField", "height_field"),
-                                 ("floorsField", "floors_field"),
-                                 ("poiCategoryField", "poi_category_field")):
-            combo = getattr(self, widget_name)
-            name = values.get(key) or ""
-            try:
+        field_keys = (
+            ("zoneField", "zone_field"),
+            ("populationField", "population_field"),
+            ("householdsField", "households_field"),
+            ("attractorField", "attractor_field"),
+            ("heightField", "height_field"),
+            ("floorsField", "floors_field"),
+            ("poiCategoryField", "poi_category_field"),
+            ("attractorCategoryField", "attractor_category_field"),
+            ("attractorCapacityField", "attractor_capacity_field"),
+        )
+        self._updating_fields = True
+        try:
+            for widget_name, key in field_keys:
+                combo = getattr(self, widget_name)
+                name = values.get(key) or ""
+                try:
+                    layer = layer_map[widget_name]
+                    if layer is not None:
+                        combo.setLayer(layer)
+                    combo.setField(name)
+                except Exception:  # noqa: BLE001 - campo ya no existe: se ignora
+                    pass
                 layer = layer_map[widget_name]
-                if layer is not None:
-                    combo.setLayer(layer)
-                combo.setField(name)
-            except Exception:  # noqa: BLE001 - campo ya no existe: se ignora
-                pass
+                names = set(layer.fields().names()) \
+                    if layer is not None else set()
+                if name and name in names and combo.currentField():
+                    # valor persistido = elección previa: no la pisa el
+                    # autocompletado al cambiar de capa en esta sesión
+                    self._manual_fields.add(widget_name)
+        finally:
+            self._updating_fields = False
 
     def _collect_settings(self):
         values = {
             "radios_layer": self.radiosCombo.currentText(),
             "buildings_source": self.buildingsCombo.currentText(),
             "pois_layer": self.poisCombo.currentText(),
+            "attractors_layer": self.attractorsCombo.currentText(),
             "od_csv": self.odWidget.filePath(),
             "attractor_field": self.attractorField.currentField(),
+            "attractor_category_field":
+                self.attractorCategoryField.currentField(),
+            "attractor_capacity_field":
+                self.attractorCapacityField.currentField(),
+            "population_mode": self._current_population_mode(),
             "seed": self.seedSpin.value(),
             "mode": self.modeCombo.currentText(),
             "output_dir": self.outWidget.filePath(),
             "globfp_shp": self.globfpWidget.filePath(),
             "use_globfp": self.useGlobfp.isChecked(),
+            "zone_field": self.zoneField.currentField(),
+            "population_field": self.populationField.currentField(),
+            "households_field": self.householdsField.currentField(),
+            "height_field": self.heightField.currentField(),
+            "floors_field": self.floorsField.currentField(),
+            "poi_category_field": self.poiCategoryField.currentField(),
         }
         return save_population_settings(self._settings, values)
 
-    #: (widget, clave) que `_save_settings` persiste además de `_collect`.
-    _EXTRA_FIELD_KEYS = (
-        ("zoneField", "zone_field"),
-        ("populationField", "population_field"),
-        ("householdsField", "households_field"),
-        ("attractorField", "attractor_field"),
-        ("heightField", "height_field"),
-        ("floorsField", "floors_field"),
-        ("poiCategoryField", "poi_category_field"),
-    )
-
     def _save_settings(self):
         """Persiste TODO el dominio, incluidos los campos de cada capa."""
-        saved = self._collect_settings()
-        for widget_name, key in self._EXTRA_FIELD_KEYS:
-            widget = getattr(self, widget_name)
-            self._settings.setValue(
-                f"QGIS2MATSim/population/{key}", widget.currentField())
-        return saved
+        return self._collect_settings()
 
     # ------------------------------------------------------------ helpers
 
@@ -610,7 +962,8 @@ class PopulationDialog(QDialog):
             zone_field=self.zoneField.currentField(),
             population_field=self.populationField.currentField(),
             households_field=self.householdsField.currentField() or "",
-            attractor_field=self.attractorField.currentField() or "")
+            attractor_field=self.attractorField.currentField() or "",
+            population_mode=self._current_population_mode())
         buildings_rows, bwarn = extract_buildings(
             buildings_layer,
             height_field=self.heightField.currentField() or "",
@@ -622,9 +975,20 @@ class PopulationDialog(QDialog):
                 pois_layer, category_field=self.poiCategoryField.currentField()
                 or "")
             extraction_warnings.extend(pwarn)
+        attractor_features = ()
+        attractors_layer = self.attractorsCombo.currentLayer()
+        if attractors_layer is not None:
+            attractor_features, awarn = extract_attractors(
+                attractors_layer,
+                category_field=(
+                    self.attractorCategoryField.currentField() or ""),
+                capacity_field=(
+                    self.attractorCapacityField.currentField() or ""))
+            extraction_warnings.extend(awarn)
         return PopulationInputs(
             radios=tuple(radios_rows), buildings=tuple(buildings_rows),
             pois=tuple(pois_rows), attractors=attractors or None,
+            attractor_features=tuple(attractor_features),
             extraction_warnings=tuple(extraction_warnings), **data)
 
     # --------------------------------------------------------------- run
@@ -1202,6 +1566,7 @@ __all__ = [
     "PopulationPipelineTask",
     "action_specs",
     "default_globfp_shp",
+    "extract_attractors",
     "extract_buildings",
     "extract_pois",
     "extract_radios",

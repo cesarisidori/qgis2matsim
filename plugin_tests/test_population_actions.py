@@ -234,6 +234,417 @@ def test_population_dialog_settings_round_trip(qgis_app, tmp_path):
         del QDialog
 
 
+# --------------------------------------------------------------------------- zonas genéricas y densidad
+
+
+def _layer_with_fields(name, fields, crs="EPSG:32719", geom="Polygon"):
+    from qgis.core import QgsFields
+
+    layer = QgsVectorLayer(f"{geom}?crs={crs}", name, "memory")
+    qfields = QgsFields()
+    for field_name, field_type in fields:
+        qfields.append(QgsField(field_name, field_type))
+    layer.dataProvider().addAttributes(qfields)
+    layer.updateFields()
+    return layer
+
+
+def _add_poly(layer, x, y, values, *, width=100.0, height=100.0):
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromPolygonXY([[
+        QgsPointXY(x, y), QgsPointXY(x + width, y),
+        QgsPointXY(x + width, y + height),
+        QgsPointXY(x, y + height), QgsPointXY(x, y)]]))
+    feature.setAttributes(list(values))
+    layer.dataProvider().addFeature(feature)
+    layer.updateExtents()
+    return feature
+
+
+def test_extract_radios_density_ha_and_km2_generic_layer(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("manzanas", [
+        ("zona", QVariant.String),
+        ("dens_pob", QVariant.Double),
+        ("shape_area", QVariant.Double),
+    ])
+    # 100×100 m = 10000 m² = 1 ha = 0.01 km²
+    _add_poly(layer, 500_000.0, 5_800_000.0, ["M1", 10.0, 10_000.0])
+    _add_poly(layer, 500_200.0, 5_800_000.0, ["M2", 1_000.0, 10_000.0])
+    suggestion = pl.suggest_zone_fields(layer.fields().names())
+    assert suggestion["zone"] == "zona"
+    assert suggestion["density"] == "dens_pob"
+
+    rows_ha, _, warn_ha = pa.extract_radios(
+        layer, zone_field="zona", population_field="dens_pob",
+        population_mode=pl.POPULATION_MODE_DENSITY_HA)
+    assert not warn_ha
+    assert {r["zone_id"]: r["population"] for r in rows_ha} == {
+        "M1": 10, "M2": 1_000}
+
+    rows_km2, _, warn_km2 = pa.extract_radios(
+        layer, zone_field="zona", population_field="dens_pob",
+        population_mode=pl.POPULATION_MODE_DENSITY_KM2)
+    assert not warn_km2
+    assert {r["zone_id"]: r["population"] for r in rows_km2} == {
+        "M1": 0, "M2": 10}
+
+
+def test_extract_radios_density_pipeline_generic_zone_layer(
+        qgis_app, tmp_path):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    x0, y0 = 500_000.0, 5_800_000.0
+    for mode, density in (
+            (pl.POPULATION_MODE_DENSITY_HA, 10.0),
+            (pl.POPULATION_MODE_DENSITY_KM2, 1_000.0)):
+        layer = _layer_with_fields(f"hex_{mode}", [
+            ("zona", QVariant.String),
+            ("dens_pob", QVariant.Double),
+        ])
+        _add_poly(layer, x0, y0, ["Z1", density])
+        rows, _, warnings = pa.extract_radios(
+            layer, zone_field="zona", population_field="dens_pob",
+            population_mode=mode)
+        assert not warnings
+        assert rows[0]["population"] == 10
+        building = {
+            "bid": "b1",
+            "wkt": (f"POLYGON(({x0 + 10} {y0 + 10}, {x0 + 22} {y0 + 10}, "
+                    f"{x0 + 22} {y0 + 22}, {x0 + 10} {y0 + 22}, "
+                    f"{x0 + 10} {y0 + 10}))"),
+            "height_m": 9.0,
+        }
+        inputs = pl.PopulationInputs(
+            radios=tuple(rows), buildings=(building,),
+            crs="EPSG:32719", out_dir=str(tmp_path / mode),
+            crs_confirmed=True)
+        result = pl.run_pipeline(inputs, rng_seed=7)
+        assert result["report"]["counts"]["radios"] == 1
+        assert result["report"]["counts"]["persons"] == 10
+        assert result["report"]["counts"]["plans"] == 10
+
+
+def test_extract_radios_generic_codzon_columns_pipeline(qgis_app, tmp_path):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("lotes", [
+        ("codzon", QVariant.String),
+        ("tot_persona", QVariant.Int),
+        ("vivi", QVariant.Int),
+    ])
+    _add_poly(layer, 500_000.0, 5_800_000.0, ["C1", 100, 40],
+              width=500.0, height=500.0)
+    assert pl.suggest_zone_fields(layer.fields().names()) == {
+        "zone": "codzon", "population": "tot_persona",
+        "households": None, "attractor": None, "density": None,
+    }
+    rows, _, warnings = pa.extract_radios(
+        layer, zone_field="codzon", population_field="tot_persona",
+        households_field="vivi")
+    assert not warnings
+    assert rows[0]["population"] == 100
+    assert rows[0]["households"] == 40
+    building = {
+        "bid": "b1",
+        "wkt": ("POLYGON((500010 5800010, 500022 5800010, "
+                "500022 5800022, 500010 5800022, 500010 5800010))"),
+        "height_m": 9.0,
+    }
+    inputs = pl.PopulationInputs(
+        radios=tuple(rows), buildings=(building,), crs="EPSG:32719",
+        out_dir=str(tmp_path), crs_confirmed=True)
+    result = pl.run_pipeline(inputs, rng_seed=7)
+    assert result["report"]["counts"]["persons"] == 100
+
+
+def test_extract_radios_density_overflow_warns_and_sets_population_none(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("dens_overflow", [
+        ("zona", QVariant.String),
+        ("dens_pob", QVariant.Double),
+    ])
+    _add_poly(layer, 0.0, 0.0, ["Z1", 1e308], width=1e6, height=1e6)
+    rows, _, warnings = pa.extract_radios(
+        layer, zone_field="zona", population_field="dens_pob",
+        population_mode=pl.POPULATION_MODE_DENSITY_HA)
+    assert rows[0]["population"] is None
+    assert any("no finita" in w for w in warnings)
+
+
+def test_extract_radios_density_invalid_warns_and_sets_population_none(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("dens_mala", [
+        ("zona", QVariant.String),
+        ("dens_pob", QVariant.String),
+    ])
+    _add_poly(layer, 0.0, 0.0, ["Z1", "no-numerica"])
+    rows, _, warnings = pa.extract_radios(
+        layer, zone_field="zona", population_field="dens_pob",
+        population_mode=pl.POPULATION_MODE_DENSITY_HA)
+    assert rows[0]["population"] is None
+    assert any("densidad" in w for w in warnings)
+
+    line_layer = _layer_with_fields("lineas", [
+        ("zona", QVariant.String),
+        ("dens_pob", QVariant.Double),
+    ], geom="LineString")
+    feature = QgsFeature(line_layer.fields())
+    feature.setGeometry(QgsGeometry.fromPolylineXY([
+        QgsPointXY(0, 0), QgsPointXY(100, 0)]))
+    feature.setAttributes(["L1", 100.0])
+    line_layer.dataProvider().addFeature(feature)
+    line_layer.updateExtents()
+    rows_line, _, warnings_line = pa.extract_radios(
+        line_layer, zone_field="zona", population_field="dens_pob",
+        population_mode=pl.POPULATION_MODE_DENSITY_HA)
+    assert rows_line[0]["population"] is None
+    assert any("área" in w for w in warnings_line)
+
+
+def test_extract_attractors_curve_geometry_segmentized(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("atr_curva", [
+        ("cat", QVariant.String),
+    ], geom="CurvePolygon")
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(
+        "CURVEPOLYGON(CIRCULARSTRING(0 0, 5 5, 10 0, 5 -5, 0 0))"))
+    feature.setAttributes(["hospital"])
+    layer.dataProvider().addFeature(feature)
+    layer.updateExtents()
+    rows, warnings = pa.extract_attractors(
+        layer, category_field="cat")
+    assert not warnings and len(rows) == 1
+    assert rows[0]["wkt"].startswith("Polygon")
+    assert "CurvePolygon" not in rows[0]["wkt"]
+    assert rows[0]["area_m2"] > 0
+
+
+def test_extract_radios_curve_geometry_segmentized(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("radio_curva", [
+        ("zona", QVariant.String),
+        ("pob", QVariant.Int),
+    ], geom="CircularString")
+    feature = QgsFeature(layer.fields())
+    feature.setGeometry(QgsGeometry.fromWkt(
+        "CIRCULARSTRING(0 0, 5 5, 10 0)"))
+    feature.setAttributes(["Z1", 10])
+    layer.dataProvider().addFeature(feature)
+    layer.updateExtents()
+    rows, _, warnings = pa.extract_radios(
+        layer, zone_field="zona", population_field="pob")
+    assert not warnings and len(rows) == 1
+    assert rows[0]["population"] == 10
+    assert rows[0]["wkt"].startswith("LineString")
+    assert "CircularString" not in rows[0]["wkt"]
+
+
+def test_extract_attractors_missing_fields_warn_and_degrade(qgis_app):
+    layer = _layer_with_fields("atr_campos", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.Double),
+    ])
+    _add_poly(layer, 0.0, 0.0, ["hospital", 10.0])
+    rows, warnings = pa.extract_attractors(
+        layer, category_field="no_cat", capacity_field="no_cap")
+    assert len(rows) == 1
+    assert rows[0]["category"] == "other"
+    assert "capacity" not in rows[0]
+    joined = "\n".join(warnings)
+    assert "el campo 'no_cat' no existe en la capa 'atr_campos'" in joined
+    assert "el campo 'no_cap' no existe en la capa 'atr_campos'" in joined
+
+
+def test_extract_attractors_invalid_capacities_warn_and_fall_chain(
+        qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer = _layer_with_fields("atr_caps", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.String),
+    ], geom="Point")
+    for i, value in enumerate(("-5", "0", "nan", "inf", "abc")):
+        feature = QgsFeature(layer.fields())
+        feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(i, 0)))
+        feature.setAttributes(["hospital", value])
+        layer.dataProvider().addFeature(feature)
+    layer.updateExtents()
+    rows, warnings = pa.extract_attractors(
+        layer, category_field="cat", capacity_field="cap")
+    assert len(rows) == 5
+    assert all("capacity" not in row for row in rows)
+    assert all(row["category"] == "hospital" for row in rows)
+    assert any("5 atractor" in w and "capacity" in w for w in warnings)
+
+
+def test_extract_attractors_allowlist_capacity_warning_and_area(qgis_app):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    points = _layer_with_fields("atr_puntos", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.String),
+        ("extra", QVariant.String),
+    ], geom="Point")
+    for x, values in (
+            (0.0, ["hospital", "250", "x"]),
+            (100.0, ["", "abc", "y"]),
+            (200.0, ["salud", "5", "z"])):
+        feature = QgsFeature(points.fields())
+        feature.setAttributes(values)
+        if x < 200.0:
+            feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(x, 0)))
+        points.dataProvider().addFeature(feature)
+    points.updateExtents()
+    rows, warnings = pa.extract_attractors(
+        points, category_field="cat", capacity_field="cap")
+    assert len(rows) == 2
+    assert rows[0]["category"] == "hospital"
+    assert rows[0]["capacity"] == 250.0
+    assert "extra" not in rows[0]
+    assert rows[1]["category"] == "other"
+    assert "capacity" not in rows[1]
+    assert any("sin geometría" in w for w in warnings)
+    assert any("capacity" in w and "1 atractor" in w for w in warnings)
+
+    polys = _layer_with_fields("atr_polys", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.String),
+    ])
+    _add_poly(polys, 10.0, 10.0, ["educacion", ""])
+    rows_poly, warnings_poly = pa.extract_attractors(
+        polys, category_field="cat", capacity_field="cap")
+    assert not warnings_poly
+    assert rows_poly[0]["category"] == "educacion"
+    assert rows_poly[0]["area_m2"] == pytest.approx(10_000.0)
+    assert "capacity" not in rows_poly[0]
+
+
+# --------------------------------------------------------------------------- diálogo: atractores, densidad y autocompletado
+
+
+def test_population_dialog_new_settings_round_trip(qgis_app):
+    from qgis.PyQt.QtWidgets import QDialog
+
+    radios = _register_layer(qgis_app, "radios_new_settings")
+    attractors = _layer_with_fields("atractores_new_settings", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.Double),
+    ])
+    _add_poly(attractors, 0.0, 0.0, ["hospital", 100.0])
+    QgsProject.instance().addMapLayer(attractors)
+    try:
+        settings = _FakeSettings()
+        dialog = pa.PopulationDialog(None, None, settings=settings)
+        dialog.radiosCombo.setLayer(radios)
+        dialog.zoneField.setField("id")
+        dialog.populationField.setField("pob")
+        dialog.populationModeCombo.setCurrentIndex(
+            dialog.populationModeCombo.findData(
+                pl.POPULATION_MODE_DENSITY_KM2))
+        dialog.attractorsCombo.setLayer(attractors)
+        dialog.attractorCategoryField.setField("cat")
+        dialog.attractorCapacityField.setField("cap")
+        dialog._save_settings()
+
+        saved = pl.stored_population_settings(settings)
+        assert saved["attractors_layer"] == "atractores_new_settings"
+        assert saved["attractor_category_field"] == "cat"
+        assert saved["attractor_capacity_field"] == "cap"
+        assert saved["population_mode"] == pl.POPULATION_MODE_DENSITY_KM2
+        assert settings.values[pl.KEY_POPULATION_MODE] == \
+            pl.POPULATION_MODE_DENSITY_KM2
+
+        dialog2 = pa.PopulationDialog(None, None, settings=settings)
+        assert dialog2.radiosCombo.currentLayer() is radios
+        assert dialog2.populationModeCombo.currentData() == \
+            pl.POPULATION_MODE_DENSITY_KM2
+        assert dialog2.attractorsCombo.currentLayer() is attractors
+        assert dialog2.attractorCategoryField.currentField() == "cat"
+        assert dialog2.attractorCapacityField.currentField() == "cap"
+        dialog.hide()
+        dialog2.hide()
+    finally:
+        QgsProject.instance().removeMapLayer(radios.id())
+        QgsProject.instance().removeMapLayer(attractors.id())
+
+
+def test_population_dialog_autocomplete_preserves_manual_choice(qgis_app):
+    from qgis.PyQt.QtWidgets import QDialog
+
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    layer1 = _layer_with_fields("auto_1", [
+        ("foo", QVariant.String), ("zona", QVariant.String),
+        ("pob_total", QVariant.Int), ("hog", QVariant.Int),
+        ("empleo", QVariant.Double),
+    ], geom="Point")
+    layer2 = _layer_with_fields("auto_2", [
+        ("foo", QVariant.String), ("radio", QVariant.String),
+        ("poblacion", QVariant.Int), ("HOGARES", QVariant.Int),
+        ("atr", QVariant.Double),
+    ], geom="Point")
+    layer3 = _layer_with_fields("auto_3", [
+        ("zona", QVariant.String), ("dens_pob", QVariant.Double),
+        ("shape_area", QVariant.Double),
+    ], geom="Point")
+    layer4 = _layer_with_fields("auto_4", [
+        ("bar", QVariant.String), ("zona_nueva", QVariant.String),
+        ("poblacion_total", QVariant.Int),
+        ("hogares_total", QVariant.Int),
+        ("empleo_total", QVariant.Double),
+    ], geom="Point")
+    for layer in (layer1, layer2, layer3, layer4):
+        QgsProject.instance().addMapLayer(layer)
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    try:
+        dialog.radiosCombo.setLayer(layer1)
+        assert dialog.zoneField.currentField() == "zona"
+        assert dialog.populationField.currentField() == "pob_total"
+        assert dialog.householdsField.currentField() == "hog"
+        assert dialog.attractorField.currentField() == "empleo"
+        assert "autocompleta" in dialog.zoneField.toolTip().lower()
+
+        # elección manual con campo presente: al cambiar de capa NO se pisa
+        dialog.zoneField.setField("foo")
+        dialog.radiosCombo.setLayer(layer2)
+        assert dialog.zoneField.currentField() == "foo"
+        assert dialog.populationField.currentField() == "poblacion"
+        assert dialog.householdsField.currentField() == "HOGARES"
+        assert dialog.attractorField.currentField() == "atr"
+
+        # capa nueva SIN el campo manual "foo": se limpia el flag y se sugiere
+        # (no queda el primer campo arbitrario "bar")
+        dialog.radiosCombo.setLayer(layer4)
+        assert dialog.zoneField.currentField() == "zona_nueva"
+        assert dialog.populationField.currentField() == "poblacion_total"
+        assert dialog.householdsField.currentField() == "hogares_total"
+        assert dialog.attractorField.currentField() == "empleo_total"
+
+        # Fix 2: vaciar un opcional a mano se respeta al cambiar de capa
+        dialog2 = pa.PopulationDialog(None, None, settings=_FakeSettings())
+        dialog2.radiosCombo.setLayer(layer1)
+        assert dialog2.householdsField.currentField() == "hog"
+        dialog2.householdsField.setField("")
+        dialog2.attractorField.setField("")
+        dialog2.radiosCombo.setLayer(layer2)
+        assert dialog2.householdsField.currentField() == ""
+        assert dialog2.attractorField.currentField() == ""
+        assert dialog2.zoneField.currentField() == "radio"
+        dialog2.hide()
+
+        # modo densidad autocompleta el campo dens_pob (no manual)
+        dialog3 = pa.PopulationDialog(None, None, settings=_FakeSettings())
+        dialog3.radiosCombo.setLayer(layer3)
+        dialog3.populationModeCombo.setCurrentIndex(
+            dialog3.populationModeCombo.findData(
+                pl.POPULATION_MODE_DENSITY_HA))
+        assert dialog3.populationField.currentField() == "dens_pob"
+        assert dialog3.zoneField.currentField() == "zona"
+        dialog3.hide()
+        dialog.hide()
+    finally:
+        for layer in (layer1, layer2, layer3, layer4):
+            QgsProject.instance().removeMapLayer(layer.id())
+        del QDialog
+
+
 # --------------------------------------------------------------------------- alturas 3D-GloBFP (H2b, diálogo)
 
 

@@ -65,6 +65,7 @@ import random
 import shutil
 import tempfile
 import time
+import unicodedata
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
 
@@ -85,6 +86,7 @@ from matsimkit.building_localization import (
 )
 from matsimkit.activity_assignment import (
     PersonDraft,
+    aggregate_attractor_weights_with_report,
     assign_destinations,
     load_households_csv,
     load_od_matrix,
@@ -113,6 +115,7 @@ __all__ = [
     "reproject_globfp_records",
     "prepare_globfp_records",
     "parse_setting_bool",
+    "suggest_zone_fields",
     "PopulationInputs",
     "DIMS_DEFAULT",
     "KEY_OD_CSV",
@@ -123,6 +126,14 @@ __all__ = [
     "KEY_POIS_LAYER",
     "KEY_ATTRACTOR_FIELD",
     "KEY_OUTPUT_DIR",
+    "KEY_ATTRACTORS_LAYER",
+    "KEY_ATTRACTOR_CATEGORY_FIELD",
+    "KEY_ATTRACTOR_CAPACITY_FIELD",
+    "KEY_POPULATION_MODE",
+    "POPULATION_MODE_POPULATION",
+    "POPULATION_MODE_DENSITY_HA",
+    "POPULATION_MODE_DENSITY_KM2",
+    "POPULATION_MODES",
     "POPULATION_SETTINGS_KEYS",
     "build_dims_from_variables",
     "build_control_zones",
@@ -162,6 +173,16 @@ KEY_POIS_LAYER = _KEY_BASE + "pois_layer"
 KEY_OD_CSV = _KEY_BASE + "od_csv"
 #: Campo opcional de los radios con el atractor por zona (empleo).
 KEY_ATTRACTOR_FIELD = _KEY_BASE + "attractor_field"
+#: Capa opcional de atractores (features puntuales/poligonales con
+#: categoría/capacidad) que pondera destinos H3 por zona.
+KEY_ATTRACTORS_LAYER = _KEY_BASE + "attractors_layer"
+#: Campo de categoría de la capa de atractores (vacío → ``"other"``).
+KEY_ATTRACTOR_CATEGORY_FIELD = _KEY_BASE + "attractor_category_field"
+#: Campo opcional de capacidad de la capa de atractores.
+KEY_ATTRACTOR_CAPACITY_FIELD = _KEY_BASE + "attractor_capacity_field"
+#: Interpretación del campo de población de zonas: conteo ("population") o
+#: densidad en hab/ha ("density_ha") / hab/km² ("density_km2").
+KEY_POPULATION_MODE = _KEY_BASE + "population_mode"
 #: Semilla del generador aleatorio ("" = determinista sin azar).
 KEY_SEED = _KEY_BASE + "seed"
 #: Modo de asignación de destinos: "od" | "auto" (gravitatorio).
@@ -201,9 +222,71 @@ POPULATION_SETTINGS_KEYS = (
     KEY_POI_CATEGORY_FIELD,
     KEY_GLOBFP_SHP,
     KEY_USE_GLOBFP,
+    KEY_ATTRACTORS_LAYER,
+    KEY_ATTRACTOR_CATEGORY_FIELD,
+    KEY_ATTRACTOR_CAPACITY_FIELD,
+    KEY_POPULATION_MODE,
 )
 
 _MODES = ("auto", "od")
+
+#: Interpretación del campo de población de zonas (fuente única con el
+#: diálogo y `extract_radios`).
+POPULATION_MODE_POPULATION = "population"
+POPULATION_MODE_DENSITY_HA = "density_ha"
+POPULATION_MODE_DENSITY_KM2 = "density_km2"
+POPULATION_MODES = (
+    POPULATION_MODE_POPULATION,
+    POPULATION_MODE_DENSITY_HA,
+    POPULATION_MODE_DENSITY_KM2,
+)
+
+#: Alias por rol (ES+EN), en orden de prioridad dentro de cada rol. El orden
+#: exacto está documentado en `suggest_zone_fields`.
+_ZONE_FIELD_ALIASES = {
+    "zone": (
+        "zona", "id_zona", "radio", "radio_id", "radiocensal",
+        "cod_indec", "codindec", "link", "id", "gid", "cod", "codgeo",
+        "zone",
+    ),
+    "population": (
+        "population", "poblacion", "pob", "pob_total", "pobtot",
+        "total_pob", "pob_tot", "personas", "habitantes", "hab", "pop",
+        "pop_total", "total_pop", "tot_pob", "total",
+    ),
+    "households": (
+        "households", "hogares", "hog", "total_hog", "hog_tot", "tot_hog",
+        "hh",
+    ),
+    "density": (
+        "density", "densidad", "dens", "dens_pob", "densidad_pob",
+        "pob_density",
+    ),
+    "attractor": (
+        "attractor", "atractor", "empleo", "employment", "jobs", "empleos",
+        "atr",
+    ),
+}
+
+#: Orden de evaluación de roles en `suggest_zone_fields` (para que un mismo
+#: campo no se asigne dos veces).
+_ZONE_FIELD_ROLE_ORDER = (
+    "zone", "population", "households", "density", "attractor",
+)
+
+#: Radicales distintivos del tier 2 de `suggest_zone_fields` (subcadena en el
+#: nombre normalizado). Tokens cortos/ambiguos ("id", "cod", "hh", "atr",
+#: "hab") quedan fuera a propósito.
+_ZONE_FIELD_TIER2_STEMS = {
+    "zone": ("zon",),
+    "population": ("persona", "pob"),
+    "households": ("hog",),
+    "density": ("dens",),
+    "attractor": (
+        "emple", "job", "univers", "hosp", "comerc", "indust", "oficin",
+        "deport", "recrea", "salu",
+    ),
+}
 
 
 def parse_setting_bool(value) -> bool:
@@ -217,8 +300,10 @@ def stored_population_settings(settings) -> dict:
     """Lee las claves del dominio población de un ``QgsSettings``-like.
 
     Devuelve {clave_corta: valor}: ``radios_layer``, ``buildings_source``,
-    ``pois_layer``, ``od_csv``, ``attractor_field``, ``seed`` (int o None),
-    ``mode`` (``"auto"`` si falta), ``output_dir``.
+    ``pois_layer``, ``od_csv``, ``attractor_field``, ``attractors_layer``,
+    ``attractor_category_field``, ``attractor_capacity_field``,
+    ``population_mode`` (default ``"population"``), ``seed`` (int o None),
+    ``mode`` (``"auto"`` si falta), ``output_dir`` y los campos por capa.
     """
     seed_raw = settings.value(KEY_SEED, "", type=str)
     try:
@@ -228,12 +313,25 @@ def stored_population_settings(settings) -> dict:
     mode = str(settings.value(KEY_MODE, "auto") or "auto")
     if mode not in _MODES:
         mode = "auto"
+    population_mode = str(
+        settings.value(KEY_POPULATION_MODE,
+                       POPULATION_MODE_POPULATION)
+        or POPULATION_MODE_POPULATION)
+    if population_mode not in POPULATION_MODES:
+        population_mode = POPULATION_MODE_POPULATION
     return {
         "radios_layer": str(settings.value(KEY_RADIOS_LAYER, "") or ""),
         "buildings_source": str(settings.value(KEY_BUILDINGS_SOURCE, "") or ""),
         "pois_layer": str(settings.value(KEY_POIS_LAYER, "") or ""),
         "od_csv": str(settings.value(KEY_OD_CSV, "") or ""),
         "attractor_field": str(settings.value(KEY_ATTRACTOR_FIELD, "") or ""),
+        "attractors_layer": str(
+            settings.value(KEY_ATTRACTORS_LAYER, "") or ""),
+        "attractor_category_field": str(
+            settings.value(KEY_ATTRACTOR_CATEGORY_FIELD, "") or ""),
+        "attractor_capacity_field": str(
+            settings.value(KEY_ATTRACTOR_CAPACITY_FIELD, "") or ""),
+        "population_mode": population_mode,
         "seed": seed,
         "mode": mode,
         "output_dir": str(settings.value(KEY_OUTPUT_DIR, "") or ""),
@@ -261,9 +359,19 @@ def save_population_settings(settings, values) -> dict:
         "pois_layer": KEY_POIS_LAYER,
         "od_csv": KEY_OD_CSV,
         "attractor_field": KEY_ATTRACTOR_FIELD,
+        "attractors_layer": KEY_ATTRACTORS_LAYER,
+        "attractor_category_field": KEY_ATTRACTOR_CATEGORY_FIELD,
+        "attractor_capacity_field": KEY_ATTRACTOR_CAPACITY_FIELD,
+        "population_mode": KEY_POPULATION_MODE,
         "seed": KEY_SEED,
         "mode": KEY_MODE,
         "output_dir": KEY_OUTPUT_DIR,
+        "zone_field": KEY_ZONE_FIELD,
+        "population_field": KEY_POPULATION_FIELD,
+        "households_field": KEY_HOUSEHOLDS_FIELD,
+        "height_field": KEY_HEIGHT_FIELD,
+        "floors_field": KEY_FLOORS_FIELD,
+        "poi_category_field": KEY_POI_CATEGORY_FIELD,
         "globfp_shp": KEY_GLOBFP_SHP,
         "use_globfp": KEY_USE_GLOBFP,
     }
@@ -287,6 +395,13 @@ def save_population_settings(settings, values) -> dict:
                 mode = "auto"
             normalized["mode"] = mode
             settings.setValue(key, mode)
+        elif name == "population_mode":
+            population_mode = str(
+                value or POPULATION_MODE_POPULATION)
+            if population_mode not in POPULATION_MODES:
+                population_mode = POPULATION_MODE_POPULATION
+            normalized["population_mode"] = population_mode
+            settings.setValue(key, population_mode)
         elif name == "use_globfp":
             normalized[name] = parse_setting_bool(value)
             settings.setValue(key, "1" if normalized[name] else "0")
@@ -294,6 +409,115 @@ def save_population_settings(settings, values) -> dict:
             normalized[name] = str(value or "")
             settings.setValue(key, normalized[name])
     return normalized
+
+
+def _fold_field_alias(value) -> str:
+    """Nombre de campo comparable: minúsculas y sin acentos."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.strip().lower()
+
+
+def suggest_zone_fields(field_names):
+    """Sugiere campos de la capa de zonas a partir de alias ES+EN.
+
+    Resolución case/acentos-insensitive (NFKD sin marcas combinantes,
+    minúsculas, sin espacios extremos) en DOS tiers, evaluados por rol en
+    este orden: ``zone`` → ``population`` → ``households`` → ``density`` →
+    ``attractor``:
+
+    1. **Tier 1 — alias exacto.** Dentro de cada rol, aliases en este orden:
+       * zone: zona, id_zona, radio, radio_id, radiocensal, cod_indec,
+         codindec, link, id, gid, cod, codgeo, zone.
+       * population: population, poblacion, pob, pob_total, pobtot,
+         total_pob, pob_tot, personas, habitantes, hab, pop, pop_total,
+         total_pop, tot_pob, total.
+       * households: households, hogares, hog, total_hog, hog_tot, tot_hog,
+         hh.
+       * density: density, densidad, dens, dens_pob, densidad_pob,
+         pob_density.
+       * attractor: attractor, atractor, empleo, employment, jobs, empleos,
+         atr.
+       Para cada alias gana el primer campo de ``field_names`` que lo case
+       (determinista ante duplicados) y que no haya sido elegido para otro
+       rol. Un campo usado en tier 1 queda fuera del tier 2.
+
+    2. **Tier 2 — subcadena de radicales distintivos**, SOLO para los roles
+       que quedaron ``None`` en tier 1 y sobre campos no usados en tier 1.
+       Radicales por rol:
+       * zone: ``zon``.
+       * population: ``persona``, ``pob``.
+       * households: ``hog``.
+       * density: ``dens``.
+       * attractor: ``emple``, ``job``, ``univers``, ``hosp``, ``comerc``,
+         ``indust``, ``oficin``, ``deport``, ``recrea``, ``salu``.
+       Tokens cortos/ambiguos (``id``, ``cod``, ``hh``, ``atr``, ``hab``) NO
+       participan en tier 2. Un campo que contiene ``dens`` se considera de
+       densidad (no se cuenta ``pob`` como population en ``dens_pob_km2``).
+       Un campo que califica para DOS roles distintos se descarta para ambos
+       en tier 2 (queda ``None``); si un rol tiene más de un candidato en
+       tier 2, también queda ``None``.
+
+    Devuelve ``{"zone", "population", "households", "attractor", "density"}``
+    con el nombre ORIGINAL del campo o ``None`` si no hubo match.
+    """
+    folded = [
+        (_fold_field_alias(name), str(name))
+        for name in field_names or ()
+        if name is not None and str(name) != ""
+    ]
+    chosen: dict[str, str | None] = {}
+    used: set[str] = set()
+    for role in _ZONE_FIELD_ROLE_ORDER:
+        picked = None
+        for alias in _ZONE_FIELD_ALIASES[role]:
+            for normalized, original in folded:
+                if original in used:
+                    continue
+                if normalized == alias:
+                    picked = original
+                    break
+            if picked is not None:
+                break
+        chosen[role] = picked
+        if picked is not None:
+            used.add(picked)
+
+    # Tier 2: solo roles sin match exacto y campos no usados en tier 1.
+    tier2_roles = [role for role in _ZONE_FIELD_ROLE_ORDER
+                   if chosen[role] is None]
+    if tier2_roles:
+        candidates: dict[str, list[str]] = {
+            role: [] for role in tier2_roles}
+        for normalized, original in folded:
+            if original in used:
+                continue
+            matching = set()
+            for role in _ZONE_FIELD_ROLE_ORDER:
+                if any(stem in normalized
+                       for stem in _ZONE_FIELD_TIER2_STEMS[role]):
+                    matching.add(role)
+            # "dens_pob_km2" es densidad, no population: el radical dens
+            # absorbe el token pob del nombre compuesto de densidad.
+            if "dens" in normalized and "density" in matching:
+                matching.discard("population")
+            if len(matching) != 1:
+                continue  # ambiguo (≥2 roles) o sin radical
+            only_role = next(iter(matching))
+            if only_role in candidates:
+                candidates[only_role].append(original)
+        for role in tier2_roles:
+            if len(candidates[role]) == 1:
+                chosen[role] = candidates[role][0]
+                used.add(chosen[role])
+
+    return {
+        "zone": chosen["zone"],
+        "population": chosen["population"],
+        "households": chosen["households"],
+        "attractor": chosen["attractor"],
+        "density": chosen["density"],
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -315,7 +539,15 @@ class PopulationInputs:
     - ``out_dir``: carpeta de salida del ``population.xml.gz``.
     - ``od_csv``: ruta del CSV OD (opcional; ``""`` = fallback gravitario).
     - ``attractors``: {zone_id: atractor} desde ``attractor_field``
-      (opcional; default = población del radio).
+      (opcional; las zonas sin valor usan la población del radio como
+      fallback).
+    - ``attractor_features``: dicts ``{"category", "capacity"?,
+      "area_m2"?, "wkt"}`` de la capa de atractores (reproyectados al CRS
+      del proyecto, como ``pois``). Si viene, `run_pipeline` agrega los
+      pesos por zona con `aggregate_attractor_weights` y la capa PISA al
+      atractor por zona (``attractor_field``) donde ambos existan; el campo
+      por zona (o la población si falta) queda como FALLBACK para las zonas
+      sin features de atractores.
     - ``seed``: semilla (``None`` = determinista).
     - ``mode``: ``"auto"`` (usa OD si existe, sino gravitario) o ``"od"``
       (exige OD).
@@ -335,6 +567,7 @@ class PopulationInputs:
     radios: tuple = ()
     buildings: tuple = ()
     pois: tuple = ()
+    attractor_features: tuple = ()
     crs: str = ""
     out_dir: str = ""
     od_csv: str = ""
@@ -1242,8 +1475,23 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     elif str(inputs.mode or "auto") == "od":
         raise PopulationError(
             "Modo 'od': el CSV de matriz OD no se pudo leer.")
-    attractors = dict(inputs.attractors or {}) or {
+    base_attractors = {
         r.zone_id: float(r.population) for r in radios}
+    base_attractors.update(inputs.attractors or {})
+    attractor_report = None
+    if inputs.attractor_features:
+        zones_polygons = {r.zone_id: r.polygon for r in radios}
+        weights, attractor_notes, attractor_stats = (
+            aggregate_attractor_weights_with_report(
+                inputs.attractor_features, zones_polygons))
+        # La capa de atractores PISA al campo por zona `attractor_field`
+        # donde ambos existen; las zonas sin features conservan el fallback
+        # (campo por zona o población del radio).
+        attractors = {**base_attractors, **weights}
+        attractor_report = dict(attractor_stats)
+        warnings.extend(attractor_notes)
+    else:
+        attractors = base_attractors
     zone_points = representative_points(radios)
     plans: list[PersonPlan] = assign_destinations(
         places, households, od=od, attractors=attractors,
@@ -1293,16 +1541,19 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
             f"{'…' if len(alloc_report['radios_without_aptos']) > 20 else ''}")
     warnings.extend(getattr(inputs, "extraction_warnings", ()) or ())
 
+    report = {
+        "allocation": alloc_report,
+        "counts": counts,
+        "warnings": warnings,
+        "ipu": ipu_report,
+        "spec_dims": {name: spec["table"] for name, spec
+                      in spec_resolved.items()},
+        "heights": dict(heights_report.height_sources)
+        if heights_report is not None else {},
+    }
+    if attractor_report is not None:
+        report["attractors"] = attractor_report
     return {
         "population_path": path,
-        "report": {
-            "allocation": alloc_report,
-            "counts": counts,
-            "warnings": warnings,
-            "ipu": ipu_report,
-            "spec_dims": {name: spec["table"] for name, spec
-                          in spec_resolved.items()},
-            "heights": dict(heights_report.height_sources)
-            if heights_report is not None else {},
-        },
+        "report": report,
     }

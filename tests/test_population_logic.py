@@ -115,6 +115,150 @@ def test_stored_and_save_population_settings():
     assert pl.stored_population_settings(fake)["mode"] == "auto"
 
 
+def test_population_settings_new_attractor_and_density_keys_round_trip():
+    class Fake:
+        def __init__(self):
+            self.values = {}
+
+        def value(self, key, default=None, type=None):
+            return self.values.get(key, default)
+
+        def setValue(self, key, value):
+            self.values[key] = value
+
+    fake = Fake()
+    pl.save_population_settings(fake, {
+        "attractors_layer": "atractores_capa",
+        "attractor_category_field": "cat",
+        "attractor_capacity_field": "cap",
+        "population_mode": "density_km2",
+    })
+    stored = pl.stored_population_settings(fake)
+    assert stored["attractors_layer"] == "atractores_capa"
+    assert stored["attractor_category_field"] == "cat"
+    assert stored["attractor_capacity_field"] == "cap"
+    assert stored["population_mode"] == "density_km2"
+    assert fake.values[pl.KEY_ATTRACTORS_LAYER] == "atractores_capa"
+    assert fake.values[pl.KEY_ATTRACTOR_CATEGORY_FIELD] == "cat"
+    assert fake.values[pl.KEY_ATTRACTOR_CAPACITY_FIELD] == "cap"
+    assert fake.values[pl.KEY_POPULATION_MODE] == "density_km2"
+    # modo de población inválido normaliza al conteo
+    pl.save_population_settings(fake, {"population_mode": "loco"})
+    assert pl.stored_population_settings(fake)["population_mode"] == \
+        pl.POPULATION_MODE_POPULATION
+
+
+def test_suggest_zone_fields_generic_layers_and_alias_priority():
+    assert pl.suggest_zone_fields(["codzon", "tot_persona", "vivi"]) == {
+        "zone": "codzon", "population": "tot_persona", "households": None,
+        "attractor": None, "density": None,
+    }
+    assert pl.suggest_zone_fields(
+        ["cod_zona", "total_pob", "hog_total"]) == {
+        "zone": "cod_zona", "population": "total_pob",
+        "households": "hog_total", "attractor": None, "density": None,
+    }
+    assert pl.suggest_zone_fields(["dens_pob_km2"]) == {
+        "zone": None, "population": None, "households": None,
+        "attractor": None, "density": "dens_pob_km2",
+    }
+    assert pl.suggest_zone_fields(["shape_area", "ZONA", "dens_pob"]) == {
+        "zone": "ZONA", "population": None, "households": None,
+        "attractor": None, "density": "dens_pob",
+    }
+    assert pl.suggest_zone_fields(["ID", "densidad", "habitantes"]) == {
+        "zone": "ID", "population": "habitantes", "households": None,
+        "attractor": None, "density": "densidad",
+    }
+    # tier 2: campo ambiguo (dos roles) y múltiples candidatos quedan None
+    ambiguous = pl.suggest_zone_fields(["zona_pob", "hog_total"])
+    assert ambiguous["zone"] is None and ambiguous["population"] is None
+    assert ambiguous["households"] == "hog_total"
+    multi = pl.suggest_zone_fields(["codzon", "otra_zona", "tot_persona"])
+    assert multi["zone"] is None and multi["population"] == "tot_persona"
+    # tokens cortos/ambiguos no participan del tier 2
+    assert pl.suggest_zone_fields(["codigo_id", "hh_total", "atr_x"]) == {
+        "zone": None, "population": None, "households": None,
+        "attractor": None, "density": None,
+    }
+    accented = pl.suggest_zone_fields([
+        "COD_INDEC", "Pob_Total", "HOGARES", "DENSIDAD_POB", "EMPLEO"])
+    assert accented == {
+        "zone": "COD_INDEC", "population": "Pob_Total",
+        "households": "HOGARES", "attractor": "EMPLEO",
+        "density": "DENSIDAD_POB",
+    }
+    # prioridad por orden de alias (pob antes que personas), no por campo
+    assert pl.suggest_zone_fields(["Personas", "POB"])["population"] == "POB"
+    # empate del mismo alias normalizado: primer campo de field_names
+    assert pl.suggest_zone_fields(["POB", "pob"])["population"] == "POB"
+
+
+def test_run_pipeline_without_attractor_layer_omits_report_key(
+        tmp_path, monkeypatch):
+    captured = {}
+    original = pl.assign_destinations
+
+    def spy(*args, **kwargs):
+        captured["attractors"] = dict(kwargs.get("attractors") or {})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "assign_destinations", spy)
+    result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
+    assert "attractors" not in result["report"]
+    # fallback de población por radio intacto
+    assert captured["attractors"] == {"R1": 100.0, "R2": 50.0}
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_partial_attractor_field_uses_population_fallback(
+        tmp_path, monkeypatch):
+    captured = {}
+    original = pl.assign_destinations
+
+    def spy(*args, **kwargs):
+        captured["attractors"] = dict(kwargs.get("attractors") or {})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "assign_destinations", spy)
+    result = pl.run_pipeline(_inputs(
+        tmp_path, attractors={"R1": 10.0}), rng_seed=7)
+    assert captured["attractors"] == {"R1": 10.0, "R2": 50.0}
+    assert "attractors" not in result["report"]
+
+
+def test_run_pipeline_attractors_override_field_and_report_counts(
+        tmp_path, monkeypatch):
+    captured = {}
+    original = pl.assign_destinations
+
+    def spy(*args, **kwargs):
+        captured["attractors"] = dict(kwargs.get("attractors") or {})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "assign_destinations", spy)
+    radios = [_radio("R1", 0.0, 0.0, 100), _radio("R2", 1000.0, 0.0, 50)]
+    features = (
+        {"category": "hospital", "capacity": 500.0,
+         "wkt": "POINT (250 250)"},
+        {"category": "comercio", "capacity": 10.0,
+         "wkt": "POINT (50000 50000)"},
+    )
+    result = pl.run_pipeline(_inputs(
+        tmp_path, radios=radios,
+        attractors={"R1": 10.0, "R2": 20.0},
+        attractor_features=features), rng_seed=7)
+    report = result["report"]
+    assert report["attractors"] == {
+        "capacity": 1, "area": 0, "category": 0,
+        "fallback_zones": 1, "features_out": 1,
+    }
+    # la capa PISA al campo por zona en R1; R2 conserva el fallback
+    assert captured["attractors"] == {"R1": 500.0, "R2": 20.0}
+    assert any("1 atractor(es) fuera de las zonas" in w
+               for w in report["warnings"])
+
+
 # --------------------------------------------------------------------------- dims/zonas
 
 def test_build_dims_default_size_1_4():
