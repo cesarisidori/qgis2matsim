@@ -43,6 +43,10 @@ from .dialogs import ExportDialog, ImportDialog
 from .eqasim_actions import (DIALOG_ATTRS as EQASIM_DIALOG_ATTRS,
                              EQASIM_ACTION, EqasimActions,
                              action_specs as eqasim_action_specs)
+from .population_actions import (DIALOG_ATTRS as POPULATION_DIALOG_ATTRS,
+                                 GLOBFP_ACTION, POPULATION_ACTION,
+                                 PopulationActions,
+                                 action_specs as population_action_specs)
 from .import_logic import warmup_pyproj
 from .isochrones_actions import ISOCHRONE_ACTION, IsochroneActions
 from .network_edits import NetworkEdits
@@ -100,7 +104,7 @@ TOOLCHAIN_ASSISTANT_ACTION = "qgis2matsimToolchainAssistant"
 MENU_GROUPS = (
     ("Datos", (NEW_PROJECT_ACTION, OPEN_PROJECT_ACTION, DEMO_ACTION,
                IMPORT_ACTION, IMPORT_OSM_ACTION, EQASIM_ACTION,
-               EXPORT_ACTION)),
+               POPULATION_ACTION, GLOBFP_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, ISOCHRONE_ACTION,
                   LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
@@ -114,6 +118,7 @@ MENU_GROUPS = (
 
 class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditActions,
                    ProjectSetupActions, OsmImportActions, EqasimActions,
+                   PopulationActions,
                    TransitActions, ChangesetsActions, ResultsActions,
                    NetworkEdits, NetworkEditsTools, CalibrationActions,
                    IsochroneActions):
@@ -136,6 +141,8 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
         self.new_project_dialog = None
         self.osm_import_dialog = None
         self.eqasim_dialog = None
+        self.population_dialog = None
+        self.globfp_dialog = None
         self.toolchain_assistant_dialog = None
         self.validation_dock = None
         self.run_dock = None
@@ -367,7 +374,8 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
         ]
         # Hito 6.1/6.2/11: acciones de «Datos» definidas en sus propios módulos.
         for spec in (project_action_specs(self) + osm_action_specs(self)
-                     + eqasim_action_specs(self)):
+                     + eqasim_action_specs(self)
+                     + population_action_specs(self)):
             self.actions.append(self._create_action(
                 spec["title"], spec["object_name"], spec["slot"], icon_path,
                 spec.get("checkable", False)))
@@ -448,7 +456,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
         for attr in (("import_dialog", "export_dialog",
                       "toolchain_assistant_dialog")
                      + PROJECT_DIALOG_ATTRS + OSM_DIALOG_ATTRS
-                     + EQASIM_DIALOG_ATTRS):
+                     + EQASIM_DIALOG_ATTRS + POPULATION_DIALOG_ATTRS):
             dialog = getattr(self, attr)
             if dialog is not None:
                 # Una tarea en curso sigue en el task manager (no se mata el

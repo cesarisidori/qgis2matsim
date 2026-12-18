@@ -1,0 +1,1202 @@
+"""Lógica PURA del flujo híbrido de generación de población (Hito H5).
+
+Patrón `toolchain_logic.py`: sin Qt ni PyQGIS (comprobado con
+``rg "^(from|import) (qgis|PyQt|PySide)" population_logic.py``, que debe
+devolver vacío). Toda la entrada llega como datos planos (dicts con WKT,
+rutas de CSV, strings de CRS): la extracción de capas QGIS ocurre en el hilo
+GUI (`population_actions.py`) ANTES de llamar aquí; este módulo nunca toca un
+``QgsVectorLayer``.
+
+Pipeline (`run_pipeline`), decisiones del diseño §1/§2.6:
+
+1. Radios/buildings/POIs dicts → `Radio`/`Building`/`Poi` (H2, matsimkit).
+2. `classify_buildings` → alturas (H2b: con tile 3D-GloBFP,
+   `allocate_with_heights`; sin tile, `allocate_population`) → placements.
+3. Composición (H4, camino B): `build_dims_from_variables` → `ControlZone`s
+   → `degenerate_seed` (sin microdatos, D-4) → `synthesize_population` →
+   `write_canonical_csvs` en una carpeta temporal.
+4. Puente: `load_households_csv` → normalización de borradores →
+   `allocate_households` (ubicación hogar→edificio) → `assign_destinations`
+   (H3: OD o fallback gravitario) → `PersonPlan`.
+5. Escritura (H1): `write_population` con `crs` proyectado y compresión `gz`.
+
+Devuelve la ruta del `population.xml.gz` y un reporte (contadores, avisos,
+diagnósticos del IPU). Cualquier problema levanta `ValueError`/`OSError`
+accionable; el worker de `TaskHost` lo muestra en el hilo GUI.
+
+3D-GloBFP (D-2): el tile correspondiente a un bbox NO se deduce con una
+fórmula: el índice de tiles es una grilla IRREGULAR (celdas de 1.25°
+combinadas: hay tiles de 10°, 2.5° y 1.25°; `world_grid.shp` es la grilla de
+indexado, no el tile). El `grid_id` de cada tile viaja en su nombre
+(`373_-61.25_-33.75_-60.0_-32.5_AR.zip`, verificado contra la API de
+figshare y `world_grid.shp`: el ID 373 de la grilla de indexado cubre
+(-62.5,-33.75)-(-61.25,-32.5) y el tile «373» el rectángulo siguiente, de
+modo que el nombre es la única fuente confiable). Aquí vive la parte pura:
+descargar el índice (GUI/worker con `urllib`, 10 artículos de figshare),
+parsearlo y elegir por intersección; la descarga del ZIP vive en
+`population_actions.py`. El JOIN de alturas queda diferido (H2b): tras la
+descarga el usuario usa el SHP del tile como fuente de alturas de edificios.
+
+Variables INDEC del radio (documentación de `build_dims_from_variables`):
+- Tamaño del hogar: marginales de hogares por tamaño (RAD_2022: hogares de
+  1..4 y más personas; cada categoría es UNA variable numérica del radio).
+- Sexo: marginales de personas (o hogares con presencia) por sexo
+  (varón/mujer); la etiqueta viaja al `population.xml` como atributo `sex`.
+- Edad quinquenales: si el usuario las mapea a categorías numéricas
+  ("0", "5", "10", ...), la columna `age` del CSV canónico se parsea como
+  entero; si los categorías son rangos ("0-4"), `age` queda ``None`` y el
+  rango viaja como atributo de texto.
+- Ocupación: categoría "ocupado" → `PersonDraft.employed` (puente del
+  pipeline); "desocupado" y estudiantes menores de `SCHOOL_AGE_MIN`
+  reciben un plan de actividad única `home`.
+Sin mapeo de variables: semilla degenerada uniforme de tamaño 1-4
+(`DIMS_DEFAULT`), sin sexo/ocupación: todas las personas quedan con plan
+`home` (válido; decláralo en el reporte, no lo esconda).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import random
+import shutil
+import tempfile
+import time
+import urllib.request
+from dataclasses import dataclass, fields as dc_fields
+
+from matsimkit.crs import CrsError, transform_point
+from matsimkit.building_heights import (
+    GlobfpRecord,
+    allocate_with_heights,
+    read_globfp_shapefile,
+)
+from matsimkit.building_localization import (
+    AllocationResult,
+    Building,
+    Poi,
+    Radio,
+    allocate_households,
+    allocate_population,
+    classify_buildings,
+)
+from matsimkit.activity_assignment import (
+    PersonDraft,
+    assign_destinations,
+    load_households_csv,
+    load_od_matrix,
+)
+from matsimkit.osm_import import is_geographic_crs
+from matsimkit.population_synth import (
+    ControlZone,
+    DimensionSpec,
+    SyntheticHousehold,
+    SyntheticPerson,
+    degenerate_seed,
+    synthesize_population,
+    write_canonical_csvs,
+)
+from matsimkit.population_writer import PersonPlan, write_population
+
+__all__ = [
+    "GLOBFP_ARTICLE_IDS",
+    "GLOBFP_README_URL",
+    "PopulationError",
+    "KEY_GLOBFP_SHP",
+    "KEY_USE_GLOBFP",
+    "resolve_globfp_shp",
+    "reproject_globfp_records",
+    "prepare_globfp_records",
+    "PopulationInputs",
+    "DIMS_DEFAULT",
+    "KEY_OD_CSV",
+    "KEY_SEED",
+    "KEY_MODE",
+    "KEY_RADIOS_LAYER",
+    "KEY_BUILDINGS_SOURCE",
+    "KEY_POIS_LAYER",
+    "KEY_ATTRACTOR_FIELD",
+    "KEY_OUTPUT_DIR",
+    "POPULATION_SETTINGS_KEYS",
+    "build_dims_from_variables",
+    "build_control_zones",
+    "cached_globfp_index",
+    "globfp_cache_path",
+    "globfp_tile_for_bbox",
+    "globfp_tiles_for_bbox",
+    "fetch_globfp_index",
+    "parse_globfp_index",
+    "validate_bbox",
+    "save_population_settings",
+    "stored_population_settings",
+    "validate_population_inputs",
+    "run_pipeline",
+    "drafts_from_households",
+    "representative_points",
+]
+
+# --------------------------------------------------------------------------- #
+# Errores y ajustes persistidos (patrón toolchain_logic)
+# --------------------------------------------------------------------------- #
+
+
+class PopulationError(ValueError):
+    """Insumo inválido del flujo de población: mensaje accionable."""
+
+
+_KEY_BASE = "QGIS2MATSim/population/"
+
+#: Capa de radios censales (nombre o id de capa en el proyecto).
+KEY_RADIOS_LAYER = _KEY_BASE + "radios_layer"
+#: Fuente de edificios (capa del proyecto o ruta GeoJSON/SHP).
+KEY_BUILDINGS_SOURCE = _KEY_BASE + "buildings_source"
+#: Capa opcional de POIs (exclusión de edificios no aptos).
+KEY_POIS_LAYER = _KEY_BASE + "pois_layer"
+#: CSV de matriz OD (largo: zona_origen;zona_destino;proposito;viajes).
+KEY_OD_CSV = _KEY_BASE + "od_csv"
+#: Campo opcional de los radios con el atractor por zona (empleo).
+KEY_ATTRACTOR_FIELD = _KEY_BASE + "attractor_field"
+#: Semilla del generador aleatorio ("" = determinista sin azar).
+KEY_SEED = _KEY_BASE + "seed"
+#: Modo de asignación de destinos: "od" | "auto" (gravitatorio).
+KEY_MODE = _KEY_BASE + "mode"
+#: Carpeta de salida del population.xml.gz.
+KEY_OUTPUT_DIR = _KEY_BASE + "output_dir"
+
+#: Campos de cada capa que el diálogo restaura/persiste (resto del dominio).
+KEY_ZONE_FIELD = _KEY_BASE + "zone_field"
+KEY_POPULATION_FIELD = _KEY_BASE + "population_field"
+KEY_HOUSEHOLDS_FIELD = _KEY_BASE + "households_field"
+KEY_HEIGHT_FIELD = _KEY_BASE + "height_field"
+KEY_FLOORS_FIELD = _KEY_BASE + "floors_field"
+KEY_POI_CATEGORY_FIELD = _KEY_BASE + "poi_category_field"
+KEY_GLOBFP_SHP = _KEY_BASE + "globfp_shp"
+KEY_USE_GLOBFP = _KEY_BASE + "use_globfp"
+
+#: Todas las claves del dominio, en orden de diálogo.
+POPULATION_SETTINGS_KEYS = (
+    KEY_RADIOS_LAYER,
+    KEY_BUILDINGS_SOURCE,
+    KEY_POIS_LAYER,
+    KEY_OD_CSV,
+    KEY_ATTRACTOR_FIELD,
+    KEY_SEED,
+    KEY_MODE,
+    KEY_OUTPUT_DIR,
+    KEY_ZONE_FIELD,
+    KEY_POPULATION_FIELD,
+    KEY_HOUSEHOLDS_FIELD,
+    KEY_HEIGHT_FIELD,
+    KEY_FLOORS_FIELD,
+    KEY_POI_CATEGORY_FIELD,
+    KEY_GLOBFP_SHP,
+    KEY_USE_GLOBFP,
+)
+
+_MODES = ("auto", "od")
+
+
+def stored_population_settings(settings) -> dict:
+    """Lee las claves del dominio población de un ``QgsSettings``-like.
+
+    Devuelve {clave_corta: valor}: ``radios_layer``, ``buildings_source``,
+    ``pois_layer``, ``od_csv``, ``attractor_field``, ``seed`` (int o None),
+    ``mode`` (``"auto"`` si falta), ``output_dir``.
+    """
+    seed_raw = settings.value(KEY_SEED, "", type=str)
+    try:
+        seed = int(seed_raw) if str(seed_raw).strip() != "" else None
+    except (TypeError, ValueError):
+        seed = None
+    mode = str(settings.value(KEY_MODE, "auto") or "auto")
+    if mode not in _MODES:
+        mode = "auto"
+    return {
+        "radios_layer": str(settings.value(KEY_RADIOS_LAYER, "") or ""),
+        "buildings_source": str(settings.value(KEY_BUILDINGS_SOURCE, "") or ""),
+        "pois_layer": str(settings.value(KEY_POIS_LAYER, "") or ""),
+        "od_csv": str(settings.value(KEY_OD_CSV, "") or ""),
+        "attractor_field": str(settings.value(KEY_ATTRACTOR_FIELD, "") or ""),
+        "seed": seed,
+        "mode": mode,
+        "output_dir": str(settings.value(KEY_OUTPUT_DIR, "") or ""),
+        "zone_field": str(settings.value(KEY_ZONE_FIELD, "") or ""),
+        "population_field": str(
+            settings.value(KEY_POPULATION_FIELD, "") or ""),
+        "households_field": str(
+            settings.value(KEY_HOUSEHOLDS_FIELD, "") or ""),
+        "height_field": str(settings.value(KEY_HEIGHT_FIELD, "") or ""),
+        "floors_field": str(settings.value(KEY_FLOORS_FIELD, "") or ""),
+        "poi_category_field": str(
+            settings.value(KEY_POI_CATEGORY_FIELD, "") or ""),
+        "globfp_shp": str(settings.value(KEY_GLOBFP_SHP, "") or ""),
+        "use_globfp": str(settings.value(KEY_USE_GLOBFP, "") or "").strip()
+        .lower() in ("1", "true", "yes"),
+    }
+
+
+def save_population_settings(settings, values) -> dict:
+    """Guarda las claves del dominio; devuelve los valores normalizados."""
+    normalized = stored_population_settings(settings)
+    short_to_key = {
+        "radios_layer": KEY_RADIOS_LAYER,
+        "buildings_source": KEY_BUILDINGS_SOURCE,
+        "pois_layer": KEY_POIS_LAYER,
+        "od_csv": KEY_OD_CSV,
+        "attractor_field": KEY_ATTRACTOR_FIELD,
+        "seed": KEY_SEED,
+        "mode": KEY_MODE,
+        "output_dir": KEY_OUTPUT_DIR,
+        "globfp_shp": KEY_GLOBFP_SHP,
+        "use_globfp": KEY_USE_GLOBFP,
+    }
+    for name, key in short_to_key.items():
+        value = values.get(name, normalized.get(name))
+        if name == "seed":
+            # seed 0 es una semilla VÁLIDA: nunca truthiness; -1/vacío/None
+            # significan "determinista" (None).
+            seed = None
+            if value is not None:
+                try:
+                    iv = int(value)
+                except (TypeError, ValueError):
+                    iv = -1
+                seed = iv if iv >= 0 else None
+            normalized["seed"] = seed
+            settings.setValue(key, "" if seed is None else str(seed))
+        elif name == "mode":
+            mode = str(value or "auto")
+            if mode not in _MODES:
+                mode = "auto"
+            normalized["mode"] = mode
+            settings.setValue(key, mode)
+        elif name == "use_globfp":
+            normalized[name] = bool(value)
+            settings.setValue(key, "1" if value else "0")
+        else:
+            normalized[name] = str(value or "")
+            settings.setValue(key, normalized[name])
+    return normalized
+
+
+# --------------------------------------------------------------------------- #
+# Entradas y validación
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class PopulationInputs:
+    """Insumos planos del pipeline (todo materializado en el hilo GUI).
+
+    - ``radios``: dicts ``{"zone_id", "population", "households"?,
+      "variables"?, "wkt"}`` con geometría en CRS proyectado (metros).
+    - ``buildings``: dicts ``{"bid", "wkt", "height_m"?, "floors"?,
+      "source"?}``.
+    - ``pois``: dicts ``{"category", "wkt"}`` (opcional).
+    - ``crs``: string del CRS proyectado declarado (emite
+      ``coordinateReferenceSystem``; CRS-001: el diálogo lo confirma).
+    - ``out_dir``: carpeta de salida del ``population.xml.gz``.
+    - ``od_csv``: ruta del CSV OD (opcional; ``""`` = fallback gravitario).
+    - ``attractors``: {zone_id: atractor} desde ``attractor_field``
+      (opcional; default = población del radio).
+    - ``seed``: semilla (``None`` = determinista).
+    - ``mode``: ``"auto"`` (usa OD si existe, sino gravitario) o ``"od"``
+      (exige OD).
+    - ``crs_confirmed``: CRS-001 — el usuario confirmó el CRS proyectado en
+      el diálogo; ``run_pipeline`` lo EXIGE (la confirmación no vive solo en
+      la UI) y además rechaza CRS geográfico y coordenadas en grados
+      (CRS-002) con errores accionables.
+    - ``extraction_warnings``: avisos de la extracción GUI (features sin
+      geometría/zone_id); van al reporte, nunca se descartan en silencio.
+    - ``globfp_shp``: ruta del .shp del tile 3D-GloBFP (o de la carpeta
+      donde se descargó; acepta carpeta, ver `resolve_globfp_shp`). Si
+      viene, `run_pipeline` llama `allocate_with_heights` (H2b): la cadena
+      de alturas corre en el worker (leer + reproyectar el tile es puro).
+    """
+
+    radios: tuple = ()
+    buildings: tuple = ()
+    pois: tuple = ()
+    crs: str = ""
+    out_dir: str = ""
+    od_csv: str = ""
+    attractors: dict | None = None
+    seed: int | None = None
+    mode: str = "auto"
+    crs_confirmed: bool = False
+    extraction_warnings: tuple = ()
+    globfp_shp: str | None = None
+
+
+def validate_population_inputs(inputs) -> list[str]:
+    """Errores ACCIONABLES de los insumos; vacío = todo listo.
+
+    Verifica: radios presentes y válidos, ≥1 edificio, CRS proyectado
+    (CRS-001: aviso si es geográfico), carpeta de salida, archivo OD
+    existente y coherencia de `mode`.
+    """
+    errors: list[str] = []
+    if not inputs.radios:
+        errors.append(
+            "No hay radios censales: elegí la capa de radios y mapeá los "
+            "campos zone id y population (el censo es obligatorio para "
+            "conservar el total exacto).")
+    if not inputs.buildings:
+        errors.append(
+            "No hay edificios: elegí la capa de edificios (Overture/GBA "
+            "exportados a GeoJSON o SHP cargado en el proyecto); sin "
+            "edificios aptos la población no se puede ubicar.")
+    if not inputs.crs_confirmed:
+        errors.append(
+            "CRS-001: falta la confirmación del CRS proyectado (casilla del "
+            "diálogo). El flujo no arranca sin ella: una capa sin confirmar "
+            "puede declarar un CRS equivocado y la población quedaría "
+            "desplazada.")
+    if not errors:
+        if not str(inputs.crs or "").strip():
+            errors.append(
+                "Falta el CRS proyectado del escenario (CRS-001): confirmá "
+                "el CRS en el diálogo (por ejemplo EPSG:9377 o un UTM "
+                "EPSG:327xx para Argentina).")
+        else:
+            geo = is_geographic_crs(str(inputs.crs))
+            if geo:
+                errors.append(
+                    f"El CRS '{inputs.crs}' es geográfico (lat/lon); "
+                    "MATSim necesita coordenadas proyectadas en metros "
+                    "(CRS-001). Reproyectá las capas o elegí el CRS del "
+                    "escenario en el diálogo (p. ej. un UTM EPSG:327xx).")
+            elif geo is None:
+                errors.append(
+                    f"No se pudo determinar si el CRS '{inputs.crs}' es "
+                    "proyectado: revisalo en el diálogo antes de generar.")
+    if not str(inputs.out_dir or "").strip():
+        errors.append("Falta la carpeta de salida del population.xml.gz.")
+    mode = str(inputs.mode or "auto")
+    if mode not in _MODES:
+        errors.append(
+            f"Modo '{mode}' desconocido: usá 'auto' (OD si hay, sino "
+            "gravitario) u 'od' (exige matriz).")
+    od = str(inputs.od_csv or "").strip()
+    if mode == "od" and not od:
+        errors.append(
+            "Modo 'od': falta el CSV de matriz OD "
+            "(zona_origen;zona_destino;proposito;viajes).")
+    if od and not os.path.isfile(od):
+        errors.append(f"El CSV de matriz OD no existe: '{od}'.")
+    return errors
+
+
+# --------------------------------------------------------------------------- #
+# Dimensiones y zonas de control (H4)
+# --------------------------------------------------------------------------- #
+
+#: Spec por defecto (pragmático): tamaño de hogar 1-4 con marginales
+#: repartidos de forma (cuasi) uniforme cuando el usuario no mapea variables
+#: del censo. Sin sexo/ocupación: todas las personas quedan con plan `home`
+#: (POP-006 no aplica porque el plan no continúa).
+DIMS_DEFAULT = (
+    {
+        "name": "hh_size",
+        "table": "households",
+        "categories": ("1", "2", "3", "4"),
+        "variables": None,          # {categoria: variable_censo} si hay mapeo
+    },
+)
+
+#: Spread del reparto (cuasi) uniforme de hogares sin variables: la primera
+#: categoría concentra los restos, el resto queda plano.
+DEFAULT_HH_SIZE_MEAN = 2.5  # media del spec default (1..4 uniforme); doc
+
+
+def _label_matches(categories):
+    """`matches` de identidad sobre etiquetas (contrato de `degenerate_seed`)."""
+
+    def matches(value):
+        label = str(value) if value is not None else None
+        return label if label in categories else None
+
+    return matches
+
+
+def build_dims_from_variables(variables_by_zone, spec=None):
+    """Dimensiones de control para el IPU a partir de variables del censo.
+
+    - ``spec`` (opcional): tupla/dict de ``{"name", "table", "categories",
+      "variables"}`` donde ``variables`` mapea cada categoría al nombre de la
+      variable INDEC del radio (marginales en hogares para
+      ``table="households"``; en hogares con presencia para ``"persons"``).
+      Sin ``variables`` la dimensión usa reparto uniforme.
+    - Sin ``spec``: `DIMS_DEFAULT` (tamaño de hogar 1-4).
+    - ``variables_by_zone``: {zone_id: {variable: valor}}; puede faltar
+      (``None``) — entonces todo es uniforme.
+
+    Devuelve ``(dims: list[DimensionSpec], spec_resolved: dict)``. Los
+    `matches` son de identidad sobre etiquetas (contrato de
+    `degenerate_seed`).
+    """
+    if spec is None:
+        spec = DIMS_DEFAULT
+    dims: list[DimensionSpec] = []
+    resolved: dict[str, dict] = {}
+    for item in spec:
+        name = str(item["name"])
+        table = str(item.get("table") or "households")
+        categories = tuple(str(c) for c in item["categories"])
+        if not categories:
+            continue
+        var_map = item.get("variables") or None
+        if var_map is not None:
+            var_map = {str(c): str(v) for c, v in var_map.items()}
+        resolved[name] = {
+            "name": name,
+            "table": table,
+            "categories": categories,
+            "variables": var_map,
+        }
+        dims.append(DimensionSpec(
+            name=name, table=table, categories=categories,
+            matches=_label_matches(set(categories))))
+    return dims, resolved
+
+
+def _largest_remainder_ints(total: int, weights):
+    """Reparte `total` en partes enteras proporcionales a `weights`."""
+    weights = [max(0.0, float(w)) for w in weights]
+    wsum = sum(weights)
+    if total <= 0:
+        return [0] * len(weights)
+    if wsum <= 0:
+        # uniforme: los restos van a las primeras categorías
+        base = total // len(weights)
+        out = [base] * len(weights)
+        for i in range(total - base * len(weights)):
+            out[i] += 1
+        return out
+    raw = [total * w / wsum for w in weights]
+    out = [int(math.floor(v)) for v in raw]
+    rest = total - sum(out)
+    order = sorted(range(len(out)), key=lambda i: (-(raw[i] - out[i]), i))
+    for i in order[:rest]:
+        out[i] += 1
+    return out
+
+
+def build_control_zones(radios, spec_resolved):
+    """`Radio`s de H2 → `ControlZone`s para H4.
+
+    - total_households: ``radio.households`` si el radio lo trae; si no, la
+      suma de los marginales mapeados de la primera dimensión de hogar; si
+      tampoco, ``max(1, round(population / 2.8))`` (promedio documentado).
+    - Marginales de hogares: de las variables mapeadas del radio (valores
+      enteros ≥ 0); sin mapeo, reparto (cuasi) uniforme.
+    - Marginales de personas (incidencia hogares): de variables mapeadas; si
+      falta una categoría, se reparte uniforme (supuesto declarado).
+    """
+    hh_names = [n for n, s in spec_resolved.items()
+                if s["table"] == "households"]
+    primary_hh = hh_names[0] if hh_names else None
+    zones: list[ControlZone] = []
+    for r in radios:
+        variables = r.variables or {}
+        total = r.households
+        if total is None and primary_hh is not None:
+            spec = spec_resolved[primary_hh]
+            if spec["variables"]:
+                vals = [
+                    variables.get(spec["variables"][cat])
+                    for cat in spec["categories"]
+                ]
+                if any(v is not None for v in vals):
+                    total = sum(max(0, round(float(v))) for v in vals
+                                if v is not None)
+        if total is None:
+            total = max(1, round(float(r.population) / DEFAULT_HH_SIZE_MEAN)) \
+                if r.population > 0 else 0
+        total = max(0, int(total))
+        marginals: dict[str, dict[str, int]] = {}
+        for name, spec in spec_resolved.items():
+            var_map = spec["variables"]
+            cats = list(spec["categories"])
+            if var_map is not None:
+                vals = [variables.get(var_map[cat]) for cat in cats]
+                if any(v is not None for v in vals):
+                    marginals[name] = {
+                        cat: max(0, round(float(v)))
+                        for cat, v in zip(cats, vals) if v is not None
+                    }
+                    continue
+            if spec["table"] == "households":
+                counts = _largest_remainder_ints(total, [1.0] * len(cats))
+            else:
+                # incidencia de personas sin dato: reparto uniforme del total
+                counts = _largest_remainder_ints(total, [1.0] * len(cats))
+            marginals[name] = {cat: n for cat, n in zip(cats, counts) if n > 0}
+        zones.append(ControlZone(
+            zone_id=r.zone_id, total_households=total, marginals=marginals))
+    return zones
+
+
+# --------------------------------------------------------------------------- #
+# 3D-GloBFP: índice de tiles (D-2)
+# --------------------------------------------------------------------------- #
+
+#: Artículos de figshare que contienen todos los tiles (data_links.txt del
+#: Zenodo 15487037). Cada artículo expone ``files`` con nombre
+#: ``<gridID>_<xmin>_<ymin>_<xmax>_<ymax>[_PAIS...].zip`` y URL de descarga.
+GLOBFP_ARTICLE_IDS = (
+    "28879733",  # PART I,   grid ID 0-400
+    "28881749",  # PART II,  401-699
+    "28882700",  # PART III, 700-899
+    "28889813",  # PART IV,  900-1299
+    "28890593",  # PART V,   1300-1699
+    "28891631",  # PART VI,  1700-1799
+    "28903454",  # PART VII, 1800-1899
+    "28903853",  # PART VIII
+    "28904453",  # PART IX
+    "28906499",  # PART X
+)
+#: readme del dataset (Metadatos y licencia CC BY 4.0).
+GLOBFP_README_URL = "https://zenodo.org/records/15487037"
+FIGSHARE_API = "https://api.figshare.com/v2/articles/{aid}/files?limit=1000"
+GLOBFP_USER_AGENT = "qgis2matsim-plugin/1.0"
+
+
+#: TTL del caché del índice en disco (24 h): evita 10 pedidos a figshare en
+#: cada descarga de tile. ``refresh=True`` lo invalida.
+GLOBFP_CACHE_TTL_S = 24 * 3600
+
+
+def globfp_cache_path(cache_dir=None) -> str:
+    """Ruta del JSON de caché del índice (junto a los settings del usuario)."""
+    directory = cache_dir or os.path.join(
+        os.path.expanduser("~"), ".qgis2matsim")
+    return os.path.join(directory, "globfp_index.json")
+
+
+def cached_globfp_index(cache_dir=None, *, max_age_s=GLOBFP_CACHE_TTL_S,
+                        refresh=False, should_cancel=None, timeout=60.0):
+    """Índice de tiles con caché en disco (TTL 24 h).
+
+    Si el caché existe y está fresco (o ``refresh`` es False y existe) se
+    lee del disco; si no, baja de figshare (con `should_cancel` consultado
+    ENTRE artículos) y lo escribe atómicamente. ``should_cancel`` → ``None``
+    si la tarea fue cancelada (el llamante decide qué hacer).
+    """
+    cache_path = globfp_cache_path(cache_dir)
+    fresh = False
+    if not refresh and os.path.isfile(cache_path):
+        try:
+            fresh = (time.time() - os.path.getmtime(cache_path)) < max_age_s
+        except OSError:
+            fresh = False
+    if fresh:
+        try:
+            with open(cache_path, encoding="utf-8") as fh:
+                return parse_globfp_index(json.load(fh))
+        except (OSError, ValueError):
+            pass  # caché corrupto: se re-descarga
+    raw = []
+    for aid in GLOBFP_ARTICLE_IDS:
+        if should_cancel is not None and should_cancel():
+            return None
+        raw.extend(fetch_globfp_index((aid,), timeout=timeout))
+    if should_cancel is not None and should_cancel():
+        return None
+    try:
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(suffix=".json",
+                                   dir=os.path.dirname(cache_path))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass  # sin caché: la descarga funciona igual
+    return parse_globfp_index(raw)
+
+
+def validate_bbox(bbox) -> tuple[float, float, float, float]:
+    """Bbox WGS 84 válido: 4 floats, xmin<xmax, ymin<ymax, rangos geográficos.
+
+    Se valida ANTES de cualquier pedido de red (CRS-001 aplicado al bbox).
+    """
+    try:
+        xmin, ymin, xmax, ymax = (float(v) for v in bbox)
+    except (TypeError, ValueError) as exc:
+        raise PopulationError(
+            f"Bbox inválido ({bbox!r}): 4 números en WGS 84 "
+            "(xmin, ymin, xmax, ymax).") from exc
+    if not (-180.0 <= xmin < xmax <= 180.0 and -90.0 <= ymin < ymax <= 90.0):
+        raise PopulationError(
+            f"Bbox fuera de rango WGS 84 ({xmin}, {ymin}, {xmax}, {ymax}): "
+            "requiere xmin < xmax en [-180, 180] e ymin < ymax en "
+            "[-90, 90].")
+    return (xmin, ymin, xmax, ymax)
+
+
+def fetch_globfp_index(article_ids=GLOBFP_ARTICLE_IDS, *, timeout=60.0):
+    """Descarga (red) el índice crudo de tiles de los artículos de figshare.
+
+    Devuelve la lista JSON cruda concatenada de ``{name, download_url,
+    size}``; la interpretación pura vive en `parse_globfp_index`. Levanta
+    ``OSError``/``urllib.error`` con mensaje accionable si la red falla.
+    """
+    index = []
+    for aid in article_ids:
+        url = FIGSHARE_API.format(aid=aid)
+        request = urllib.request.Request(
+            url, headers={"User-Agent": GLOBFP_USER_AGENT})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.loads(response.read(64 * 1024 * 1024).decode("utf-8"))
+        if isinstance(data, list):
+            index.extend(data)
+    return index
+
+
+def parse_globfp_index(raw_files):
+    """Lista cruda de figshare → {nombre_zip: {"bbox", "url", "size"}}.
+
+    Los nombres válidos son ``<gridID>_<xmin>_<ymin>_<xmax>_<ymax>...zip``;
+    las entradas que no matchean (world_grid.zip, readme.txt) se descartan.
+    """
+    out = {}
+    for entry in raw_files or ():
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not name.endswith(".zip"):
+            continue
+        parts = name[:-4].split("_")
+        if len(parts) < 5:
+            continue
+        try:
+            grid_id = int(parts[0])
+            xmin, ymin, xmax, ymax = (float(p) for p in parts[1:5])
+        except ValueError:
+            continue  # world_grid, readme, etc.
+        out[name] = {
+            "grid_id": grid_id,
+            "bbox": (xmin, ymin, xmax, ymax),
+            "url": str(entry.get("download_url") or ""),
+            "size": int(entry.get("size") or 0),
+        }
+    return out
+
+
+def _overlap(a, b) -> float:
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * \
+        max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def globfp_tiles_for_bbox(bbox, index):
+    """Tiles 3D-GloBFP que intersectan ``bbox`` (xmin, ymin, xmax, ymax).
+
+    ``index`` = salida de `parse_globfp_index`. Devuelve
+    ``[(nombre_zip, info)]`` ordenados por solapamiento DESCENDENTE.
+    """
+    bbox = tuple(float(v) for v in bbox)
+    hits = [(name, info) for name, info in (index or {}).items()
+            if _overlap(bbox, info["bbox"]) > 0.0]
+    hits.sort(key=lambda t: (-_overlap(bbox, t[1]["bbox"]),
+                             t[1]["grid_id"], t[0]))
+    return hits
+
+
+def globfp_tile_for_bbox(bbox, index):
+    """Mejor tile para ``bbox`` → ``(grid_id, url)``.
+
+    El mejor = mayor solapamiento (empate: grid_id menor). Sin índice o sin
+    intersección → `PopulationError` accionable (el índice viene de la red:
+    `fetch_globfp_index` + `parse_globfp_index` en el worker).
+    """
+    hits = globfp_tiles_for_bbox(bbox, index)
+    if not hits:
+        raise PopulationError(
+            "Ningún tile 3D-GloBFP intersecta el bbox indicado; descargá el "
+            "índice (acción «Descargar alturas 3D-GloBFP») y revisá las "
+            f"coordenadas {tuple(round(v, 3) for v in bbox)}.")
+    name, info = hits[0]
+    if not info.get("url"):
+        raise PopulationError(
+            f"El tile '{name}' no tiene URL de descarga en el índice de "
+            "figshare: actualizá el índice (GLOBFP_ARTICLE_IDS).")
+    return info["grid_id"], info["url"]
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline completo (H2 → H4 → puente → H3 → H1)
+# --------------------------------------------------------------------------- #
+
+
+def _shapely_or_raise():
+    try:
+        import shapely
+    except ImportError as exc:  # pragma: no cover - entorno sin extra geo
+        raise PopulationError(
+            "El flujo de población necesita 'shapely' (extra 'geo' de "
+            "matsimkit): instalá con `pip install matsimkit[geo]`.") from exc
+    return shapely
+
+
+def _from_wkt(sp, wkt, label):
+    """WKT → geometría; fallo de parseo = `PopulationError` accionable."""
+    try:
+        return sp.from_wkt(wkt)
+    except Exception as exc:  # noqa: BLE001 - WKT roto es error de insumo
+        raise PopulationError(
+            f"{label}: geometría WKT inválida ({exc}); revisá la capa o la "
+            "reproyección de la extracción (reproyectala en el proyecto y "
+            "regenerá los insumos).") from exc
+
+
+def _radios_from_dicts(rows):
+    sp = _shapely_or_raise()
+    radios: list[Radio] = []
+    for row in rows:
+        zone_id = str(row.get("zone_id") or "").strip()
+        if not zone_id:
+            raise PopulationError(
+                "Un radio no tiene zone_id: mapeá el campo de identificación "
+                "del radio en el diálogo.")
+        if row.get("population") is None:
+            raise PopulationError(
+                f"El radio {zone_id!r} no tiene population: mapeá el campo "
+                "de población (el censo es obligatorio).")
+        wkt = row.get("wkt")
+        if not wkt:
+            raise PopulationError(
+                f"El radio {zone_id!r} no tiene geometría materializada.")
+        polygon = _from_wkt(sp, wkt, f"El radio {zone_id!r}")
+        variables = {str(k): float(v) for k, v in
+                     (row.get("variables") or {}).items()
+                     if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        hh = row.get("households")
+        radios.append(Radio(
+            zone_id, polygon, int(row["population"]),
+            None if hh is None else int(hh), variables))
+    return radios
+
+
+def _buildings_from_dicts(rows):
+    sp = _shapely_or_raise()
+    buildings: list[Building] = []
+    for i, row in enumerate(rows):
+        wkt = row.get("wkt")
+        if not wkt:
+            raise PopulationError(
+                f"El edificio {i + 1} no tiene geometría materializada; "
+                "revisá la extracción de la capa de edificios.")
+        bid = str(row.get("bid") or f"b{i + 1}")
+        height = row.get("height_m")
+        floors = row.get("floors")
+        buildings.append(Building(
+            bid, _from_wkt(sp, wkt, f"El edificio {bid!r}"),
+            None if height in (None, "") else float(height),
+            None if floors in (None, "") else int(floors),
+            str(row.get("source") or "overture")))
+    return buildings
+
+
+def _pois_from_dicts(rows):
+    sp = _shapely_or_raise()
+    pois: list[Poi] = []
+    for i, row in enumerate(rows or ()):
+        wkt = row.get("wkt")
+        if not wkt:
+            continue
+        pois.append(Poi(str(row.get("category") or "other"),
+                        _from_wkt(sp, wkt, f"El POI {i + 1}")))
+    return pois
+
+
+def representative_points(radios):
+    """Punto representativo de cada radio: {zone_id: (x, y)} para H3."""
+    sp = _shapely_or_raise()
+    out = {}
+    for r in radios:
+        pt = r.polygon.representative_point()
+        out[r.zone_id] = (float(pt.x), float(pt.y))
+    return out
+
+
+_TRUTHY = {"yes", "true", "1", "ocupado"}
+
+
+def drafts_from_households(households):
+    """Normaliza los borradores del CSV canónico (puente H4→H3).
+
+    `load_households_csv` deriva ``employed`` de la columna ``employed``;
+    el CSV canónico de la semilla degenerada escribe la dimensión
+    ``ocupacion`` con etiquetas ("ocupado"/"desocupado"). Aquí se traduce:
+    ``employed``/``is_student`` se respetan si vienen, y ``ocupacion`` los
+    respalda. Devuelve el mismo dict, mutando los `PersonDraft`.
+    """
+    for hh_id, drafts in (households or {}).items():
+        rebuilt: list[PersonDraft] = []
+        for draft in drafts:
+            attrs = draft.draft_attributes or {}
+            employed = draft.employed or str(
+                attrs.get("employed", "")).strip().lower() in _TRUTHY or \
+                str(attrs.get("ocupacion", "")).strip().lower() in _TRUTHY
+            student = draft.is_student or str(
+                attrs.get("is_student", "")).strip().lower() in _TRUTHY
+            if employed != draft.employed or student != draft.is_student:
+                # PersonDraft es frozen: se reemplaza por una copia ajustada
+                draft = PersonDraft(
+                    pid=draft.pid, age=draft.age, sex=draft.sex,
+                    employed=employed, is_student=student,
+                    draft_attributes=dict(draft.draft_attributes or {}))
+            rebuilt.append(draft)
+        households[hh_id] = rebuilt
+    return households
+
+
+# --------------------------------------------------------------------------- #
+# 3D-GloBFP: resolución del tile, reproyección y preparación (puro, worker)
+# --------------------------------------------------------------------------- #
+
+
+def resolve_globfp_shp(path) -> str:
+    """Ruta del .shp del tile 3D-GloBFP; acepta el .shp o una CARPETA.
+
+    La descarga (`GlobfpDownloadTask`) extrae a ``<destino>/tile_<grid_id>/``:
+    si `path` es carpeta, se buscan los ``*.shp`` (recursivo) y:
+
+    - exactamente 1 → ese;
+    - varios → si solo UNO vive en una subcarpeta ``tile_<grid_id>`` → ese
+      (el resto suelen ser .shp sueltos de otras fuentes);
+    - 0 o ambiguo → `PopulationError` accionable.
+    """
+    p = str(path or "").strip()
+    if not p:
+        return None
+    if os.path.isfile(p):
+        return p
+    if not os.path.isdir(p):
+        raise PopulationError(
+            f"3D-GloBFP: no existe el .shp o la carpeta '{p}'. Descargá el "
+            "tile con el diálogo «Descargar alturas 3D-GloBFP» o elegí el "
+            ".shp del tile.")
+    found: list[str] = []
+    for root, _dirs, files in os.walk(p):
+        for name in sorted(files):
+            if name.lower().endswith(".shp"):
+                found.append(os.path.join(root, name))
+    if len(found) == 1:
+        return found[0]
+    if not found:
+        raise PopulationError(
+            f"3D-GloBFP: la carpeta '{p}' no contiene un .shp de tile. "
+            "Descargá el tile con el diálogo «Descargar alturas "
+            "3D-GloBFP» o elegí el .shp del tile.")
+    named = [
+        s for s in found
+        if os.path.basename(os.path.dirname(s)).startswith("tile_")]
+    if len(named) == 1:
+        return named[0]
+    raise PopulationError(
+        f"3D-GloBFP: la carpeta '{p}' contiene {len(found)} .shp y no se "
+        "puede elegir uno solo: pasá el .shp del tile concreto "
+        "(la descarga lo deja en tile_<grid_id>/).")
+
+
+def _xform_ring(ring, src, dst):
+    """Anillo reproyectado VÉRTICE a vértice (transform_point, backend CRS).
+
+    APROXIMACIÓN documentada: la transformación es por vértice (el borde de
+    la huella se considera recto en ambos CRS). Para alturas LoD1 el solape
+    es robusto a esa distorsión: los edificios y los registros ocupan la
+    misma zona a escala de manzana.
+    """
+    coords = [transform_point(float(x), float(y), src, dst)
+              for x, y in ring.coords]
+    # el anillo cerrado se mantiene cerrado
+    if coords and coords[0] != coords[-1]:
+        coords.append(coords[0])
+    return coords
+
+
+def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
+    """`GlobfpRecord`s NUEVOS con `polygon` llevada de src_crs a dst_crs.
+
+    Puro (worker): cada vértice pasa por `matsimkit.crs.transform_point`
+    (backend inyectado por QGIS: osr; CLI/tests: pyproj). El tile 3D-GloBFP
+    viene en WGS84 (EPSG:4326) y los edificios están en un CRS proyectado
+    en metros: sin esta reproyección el solape no encuentra candidatos y
+    TODO cae al default (nota GH-W004 de `apply_heights`).
+
+    La transformación de POLÍGONOS es por vértice (los bordes se asumen
+    rectos en ambos CRS; ver `_xform_ring`): aceptable para alturas LoD1.
+    """
+    from matsimkit.crs import NoCrsBackendError
+
+    src = str(src_crs or "").strip()
+    dst = str(dst_crs or "").strip()
+    if not records or src == dst:
+        return list(records)
+    sp = _shapely_or_raise()
+    out: list[GlobfpRecord] = []
+    try:
+        for rec in records:
+            poly = rec.polygon
+            if poly is None or poly.is_empty:
+                out.append(rec)
+                continue
+            gt = poly.geom_type
+            if gt == "Polygon":
+                new = sp.Polygon(
+                    _xform_ring(poly.exterior, src, dst),
+                    [_xform_ring(r, src, dst) for r in poly.interiors])
+            elif gt in ("MultiPolygon", "GeometryCollection"):
+                parts = []
+                for sub in poly.geoms:
+                    if sub.geom_type == "Polygon":
+                        parts.append(sp.Polygon(
+                            _xform_ring(sub.exterior, src, dst),
+                            [_xform_ring(r, src, dst)
+                             for r in sub.interiors]))
+                new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
+            else:
+                raise PopulationError(
+                    f"3D-GloBFP: registro {rec.bid!r} con geometría "
+                    f"'{gt}' no reproyectable: el lector solo produce "
+                    "polígonos de tile.")
+            out.append(GlobfpRecord(rec.bid, new, rec.height_m))
+    except PopulationError:
+        raise
+    except CrsError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no se pudo reproyectar el tile de {src} a {dst} "
+            f"({exc}); revisá que ambos CRS sean válidos.") from exc
+    except NoCrsBackendError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no hay backend de CRS para reproyectar el tile a "
+            f"{dst} ({exc}); dentro de QGIS el backend se registra solo; "
+            "en la CLI instala pyproj.") from exc
+    return out
+
+
+def prepare_globfp_records(inputs, notes):
+    """Lee + reproyecta el tile de `inputs.globfp_shp` al CRS de los
+    edificios. Devuelve los `GlobfpRecord` listos para `allocate_with_heights`
+    o ``None`` si no aplica.
+
+    El CRS GEográfico NO aplica alturas: se avisa (nota en `notes`) y se
+    omite en lugar de forzar joins en un CRS equivocado. (En la práctica el
+    gate CRS-001 de `run_pipeline` ya rechaza el CRS geográfico; el chequeo
+    queda para el helper puro y para `validate_population_inputs`.)
+    """
+    notes = notes if notes is not None else []
+    if not inputs.globfp_shp:
+        return None
+    crs = str(inputs.crs or "").strip()
+    if is_geographic_crs(crs):
+        notes.append(
+            "3D-GloBFP: alturas OMITIDAS: el CRS declarado "
+            f"'{crs}' es geográfico (lat/lon) y el join de alturas exige "
+            "metros. Reprojectá el escenario a un CRS proyectado y "
+            "regenerá los insumos con el tile.")
+        return None
+    shp_path = resolve_globfp_shp(inputs.globfp_shp)
+    read_notes: list[str] = []
+    records = read_globfp_shapefile(shp_path, height_field="height",
+                                    notes=read_notes)
+    notes.extend(read_notes)
+    return reproject_globfp_records(records, "EPSG:4326", crs)
+
+
+def _coords_look_geographic(coords) -> bool:
+    """True si TODAS las coordenadas caen en rangos de grados (CRS-002)."""
+    xs = [abs(float(x)) for x, _ in coords]
+    ys = [abs(float(y)) for _, y in coords]
+    return bool(coords) and max(xs) <= 180.0 and max(ys) <= 90.0
+
+
+def _crs_gate(inputs, radios, buildings):
+    """CRS-001/CRS-002 en el pipeline puro (no solo en la UI)."""
+    if not inputs.crs_confirmed:
+        raise PopulationError(
+            "CRS-001: la generación exige la confirmación explícita del CRS "
+            "proyectado (casilla del diálogo).")
+    crs = str(inputs.crs or "").strip()
+    if not crs:
+        raise PopulationError(
+            "CRS-001: falta el CRS proyectado del escenario (por ejemplo "
+            "EPSG:9377 o un UTM EPSG:327xx para Argentina).")
+    geographic = is_geographic_crs(crs)
+    if geographic:
+        raise PopulationError(
+            f"El CRS '{crs}' es geográfico (lat/lon); MATSim necesita "
+            "coordenadas proyectadas en metros (CRS-001). Reprojectá el "
+            "escenario o elegí el CRS del proyecto en el diálogo.")
+    sp = _shapely_or_raise()
+    coords = []
+    # la magnitud se evalúa sobre TODO el escenario (radios + edificios): un
+    # edificio suelto cerca del origen de un CRS local no decide solo.
+    for geom in ([r.polygon for r in radios]
+                 + [b.polygon for b in buildings]):
+        xmin, ymin, xmax, ymax = sp.bounds(geom)
+        coords.append((xmin, ymin))
+        coords.append((xmax, ymax))
+    if _coords_look_geographic(coords):
+        raise PopulationError(
+            "CRS-002: las coordenadas de los edificios parecen grados "
+            "(|x| ≤ 180 y |y| ≤ 90): la capa no está reproyectada al CRS "
+            f"'{crs}' declarado. Reprojectá la capa (o fijá el CRS correcto "
+            "en el proyecto) y regenerá los insumos.")
+
+
+def run_pipeline(inputs, *, rng_seed=None, task=None):
+    """ORQUESTADOR del flujo híbrido (datos planos SOLO; hilo de worker).
+
+    Orden: H2 (clasificar + repartir) → H4 (semilla degenerada + IPU + CSV
+    canónico) → puente (`load_households_csv`) → ubicación de hogares →
+    H3 (destinos OD/gravitatorio) → H1 (`write_population`, ``.gz``).
+
+    ``task``: `QgsTask` opcional para reportar progreso (setProgress); nunca
+    se consulta Qt desde aquí salvo ese setter seguro.
+
+    Devuelve ``{"population_path", "report": {"allocation", "counts",
+    "warnings", "ipu"}}``. Levanta `PopulationError`/``ValueError``/
+    ``OSError`` accionables.
+    """
+    if rng_seed is None:
+        rng_seed = inputs.seed
+    rng = random.Random(rng_seed) if rng_seed is not None else None
+
+    def progress(pct, text=""):
+        if task is not None:
+            try:
+                task.setProgress(int(pct))
+            except Exception:  # noqa: BLE001 - el progreso nunca frena nada
+                pass
+
+    radios = _radios_from_dicts(inputs.radios)
+    buildings = _buildings_from_dicts(inputs.buildings)
+    pois = _pois_from_dicts(inputs.pois) if inputs.pois else None
+    _crs_gate(inputs, radios, buildings)
+
+    progress(5, "clasificando edificios")
+    apt = classify_buildings(buildings, pois)
+
+    # H2b: alturas 3D-GloBFP (leer el tile + reproyectarlo es puro: worker).
+    # Orden correcto: classify_buildings (exclusiones POI) → alturas →
+    # reparto; `allocate_with_heights` hace apply_heights + reparto sobre
+    # los edificios YA clasificados.
+    globfp_notes: list[str] = []
+    records = prepare_globfp_records(inputs, globfp_notes)
+
+    progress(15, "repartiendo población por edificio")
+    if records is not None:
+        result: AllocationResult = allocate_with_heights(
+            radios, apt, records=records, rng=rng)
+    else:
+        result = allocate_population(radios, apt, rng=rng)
+    heights_report = result.heights_report
+    alloc_report = {
+        f.name: getattr(result.report, f.name)
+        for f in dc_fields(result.report)
+    }
+
+    # ---- H4: composición -------------------------------------------------
+    progress(25, "sintetizando hogares (IPU)")
+    variables_by_zone = {r.zone_id: (r.variables or {}) for r in radios}
+    dims, spec_resolved = build_dims_from_variables(variables_by_zone)
+    zones = build_control_zones(radios, spec_resolved)
+    ipu_report: list[str] = []
+    seed = degenerate_seed(zones, dims)
+    synthetic = synthesize_population(
+        zones, seed, dims, rng=rng, report=ipu_report)
+    tmp_dir = tempfile.mkdtemp(prefix="qgis2matsim_pop_")
+    try:
+        hh_csv, p_csv = write_canonical_csvs(
+            synthetic, [m for sh in synthetic for m in sh.members], tmp_dir)
+        # ---- puente + ubicación de hogares --------------------------------
+        progress(40, "ubicando hogares en edificios")
+        households: dict[str, list[PersonDraft]] = drafts_from_households(
+            load_households_csv(hh_csv, p_csv))
+    finally:
+        # el CSV canónico es transitorio: leído (o fallido), se borra
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    hh_by_zone: dict[str, list[str]] = {}
+    persons_total = 0
+    for sh in synthetic:
+        hh_by_zone.setdefault(sh.zone_id, []).append(sh.hh_id)
+        persons_total += len(sh.members)
+    places = allocate_households(result, hh_by_zone, rng=rng)
+
+    # ---- H3: actividades ---------------------------------------------------
+    progress(60, "asignando destinos")
+    od = None
+    warnings: list[str] = []
+    if str(inputs.od_csv or "").strip():
+        od = load_od_matrix(inputs.od_csv)
+    elif str(inputs.mode or "auto") == "od":
+        raise PopulationError(
+            "Modo 'od': el CSV de matriz OD no se pudo leer.")
+    attractors = dict(inputs.attractors or {}) or {
+        r.zone_id: float(r.population) for r in radios}
+    zone_points = representative_points(radios)
+    plans: list[PersonPlan] = assign_destinations(
+        places, households, od=od, attractors=attractors,
+        zone_points=zone_points, rng=rng, typicals=None)
+
+    # ---- H1: escritura -----------------------------------------------------
+    progress(85, "escribiendo population.xml.gz")
+    out_dir = str(inputs.out_dir or "").strip()
+    if not out_dir:
+        raise PopulationError(
+            "Falta la carpeta de salida del population.xml.gz.")
+    path = write_population(
+        os.path.join(out_dir, "population.xml"), plans,
+        crs=str(inputs.crs), compression="gz")
+
+    counts = {
+        "radios": len(radios),
+        "buildings": len(buildings),
+        "buildings_apt": len(apt),
+        "households": len(synthetic),
+        "persons": persons_total,
+        "plans": len(plans),
+        "households_ubicados": len(places),
+        "od_rows": sum(len(m) for m in (od or {}).values()),
+    }
+    if not od:
+        warnings.append(
+            "Sin matriz OD: destinos por modelo gravitario "
+            "(d0 = 5 km trabajo / 2 km educación).")
+    if all(len(p.plan) == 1 for p in plans) and plans:
+        warnings.append(
+            "Todos los planes son de actividad única 'home': no hay "
+            "empleados ni estudiantes en la semilla (mapeá variables INDEC "
+            "de ocupación/estudio para planes con viajes).")
+    if ipu_report:
+        warnings.extend(ipu_report)
+    # notas del reparto (LO-W001/LO-W002) y diagnósticos del IPU (PS-W011/…)
+    warnings.extend(alloc_report.get("notes") or ())
+    # alturas 3D-GloBFP: notas de lectura (GH-W001..GH-W003) y de la cadena
+    warnings.extend(globfp_notes)
+    if heights_report is not None:
+        warnings.extend(heights_report.notes)
+    if alloc_report.get("radios_without_aptos"):
+        warnings.append(
+            "Radios sin edificios aptos (fallbacks §5.4): "
+            f"{', '.join(alloc_report['radios_without_aptos'][:20])}"
+            f"{'…' if len(alloc_report['radios_without_aptos']) > 20 else ''}")
+    warnings.extend(getattr(inputs, "extraction_warnings", ()) or ())
+
+    return {
+        "population_path": path,
+        "report": {
+            "allocation": alloc_report,
+            "counts": counts,
+            "warnings": warnings,
+            "ipu": ipu_report,
+            "spec_dims": {name: spec["table"] for name, spec
+                          in spec_resolved.items()},
+            "heights": dict(heights_report.height_sources)
+            if heights_report is not None else {},
+        },
+    }

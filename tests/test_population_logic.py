@@ -1,0 +1,533 @@
+"""Hito H5: lógica pura del flujo de población (sin Qt ni QGIS).
+
+Pipeline end-to-end con dicts sintéticos → `population.xml.gz` que pasa las
+reglas POP de `matsimkit.validation`; validadores; dimensiones desde
+variables; tile 3D-GloBFP conocido (D-2).
+"""
+from __future__ import annotations
+
+import gzip
+import os
+
+import pytest
+
+from matsimkit import Scenario
+from matsimkit.validation import ValidationCtx, run_rules
+from qgis2matsim import population_logic as pl
+from fixtures_shp import _box_rings, _tile as _write_tile
+
+pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+
+pytest.importorskip("shapely")
+
+POP_RULES = [f"POP-{i:03d}" for i in range(1, 7)]
+
+CRS = "EPSG:32719"  # UTM 19S (proyectado, metros)
+
+
+# --------------------------------------------------------------------------- fixture
+
+def _radio(zone, x0, y0, pop, **extra):
+    """Radio cuadrado de 500 m en coordenadas proyectadas."""
+    wkt = f"POLYGON(({x0} {y0}, {x0 + 500} {y0}, {x0 + 500} {y0 + 500}, " \
+          f"{x0} {y0 + 500}, {x0} {y0}))"
+    return {"zone_id": zone, "population": pop, "wkt": wkt, **extra}
+
+
+def _building(bid, x0, y0, **extra):
+    wkt = f"POLYGON(({x0} {y0}, {x0 + 12} {y0}, {x0 + 12} {y0 + 12}, " \
+          f"{x0} {y0 + 12}, {x0} {y0}))"
+    return {"bid": bid, "wkt": wkt, **extra}
+
+
+def _inputs(tmp_path, *, radios=None, buildings=None, **kw):
+    radios = radios or [
+        _radio("R1", 0.0, 0.0, 100),
+        _radio("R2", 1000.0, 0.0, 50),
+    ]
+    buildings = buildings or [
+        _building(f"b{i}", 10.0 + i * 40, 10.0, height_m=9.0)
+        for i in range(12)
+    ]
+    data = {"crs": CRS, "out_dir": str(tmp_path), "crs_confirmed": True}
+    data.update(kw)
+    return pl.PopulationInputs(
+        radios=tuple(radios), buildings=tuple(buildings), **data)
+
+
+# --------------------------------------------------------------------------- validadores
+
+def test_validate_reports_missing_inputs(tmp_path):
+    errors = pl.validate_population_inputs(
+        pl.PopulationInputs(crs=CRS, out_dir=str(tmp_path)))
+    assert any("radios" in e for e in errors)
+    assert any("edificios" in e for e in errors)
+
+
+def test_validate_flags_geographic_crs(tmp_path):
+    inputs = _inputs(tmp_path, radios=[_radio("R1", 0, 0, 1)])
+    bad = pl.PopulationInputs(
+        radios=inputs.radios, buildings=inputs.buildings,
+        crs="EPSG:4326", out_dir=str(tmp_path), crs_confirmed=True)
+    errors = pl.validate_population_inputs(bad)
+    assert any("geográfico" in e for e in errors)
+
+
+def test_validate_flags_missing_od(tmp_path):
+    inputs = _inputs(tmp_path, mode="od")
+    errors = pl.validate_population_inputs(inputs)
+    assert any("OD" in e for e in errors)
+    inputs2 = _inputs(tmp_path, od_csv="/no/existe.csv")
+    errors2 = pl.validate_population_inputs(inputs2)
+    assert any("no existe" in e for e in errors2)
+
+
+def test_stored_and_save_population_settings():
+    class Fake:
+        def __init__(self):
+            self.values = {}
+
+        def value(self, key, default=None, type=None):
+            return self.values.get(key, default)
+
+        def setValue(self, key, value):
+            self.values[key] = value
+
+    fake = Fake()
+    pl.save_population_settings(fake, {
+        "radios_layer": "radios", "buildings_source": "edif",
+        "pois_layer": "", "od_csv": "", "attractor_field": "",
+        "seed": 42, "mode": "od", "output_dir": "/tmp/out"})
+    stored = pl.stored_population_settings(fake)
+    assert stored["radios_layer"] == "radios"
+    assert stored["seed"] == 42
+    assert stored["mode"] == "od"
+    # claves del dominio que save_population_settings persiste
+    for key in pl.POPULATION_SETTINGS_KEYS[:8]:
+        assert key in fake.values
+    # modo inválido normaliza a auto
+    pl.save_population_settings(fake, {"mode": "loco"})
+    assert pl.stored_population_settings(fake)["mode"] == "auto"
+
+
+# --------------------------------------------------------------------------- dims/zonas
+
+def test_build_dims_default_size_1_4():
+    dims, spec = pl.build_dims_from_variables(None)
+    assert [d.name for d in dims] == ["hh_size"]
+    assert dims[0].categories == ("1", "2", "3", "4")
+    radios = [
+        type("R", (), {"zone_id": "R1", "population": 100,
+                       "households": None, "variables": {}})(),
+    ]
+    zones = pl.build_control_zones(radios, spec)
+    zone = zones[0]
+    assert zone.total_households == 40  # round(100 / 2.5)
+    marg = zone.marginals["hh_size"]
+    assert sum(marg.values()) == 40
+    assert set(marg) <= {"1", "2", "3", "4"}
+
+
+def test_build_dims_from_census_variables():
+    spec = [{
+        "name": "hh_size",
+        "table": "households",
+        "categories": ("1", "2", "3", "4"),
+        "variables": {"1": "N_HOG_1", "2": "N_HOG_2", "3": "N_HOG_3",
+                      "4": "N_HOG_4"},
+    }]
+    dims, resolved = pl.build_dims_from_variables({}, spec)
+    radios = [
+        type("R", (), {"zone_id": "R1", "population": 0, "households": None,
+                       "variables": {"N_HOG_1": 10, "N_HOG_2": 20,
+                                     "N_HOG_3": 30, "N_HOG_4": 40}})(),
+    ]
+    zones = pl.build_control_zones(radios, resolved)
+    # el total sale de los marginales mapeados (100 hogares), no de pop/2.8
+    assert zones[0].total_households == 100
+    assert zones[0].marginals["hh_size"] == {"1": 10, "2": 20, "3": 30,
+                                             "4": 40}
+
+
+# --------------------------------------------------------------------------- pipeline E2E
+
+def _check_population_xml(path, crs):
+    assert path.endswith(".gz")
+    with gzip.open(path, "rb") as fh:
+        text = fh.read().decode("utf-8")
+    assert f"{crs}" in text
+    assert "<population>" in text
+    assert "<person " in text
+    # POP-001..006 sobre el archivo emitido (POP-007: no aplica a este flujo)
+    sc = Scenario.load(path)
+    findings = run_rules(ValidationCtx(sc), rule_ids=POP_RULES)
+    assert findings == [], [f"{f.rule_id}: {f.message}" for f in findings]
+
+
+def test_run_pipeline_end_to_end(tmp_path):
+    result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
+    path = result["population_path"]
+    assert os.path.isfile(path)
+    counts = result["report"]["counts"]
+    assert counts["radios"] == 2
+    assert counts["persons"] == counts["plans"] == 150
+    # conservación exacta de población por radio y total
+    assert counts["persons"] == 100 + 50
+    assert result["report"]["allocation"]["persons_assigned"] == 150
+    _check_population_xml(path, CRS)
+
+
+def test_run_pipeline_with_od(tmp_path):
+    od_csv = tmp_path / "od.csv"
+    od_csv.write_text(
+        "zona_origen;zona_destino;proposito;viajes\n"
+        "R1;R2;trabajo;50\nR2;R1;trabajo;20\n",
+        encoding="utf-8")
+    result = pl.run_pipeline(_inputs(tmp_path, od_csv=str(od_csv)),
+                             rng_seed=3)
+    assert result["report"]["counts"]["od_rows"] == 2
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_deterministic(tmp_path):
+    a = pl.run_pipeline(_inputs(tmp_path / "a"), rng_seed=11)
+    b = pl.run_pipeline(_inputs(tmp_path / "b"), rng_seed=11)
+    # gzip guarda mtime: la comparación byte a byte es del XML descomprimido
+    with gzip.open(a["population_path"], "rb") as fa:
+        with gzip.open(b["population_path"], "rb") as fb:
+            assert fa.read() == fb.read()
+
+
+def test_run_pipeline_rejects_missing_zone_id(tmp_path):
+    inputs = _inputs(tmp_path)
+    broken = [dict(inputs.radios[0], zone_id=""), inputs.radios[1]]
+    inputs = pl.PopulationInputs(
+        radios=tuple(broken), buildings=inputs.buildings, crs=CRS,
+        out_dir=str(tmp_path))
+    with pytest.raises(ValueError, match="zone_id"):
+        pl.run_pipeline(inputs)
+
+
+# --------------------------------------------------------------------------- GloBFP (D-2)
+
+def _tile(name, url="https://ndownloader.figshare.com/files/1"):
+    return {"name": name, "download_url": url, "size": 1}
+
+
+def test_globfp_known_tile_373():
+    """Tile conocido: 373 = (-61.25,-33.75)-(-60.0,-32.5) (Buenos Aires, AR).
+
+    Verificado contra la API de figshare (artículo 28879733, file id
+    59226989): el nombre `373_-61.25_-33.75_-60.0_-32.5_AR.zip` es la única
+    fuente del id (la grilla es irregular: no hay fórmula de bbox→id).
+    """
+    index = pl.parse_globfp_index([
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/59226989"),
+        _tile("0_-150.0_60.0_-140.0_70.0_CA.zip"),
+        _tile("372_-65.0_-35.0_-62.5_-32.5_AR.zip"),
+    ])
+    grid_id, url = pl.globfp_tile_for_bbox(
+        (-60.5, -33.7, -60.1, -33.0), index)
+    assert grid_id == 373
+    assert url == "https://ndownloader.figshare.com/files/59226989"
+
+
+def test_globfp_prefers_largest_overlap_and_rejects_disjoint():
+    index = pl.parse_globfp_index([
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373"),
+        _tile("372_-65.0_-35.0_-62.5_-32.5_AR.zip", "u372"),
+    ])
+    # el bbox cae íntegro en 373: ese gana aunque 372 sea de id menor
+    assert pl.globfp_tile_for_bbox((-61.0, -33.7, -60.5, -33.0), index)[0] \
+        == 373
+    assert pl.globfp_tiles_for_bbox((-61.0, -33.7, -60.5, -33.0), index) \
+        [0][0].startswith("373")
+    with pytest.raises(pl.PopulationError, match="tile"):
+        pl.globfp_tile_for_bbox((0.0, 0.0, 1.0, 1.0), index)
+
+
+def test_parse_globfp_index_skips_non_tiles():
+    index = pl.parse_globfp_index([
+        {"name": "readme.txt", "download_url": "x", "size": 1},
+        {"name": "malo.zip", "download_url": "x", "size": 1},
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u"),
+    ])
+    assert list(index) == ["373_-61.25_-33.75_-60.0_-32.5_AR.zip"]
+
+
+# --------------------------------------------------------------------------- P2: gates y determinismo
+
+def test_crs_gate_rejects_unconfirmed():
+    """CRS-001 en el pipeline puro: sin confirmación no corre (no solo UI)."""
+    inputs = _inputs(None, crs_confirmed=False)
+    with pytest.raises(pl.PopulationError, match="CRS-001"):
+        pl.run_pipeline(inputs)
+
+
+def test_crs_gate_rejects_geographic_crs(tmp_path):
+    inputs = _inputs(tmp_path, crs="EPSG:4326")
+    with pytest.raises(pl.PopulationError, match="geográfico"):
+        pl.run_pipeline(inputs)
+
+
+def test_crs_gate_rejects_degree_coordinates(tmp_path):
+    """CRS-002: TODO el escenario en grados con CRS proyectado → error.
+
+    (La magnitud se evalúa sobre radios + edificios: un solo edificio cerca
+    del origen de un CRS local no decide solo.)
+    """
+    def deg_radio(zone, x0, y0, pop):
+        """Radio de 0.5° (los fixtures `_radio` suman 500: metros)."""
+        wkt = f"POLYGON(({x0} {y0}, {x0 + 0.5} {y0}, {x0 + 0.5} {y0 + 0.5}, " \
+              f"{x0} {y0 + 0.5}, {x0} {y0}))"
+        return {"zone_id": zone, "population": pop, "wkt": wkt}
+
+    inputs = _inputs(
+        tmp_path,
+        radios=[deg_radio("R1", -61.25, -33.75, 10),
+                deg_radio("R2", -60.60, -33.75, 5)],
+        buildings=[_building("b1", -61.25, -33.75, height_m=9.0)],
+    )
+    with pytest.raises(pl.PopulationError, match="CRS-002"):
+        pl.run_pipeline(inputs)
+
+
+def test_run_pipeline_rng_none_is_deterministic(tmp_path):
+    """rng_seed=None (semilla vacía del diálogo) = corrida determinista."""
+    a = pl.run_pipeline(_inputs(tmp_path / "a"))
+    b = pl.run_pipeline(_inputs(tmp_path / "b"))
+    with gzip.open(a["population_path"], "rb") as fa:
+        with gzip.open(b["population_path"], "rb") as fb:
+            assert fa.read() == fb.read()
+
+
+def test_run_pipeline_seed_zero_is_a_seed(tmp_path):
+    """seed 0 es una semilla VÁLIDA (nunca truthiness) y reproducible."""
+    a = pl.run_pipeline(_inputs(tmp_path / "a"), rng_seed=0)
+    b = pl.run_pipeline(_inputs(tmp_path / "b"), rng_seed=0)
+    c = pl.run_pipeline(_inputs(tmp_path / "c"), rng_seed=1)
+    with gzip.open(a["population_path"], "rb") as fa:
+        with gzip.open(b["population_path"], "rb") as fb:
+            assert fa.read() == fb.read()
+    with gzip.open(a["population_path"], "rb") as fa:
+        with gzip.open(c["population_path"], "rb") as fc:
+            assert fa.read() != fc.read()
+
+
+def test_run_pipeline_with_pois(tmp_path):
+    """POIs con regla institutional: excluyen edificios cercanos (H2)."""
+    pois = [
+        {"category": "education", "wkt": "POINT(50.0 20.0)"},
+        {"category": "health", "wkt": "POINT(1000.0 20.0)"},
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, pois=tuple(pois)), rng_seed=5)
+    counts = result["report"]["counts"]
+    assert counts["buildings"] == 12
+    assert counts["buildings_apt"] < 12  # al menos uno excluido por POI
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_validate_bbox_rules():
+    assert pl.validate_bbox((-61.25, -33.75, -60.0, -32.5)) == \
+        (-61.25, -33.75, -60.0, -32.5)
+    with pytest.raises(pl.PopulationError, match="Bbox"):
+        pl.validate_bbox((-60.0, -33.75, -61.25, -32.5))  # xmin > xmax
+    with pytest.raises(pl.PopulationError, match="Bbox"):
+        pl.validate_bbox((-61.0, 0.0, -60.0, 120.0))      # ymax fuera
+    with pytest.raises(pl.PopulationError, match="Bbox"):
+        pl.validate_bbox(("a", 0, 1, 2))
+
+
+def test_globfp_parse_skips_malformed_and_tie_breaks_by_grid_id():
+    index = pl.parse_globfp_index([
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373"),
+        _tile("99_-61.25_-33.75_-60.0_-32.5_AR.zip", "u99"),
+        {"name": "world_grid.zip", "download_url": "x", "size": 1},
+        {"name": "readme.txt", "download_url": "x", "size": 1},
+        {"name": "malo_de_verdad.zip", "download_url": "x", "size": 1},
+        {"name": "123_notanumber_x_y_z.zip", "download_url": "x", "size": 1},
+        None,
+    ])
+    assert set(index) == {
+        "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+        "99_-61.25_-33.75_-60.0_-32.5_AR.zip",
+    }
+    # solapamiento idéntico (bbox idéntico): gana el grid_id numérico MENOR
+    gid, url = pl.globfp_tile_for_bbox((-61.0, -33.5, -60.5, -33.0), index)
+    assert gid == 99
+    assert url == "u99"
+
+
+def test_cached_globfp_index_roundtrip(tmp_path, monkeypatch):
+    """Caché en disco: la primera corrida pide red, la segunda NO."""
+    calls = []
+
+    def fake_fetch(article_ids, timeout=60.0):
+        calls.append(list(article_ids))
+        return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373")]
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    cache_dir = str(tmp_path / "cache")
+    index = pl.cached_globfp_index(cache_dir)
+    # artículo por artículo (10 pedidos), así `should_cancel` puede cortar
+    assert len(calls) == 10
+    assert ("373_-61.25_-33.75_-60.0_-32.5_AR.zip" in index)
+    index2 = pl.cached_globfp_index(cache_dir)
+    assert len(calls) == 10  # la segunda corrida: servida del caché
+    assert index2 == index
+    # refresh invalida el caché: otros 10 pedidos
+    pl.cached_globfp_index(cache_dir, refresh=True)
+    assert len(calls) == 20
+
+
+def test_cached_globfp_index_cancel_between_articles(tmp_path, monkeypatch):
+    """should_cancel corta ENTRE artículos: None, sin escribir caché."""
+
+    def fake_fetch(article_ids, timeout=60.0):
+        return [_tile(f"{len(_tile('0_0_0_0_0.zip'))}_1.0_2.0_3.0_4.0.zip")]
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    state = {"n": 0}
+
+    def cancel():
+        state["n"] += 1
+        return state["n"] > 1
+
+    cache_dir = str(tmp_path / "cache")
+    assert pl.cached_globfp_index(cache_dir, should_cancel=cancel) is None
+    assert not os.path.isfile(pl.globfp_cache_path(cache_dir))
+
+
+# --------------------------------------------------------------------------- #
+# 3D-GloBFP: wiring del tile en `run_pipeline` (H2b)
+# --------------------------------------------------------------------------- #
+
+def _lonlat_of_utm(x0, y0, x1, y1):
+    """Esquinas UTM 19S → WGS84 (pyproj directo: la fixture se escribe en
+    grados y el pipeline la reproyecta de vuelta al CRS de los edificios)."""
+    from pyproj import Transformer
+
+    tr = Transformer.from_crs("EPSG:32719", "EPSG:4326", always_xy=True)
+    (lon0, lat0) = tr.transform(x0, y0)
+    (lon1, lat1) = tr.transform(x1, y1)
+    return min(lon0, lon1), min(lat0, lat1), max(lon0, lon1), max(lat0, lat1)
+
+
+def _globfp_inputs(tmp_path, *, shp, **kw):
+    """Edificios con altura explícita SALVO b0, que queda bajo el tile."""
+    buildings = []
+    for i in range(12):
+        b = _building(f"b{i}", 10.0 + i * 40, 10.0)
+        if i:
+            b["height_m"] = 9.0
+        buildings.append(b)
+    return _inputs(tmp_path, buildings=buildings, globfp_shp=shp, **kw)
+
+
+def test_run_pipeline_with_globfp_tile(tmp_path):
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                [{"height": "9.5"}])
+    result = pl.run_pipeline(_globfp_inputs(tmp_path, shp=shp), rng_seed=7)
+    counts = result["report"]["counts"]
+    assert counts["persons"] == counts["plans"] == 150
+    heights = result["report"]["heights"]
+    assert heights.get("globfp") == 1
+    assert heights.get("explicit_floors", 0) + heights.get("overture", 0) == 11
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_globfp_changes_split(tmp_path):
+    # sin tile: el edificio cae al default (floors_of ⇒ 1 piso);
+    # out_dirs SEPARADOS: population_path es fijo por carpeta de salida
+    a = pl.run_pipeline(
+        _globfp_inputs(tmp_path / "a", shp=None), rng_seed=7)
+    # sin tile no hay cadena de alturas: el reporte queda vacío y b0 usa
+    # el default de floors_of (1 piso) dentro del reparto
+    assert a["report"]["heights"] == {}
+    # con tile de 27 m (≈9 pisos): el peso área×pisos de b0 cambia y con
+    # ello la ubicación de hogares en edificios
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    (tmp_path / "tile27").mkdir()
+    shp27 = _write_tile(tmp_path / "tile27",
+                        [_box_rings(lon0, lat0, lon1, lat1)],
+                        [{"height": "27.0"}])
+    b = pl.run_pipeline(
+        _globfp_inputs(tmp_path / "b", shp=shp27), rng_seed=7)
+    assert b["report"]["heights"].get("globfp") == 1
+    with gzip.open(a["population_path"], "rb") as fa:
+        ta = fa.read()
+    with gzip.open(b["population_path"], "rb") as fb:
+        tb = fb.read()
+    assert ta != tb
+
+
+def test_run_pipeline_globfp_folder_resolution(tmp_path):
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    folder = tmp_path / "descargas"
+    (folder / "tile_373").mkdir(parents=True)
+    shp = _write_tile(folder / "tile_373",
+                [_box_rings(lon0, lat0, lon1, lat1)], [{"height": "9.5"}])
+    result = pl.run_pipeline(
+        _globfp_inputs(tmp_path, shp=str(folder)), rng_seed=7)
+    assert result["report"]["heights"].get("globfp") == 1
+
+
+def test_run_pipeline_globfp_bad_folder_is_actionable(tmp_path):
+    folder = tmp_path / "vacio"
+    folder.mkdir()
+    inputs = _globfp_inputs(tmp_path, shp=str(folder))
+    with pytest.raises(pl.PopulationError, match="no contiene un .shp"):
+        pl.run_pipeline(inputs)
+    (folder / "a.shp").touch()
+    (folder / "b.shp").touch()
+    with pytest.raises(pl.PopulationError, match="3 .shp|2 .shp"):
+        pl.run_pipeline(inputs)
+
+
+def test_resolve_globfp_shp_prefers_tile_subfolder(tmp_path):
+    folder = tmp_path / "destino"
+    (folder / "tile_373").mkdir(parents=True)
+    (folder / "otro.shp").touch()
+    shp = _write_tile(folder / "tile_373", [_box_rings(0, 0, 1, 1)],
+                [{"height": "9.0"}])
+    assert pl.resolve_globfp_shp(str(folder)) == shp
+    # carpeta con un único .shp suelto también resuelve
+    only = tmp_path / "solo"
+    only.mkdir()
+    one = _write_tile(only, [_box_rings(0, 0, 1, 1)], [{"height": "9.0"}])
+    assert pl.resolve_globfp_shp(str(only)) == one
+    assert pl.resolve_globfp_shp(str(one)) == one
+    with pytest.raises(pl.PopulationError, match="no existe"):
+        pl.resolve_globfp_shp(str(tmp_path / "falta"))
+
+
+def test_prepare_globfp_records_skips_geographic(tmp_path):
+    shp = _write_tile(tmp_path, [_box_rings(-58.4, -34.6, -58.39, -34.59)],
+                [{"height": "9.5"}])
+    notes = []
+    inputs = pl.PopulationInputs(
+        crs="EPSG:4326", globfp_shp=shp)
+    assert pl.prepare_globfp_records(inputs, notes) is None
+    assert notes and "OMITIDAS" in notes[0]
+
+
+def test_reproject_globfp_records_projects_vertices(tmp_path):
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(10.0, 10.0, 22.0, 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                [{"height": "9.5"}])
+    notes = []
+    records = pl.read_globfp_shapefile(
+        shp, height_field="height", notes=notes)
+    reproj = pl.reproject_globfp_records(records, "EPSG:4326", CRS)
+    assert len(reproj) == 1
+    xs, ys = [], []
+    for x, y in reproj[0].polygon.exterior.coords:
+        xs.append(x)
+        ys.append(y)
+    assert min(xs) > 0 and max(xs) < 1000   # UTM 19S cerca del origen
+    assert min(ys) > 0
+    # idempotente: misma fuente y destino devuelve los registros intactos
+    same = pl.reproject_globfp_records(records, "EPSG:4326", "EPSG:4326")
+    assert [r.bid for r in same] == [r.bid for r in records]

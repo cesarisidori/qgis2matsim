@@ -1,0 +1,517 @@
+"""Tests de H3 (actividades): loader OD con dialecto del repo, fallback
+gravitario determinista y planes home→work→home / actividad única (§6).
+
+Sin PyQGIS: solo la prueba de integración POP-001..006, que valida la
+población emitida con `population_writer` vía `validation.rules`.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+
+import pytest
+
+from matsimkit import Scenario
+from matsimkit.activity_assignment import (SCHOOL_AGE_MIN, DEFAULT_D0,
+                                           DEFAULT_TYPICALS,
+                                           ActivityAssignmentError,
+                                           PersonDraft, assign_destinations,
+                                           draw_end_times, load_households_csv,
+                                           load_od_matrix)
+from matsimkit.building_localization import HouseholdPlace
+from matsimkit.io.readers import population_rows_stream
+from matsimkit.population_writer import Act, Leg, write_population
+from matsimkit.validation import ValidationCtx, run_rules
+
+POP_RULES = [f"POP-{i:03d}" for i in range(1, 7)]
+
+
+# ---------------------------------------------------------------- fixtures
+
+ZONES = {
+    "R01": (100.0, 100.0),
+    "R02": (1_100.0, 100.0),      # 1000 m de R01
+    "R03": (10_100.0, 100.0),     # 10 000 m de R01
+}
+
+
+def _place(hid: str = "h1", zone: str = "R01") -> HouseholdPlace:
+    x, y = ZONES[zone]
+    return HouseholdPlace(household_id=hid, building_id=f"b-{hid}",
+                          zone_id=zone, x=x, y=y)
+
+
+def _households(hid: str = "h1", n: int = 1, **person) -> dict:
+    defaults = {"pid": f"{hid}-p1", "age": 40, "sex": "f", "employed": True}
+    defaults.update(person)
+    return {hid: [PersonDraft(**defaults)] * n}
+
+
+
+
+def _od_csv(text: str, tmp_path, name="od.csv") -> str:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+# ---------------------------------------------------------------- loader OD
+
+def test_load_od_matrix_semicolon_and_comma_decimal(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\n"
+        "R0101;R0407;trabajo;312,5\n"
+        "R0101;R0203;educacion;58\n", tmp_path)
+    od = load_od_matrix(path)
+    assert od["work"]["R0101"]["R0407"] == 312.5
+    assert od["education"]["R0101"]["R0203"] == 58
+
+
+def test_load_od_matrix_comma_dialect(tmp_path):
+    path = _od_csv(
+        "zona_origen,zona_destino,proposito,viajes\n"
+        "A,B,trabajo,10\n", tmp_path)
+    assert load_od_matrix(path)["work"]["A"]["B"] == 10.0
+
+
+def test_load_od_matrix_tab_dialect(tmp_path):
+    path = _od_csv(
+        "zona_origen\tzona_destino\tproposito\tviajes\n"
+        "A\tB\testudio\t7\n", tmp_path)
+    assert load_od_matrix(path)["education"]["A"]["B"] == 7.0
+
+
+def test_load_od_matrix_header_variants_and_purpose_column(tmp_path):
+    path = _od_csv(
+        "Zona Orígen;Zona Destino;MOTIVO;Viajes\n"
+        "A;B;trabajo;4\n", tmp_path)
+    od = load_od_matrix(path, purpose_column="motivo")
+    assert od["work"]["A"]["B"] == 4
+
+
+def test_load_od_matrix_missing_columns(tmp_path):
+    path = _od_csv("zona_origen;zona_destino;viajes\nA;B;1\n", tmp_path)
+    with pytest.raises(ActivityAssignmentError, match="proposito"):
+        load_od_matrix(path)
+
+
+def test_load_od_matrix_malformed_row_has_line_number(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\n"
+        "A;B;trabajo;3\n"
+        "A;C;trabajo\n"          # línea 3: fila incompleta
+        "A;D;trabajo;x\n", tmp_path)
+    with pytest.raises(ActivityAssignmentError) as exc:
+        load_od_matrix(path)
+    assert "línea 3" in str(exc.value)
+
+
+def test_load_od_matrix_bad_purpose(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\nA;B;salud;1\n", tmp_path)
+    with pytest.raises(ActivityAssignmentError, match="salud"):
+        load_od_matrix(path)
+
+
+def test_load_od_matrix_unknown_zones_are_not_a_load_error(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\nZZ;QQ;trabajo;5\n", tmp_path)
+    assert load_od_matrix(path)["work"]["ZZ"]["QQ"] == 5
+
+
+def test_load_od_matrix_explicit_dialect(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\nA;B;trabajo;2\n", tmp_path)
+    od = load_od_matrix(path, dialect=";")
+    assert od["work"]["A"]["B"] == 2
+
+
+def test_load_od_matrix_bad_dialect(tmp_path):
+    with pytest.raises(ActivityAssignmentError, match="dialect"):
+        load_od_matrix("od.csv", dialect="|")
+
+
+# ---------------------------------------------------------------- gravedad
+
+def test_gravity_deterministic_without_rng_prefers_close_attractive_zone():
+    plans = _assign()
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    # pesos: R02 (A=1, d=1000, d0=5000) >> R03 (A=1, d=10000)
+    assert acts[1].type == "work"
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]
+
+
+def test_gravity_stronger_attractor_wins_over_distance():
+    plans = _assign(attractors={"R01": 1.0, "R02": 1.0, "R03": 50.0})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R03"]
+
+
+def test_gravity_d0_decay_education_shorter_reach():
+    plans = _assign(attractors={"R01": 1.0, "R02": 1.0, "R03": 8.0})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    # trabajo (d0=5km): R03 gana con A=8 (peso ~1.08 vs 0.82)
+    assert (acts[1].x, acts[1].y) == ZONES["R03"]
+    # con d0=2 km, el decaimiento devuelve la preferencia a la zona cercana
+    plans = _assign(attractors={"R01": 1.0, "R02": 1.0, "R03": 8.0},
+                    d0=2_000.0)
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]
+
+
+def test_gravity_zero_attractors_uniform_fallback():
+    plans = _assign(attractors={"R01": 0.0, "R02": 0.0, "R03": 0.0})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    # uniforme sin rng → argmax por peso empatado → id menor: R02
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]
+
+
+def test_zone_without_od_row_uses_gravity(tmp_path):
+    path = _od_csv(
+        "zona_origen;zona_destino;proposito;viajes\n"
+        "R03;R02;trabajo;100\n", tmp_path)
+    od = load_od_matrix(path)
+    plans = assign_destinations([_place(zone="R01")], _households(), od=od,
+                                zone_points=ZONES,
+                                attractors={"R01": 1, "R02": 1, "R03": 1})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]     # gravedad, no OD
+
+
+def test_zone_with_od_row_uses_od():
+    od = {"work": {"R01": {"R02": 1.0, "R03": 9.0}}}
+    plans = assign_destinations([_place()], _households(), od=od,
+                                zone_points=ZONES, attractors=None)
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R03"]
+
+
+def test_od_unknown_zones_are_actionable_error():
+    od = {"work": {"R01": {"ZZ": 9.0}}}   # ZZ no está en zone_points
+    with pytest.raises(ActivityAssignmentError, match="ZZ"):
+        assign_destinations([_place()], _households(), od=od,
+                            zone_points=ZONES, attractors=None)
+
+
+def test_od_mixed_known_unknown_destinations_lists_unknown():
+    od = {"work": {"R01": {"R02": 3.0, "ZZ": 1.0, "QQ": 1.0}}}
+    with pytest.raises(ActivityAssignmentError, match="QQ"):
+        assign_destinations([_place()], _households(), od=od,
+                            zone_points=ZONES, attractors=None)
+
+
+def test_od_zero_trips_rows_dont_count_as_od():
+    od = {"work": {"R01": {"R02": 0.0, "R03": 0.0}}}   # todo 0 → gravedad
+    plans = assign_destinations([_place()], _households(), od=od,
+                                zone_points=ZONES,
+                                attractors={"R01": 1, "R02": 1, "R03": 1})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]     # gravedad, id menor
+
+
+def test_attractor_dict_missing_zone_weights_zero():
+    # R03 sin entrada en attractors → peso 0; gana R02
+    plans = _assign(attractors={"R01": 1.0, "R02": 1.0})
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert (acts[1].x, acts[1].y) == ZONES["R02"]
+
+
+def test_placement_zone_not_in_zone_points_error():
+    places = [HouseholdPlace(household_id="h1", building_id="b",
+                             zone_id="R99", x=1.0, y=1.0)]
+    with pytest.raises(ActivityAssignmentError, match="R99"):
+        assign_destinations(places, _households(), zone_points=ZONES,
+                            attractors=None)
+
+
+def test_gravity_with_rng_reproducible():
+    a = _assign(rng=random.Random(7))
+    b = _assign(rng=random.Random(7))
+    assert [(p.pid, p.plan) for p in a] == [(p.pid, p.plan) for p in b]
+
+
+# ---------------------------------------------------------------- planes
+
+
+def _assign(**kw):
+    kw.setdefault("zone_points", ZONES)
+    kw.setdefault("attractors", {"R01": 1.0, "R02": 1.0, "R03": 1.0})
+    return assign_destinations([_place()], _households(), **kw)
+
+def test_plan_structure_home_work_home():
+    plans = _assign(typicals={"work": "08:00:00", "education": "06:00:00"})
+    plan = plans[0].plan
+    kinds = [type(a).__name__ for a in plan]
+    assert kinds == ["Act", "Leg", "Act", "Leg", "Act"]
+    acts = [a for a in plan if isinstance(a, Act)]
+    assert [a.type for a in acts] == ["home", "work", "home"]
+    legs = [a for a in plan if isinstance(a, Leg)]
+    assert all(l.mode == "car" for l in legs)
+    # chaining: leg dep_time = end_time previo
+    assert legs[0].dep_time == acts[0].end_time
+    assert legs[1].dep_time == acts[1].end_time
+    # última actividad sin end_time
+    assert acts[2].end_time is None
+    assert all(l.dep_time for l in legs)
+
+
+def test_single_home_plan_for_unemployed_non_student():
+    plans = assign_destinations(
+        [_place()], _households(employed=False, is_student=False),
+        zone_points=ZONES, attractors=None)
+    assert len(plans) == 1
+    assert [type(a).__name__ for a in plans[0].plan] == ["Act"]
+    act = plans[0].plan[0]
+    assert act.type == "home" and act.end_time is None
+
+
+def test_education_person_gets_education_purpose():
+    plans = assign_destinations(
+        [_place()], _households(employed=False, is_student=True),
+        zone_points=ZONES, attractors=None)
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert acts[1].type == "education"
+
+
+def test_end_times_within_typicals_and_defaults():
+    from matsimkit.activity_assignment import _parse_clock
+    rng = random.Random(3)
+    end, dep = draw_end_times("work", rng=rng)
+    assert 5 * 3600 <= _parse_clock(dep) <= 11 * 3600
+    # duración típica entre salida y fin (mod día)
+    assert (_parse_clock(end) - _parse_clock(dep)) % 86400 == 8 * 3600
+    edu_end, edu_dep = draw_end_times("education", rng=rng)
+    assert (_parse_clock(edu_end) - _parse_clock(edu_dep)) % 86400 == 6 * 3600
+    assert DEFAULT_TYPICALS == {"work": "08:00:00", "education": "06:00:00"}
+    assert DEFAULT_D0 == {"work": 5_000.0, "education": 2_000.0}
+
+
+def test_end_times_deterministic_without_rng():
+    assert draw_end_times("work") == ("15:30:00", "07:30:00")
+    assert draw_end_times("education") == ("13:15:00", "07:15:00")
+
+
+def test_end_times_education_earlier_than_work_with_rng():
+    rng = random.Random(11)
+    edu_dep = draw_end_times("education", rng=rng)[1]
+    work_dep = draw_end_times("work", rng=rng)[1]
+    assert edu_dep < work_dep
+
+
+def test_typicals_custom_changes_end_time():
+    rng = random.Random(1)
+    end, dep = draw_end_times("work",
+                              {"work": "05:00:00", "education": "03:00:00"},
+                              rng)
+    from matsimkit.activity_assignment import _parse_clock
+    assert (_parse_clock(end) - _parse_clock(dep)) % 86400 == 5 * 3600
+
+
+def test_d0_invalid_rejected():
+    with pytest.raises(ActivityAssignmentError, match="d0"):
+        _assign(d0=0.0)
+    with pytest.raises(ActivityAssignmentError, match="d0"):
+        _assign(d0=-100.0)
+    with pytest.raises(ActivityAssignmentError, match="d0"):
+        _assign(d0=float("inf"))
+
+
+def test_purpose_rule_employed_beats_student():
+    # empleado Y estudiante: work gana (regla documentada)
+    plans = assign_destinations(
+        [_place()], _households(employed=True, is_student=True),
+        zone_points=ZONES, attractors=None)
+    acts = [a for a in plans[0].plan if isinstance(a, Act)]
+    assert acts[1].type == "work"
+
+
+def test_school_age_child_and_infant_get_home_only():
+    # estudiante menor de SCHOOL_AGE_MIN → plan home único
+    assert SCHOOL_AGE_MIN == 6
+    plans = assign_destinations(
+        [_place()], _households(employed=False, is_student=True, age=5),
+        zone_points=ZONES, attractors=None)
+    assert [type(a).__name__ for a in plans[0].plan] == ["Act"]
+    plans = assign_destinations(
+        [_place()], _households(employed=False, is_student=True, age=6),
+        zone_points=ZONES, attractors=None)
+    assert [type(a).__name__ for a in plans[0].plan].count("Act") == 3
+
+
+def test_age_zero_emitted_and_negative_rejected():
+    plans = assign_destinations(
+        [_place()], _households(age=0), zone_points=ZONES, attractors=None)
+    assert plans[0].attributes["age"] == "0"
+    with pytest.raises(ActivityAssignmentError, match="negativo"):
+        assign_destinations([_place()], _households(age=-1),
+                            zone_points=ZONES, attractors=None)
+
+
+def test_attributes_alignment_householdId_subpopulation_draft_attrs():
+    draft = PersonDraft(pid="h1-p1", age=30, sex="f", employed=True,
+                        draft_attributes={"income": "185000",
+                                          "license": "yes"})
+    plans = assign_destinations([_place()], {"h1": [draft]},
+                                zone_points=ZONES, attractors=None)
+    attrs = plans[0].attributes
+    assert attrs["householdId"] == "h1"        # §3.2, no household_id
+    assert attrs["subpopulation"] == "person"
+    assert attrs["income"] == "185000" and attrs["license"] == "yes"
+    assert "household_id" not in attrs
+
+
+# ---------------------------------------------------------------- CSV puente
+
+def _write_canonical(tmp_path):
+    hh = tmp_path / "synthetic_households.csv"
+    hh.write_text(
+        "household_id;zone_id;size\n"
+        "hh1;R01;2\nhh2;R02;1\n", encoding="utf-8")
+    persons = tmp_path / "synthetic_persons.csv"
+    persons.write_text(
+        "person_id;household_id;age;sex;employed;is_student;income\n"
+        "p1;hh1;41;f;yes;no;185000\n"
+        "p2;hh1;12;m;no;yes;\n"
+        "p3;hh2;;f;no;no;\n", encoding="utf-8")
+    return str(hh), str(persons)
+
+
+def test_load_households_csv_bridge(tmp_path):
+    hh, pp = _write_canonical(tmp_path)
+    households = load_households_csv(hh, pp)
+    assert sorted(households) == ["hh1", "hh2"]
+    p1, p2 = households["hh1"]
+    assert p1.pid == "p1" and p1.age == 41 and p1.sex == "f"
+    assert p1.employed and not p1.is_student
+    assert p1.draft_attributes["income"] == "185000"
+    assert p2.is_student and not p2.employed
+    assert p2.draft_attributes["is_student"] == "yes"
+    p3 = households["hh2"][0]
+    assert p3.age is None and p3.sex == "f"
+    # los planes derivan del CSV cargado
+    plans = assign_destinations(
+        [_place("hh1", "R01"), _place("hh2", "R02")], households,
+        zone_points=ZONES, attractors={"R01": 1, "R02": 1, "R03": 1})
+    by_pid = {p.pid: p for p in plans}
+    assert [a.type for a in by_pid["p2"].plan if isinstance(a, Act)][1] == "education"
+    assert [type(a).__name__ for a in by_pid["p3"].plan] == ["Act"]
+
+
+def test_load_households_csv_age_not_int(tmp_path):
+    hh, _ = _write_canonical(tmp_path)
+    pp = str(tmp_path / "bad.csv")
+    (tmp_path / "bad.csv").write_text(
+        "person_id;household_id;age;sex\n"
+        "p1;hh1;41;f\n"
+        "p2;hh1;treinta;m\n", encoding="utf-8")
+    with pytest.raises(ActivityAssignmentError) as exc:
+        load_households_csv(hh, pp)
+    assert "línea 3" in str(exc.value)
+
+
+def test_load_households_csv_age_negative_and_unknown_household(tmp_path):
+    hh, _ = _write_canonical(tmp_path)
+    pp = str(tmp_path / "neg.csv")
+    (tmp_path / "neg.csv").write_text(
+        "person_id;household_id;age;sex\np1;hh1;-3;f\n", encoding="utf-8")
+    with pytest.raises(ActivityAssignmentError, match="negativo"):
+        load_households_csv(hh, pp)
+    pp = str(tmp_path / "orphan.csv")
+    (tmp_path / "orphan.csv").write_text(
+        "person_id;household_id;age;sex\np1;hhX;41;f\n", encoding="utf-8")
+    with pytest.raises(ActivityAssignmentError, match="hhX"):
+        load_households_csv(hh, pp)
+
+
+def test_rng_seeded_reproducible_end_to_end():
+    kw = dict(zone_points=ZONES, attractors=None)
+    places = [_place(f"h{i}", zone=["R01", "R02", "R03"][i % 3])
+              for i in range(10)]
+    households = {
+        f"h{i}": [PersonDraft(pid=f"h{i}-a", age=40, employed=(i % 2 == 0)),
+                  PersonDraft(pid=f"h{i}-b", age=12, is_student=True)]
+        for i in range(10)}
+    a = assign_destinations(places, households, rng=random.Random(5), **kw)
+    b = assign_destinations(places, households, rng=random.Random(5), **kw)
+    assert [(p.pid, p.plan) for p in a] == [(p.pid, p.plan) for p in b]
+
+
+def test_houshold_and_placement_mismatch_errors():
+    with pytest.raises(ActivityAssignmentError, match="sin ubicación"):
+        assign_destinations([_place("h2")], _households("h1"),
+                            zone_points=ZONES)
+    with pytest.raises(ActivityAssignmentError, match="sin personas"):
+        assign_destinations([_place("h1")], {}, zone_points=ZONES)
+    with pytest.raises(ActivityAssignmentError, match="zone_points"):
+        assign_destinations([_place()], _households())
+
+
+def test_duplicate_household_placement_error():
+    with pytest.raises(ActivityAssignmentError, match="duplicado"):
+        assign_destinations([_place("h1"), _place("h1")], _households(),
+                            zone_points=ZONES)
+
+
+# ------------------------------------------------- integración POP-001..006
+
+def _mini_population(tmp_path):
+    """~20 personas: hogares con trabajadores, estudiantes e inactivos."""
+    zones = {f"R{i:02d}": (i * 1_000.0, i * 500.0) for i in range(1, 5)}
+    places = []
+    households = {}
+    for h in range(10):
+        hid = f"h{h:03d}"
+        zone = f"R{h % 4 + 1:02d}"
+        x, y = zones[zone]
+        places.append(HouseholdPlace(household_id=hid, building_id=f"b{h}",
+                                     zone_id=zone, x=x, y=y))
+        households[hid] = [
+            PersonDraft(pid=f"{hid}-w", age=42, sex="f", employed=True),
+            PersonDraft(pid=f"{hid}-s", age=13, is_student=True),
+        ]
+    plans = assign_destinations(places, households, zone_points=zones,
+                                rng=random.Random(2))
+    return write_population(str(tmp_path / "population.xml"), plans)
+
+
+def test_pop_rules_clean_on_generated_population(tmp_path):
+    path = _mini_population(tmp_path)
+    sc = Scenario.load(path)
+    findings = [f for f in run_rules(ValidationCtx(sc), rule_ids=POP_RULES)
+                if f.rule_id != "POP-007"]
+    assert findings == []
+
+
+def test_written_population_roundtrip_attributes(tmp_path):
+    path = _mini_population(tmp_path)
+    rows = list(population_rows_stream(path))
+    persons = [r for kind, r in rows if kind == "person"]
+    assert len(persons) == 20
+    assert persons[0]["id"].startswith("h")
+    # attrs por persona: householdId + subpopulation presentes (§3.2)
+    with open(path, "rb") as fh:
+        xml = fh.read().decode("utf-8")
+    assert 'name="householdId"' in xml
+    assert 'name="subpopulation"' in xml
+
+
+# ---------------------------------------------------------------- escala
+
+def test_scale_10k_households_x2_under_5s():
+    zones = {f"R{i:04d}": (i * 50.0, i * 30.0) for i in range(100)}
+    places = [HouseholdPlace(household_id=f"h{i}", building_id=f"b{i}",
+                             zone_id=f"R{i % 100:04d}", x=i * 1.0, y=i * 1.0)
+              for i in range(10_000)]
+    households = {
+        f"h{i}": [PersonDraft(pid=f"h{i}-a", age=40, employed=True),
+                  PersonDraft(pid=f"h{i}-b", age=10, is_student=True)]
+        for i in range(10_000)}
+    attractors = {z: 10.0 for z in zones}
+    t0 = time.perf_counter()
+    plans = assign_destinations(places, households, zone_points=zones,
+                                attractors=attractors,
+                                rng=random.Random(0))
+    elapsed = time.perf_counter() - t0
+    assert len(plans) == 20_000
+    assert elapsed < 5.0, elapsed

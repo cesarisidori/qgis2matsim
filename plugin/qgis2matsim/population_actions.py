@@ -1,0 +1,1159 @@
+"""Acciones GUI del flujo de población (Hito H5) y de alturas 3D-GloBFP (D-2).
+
+Dos acciones en el submenú «Datos» (patrón `eqasim_actions.py`):
+
+1. «Generar población MATSim…»: diálogo de insumos (radios, edificios, POIs,
+   OD, CRS-001, salida). La EXTRACCIÓN de capas QGIS ocurre AQUÍ, en el hilo
+   GUI, ANTES del worker: geometrías a WKT ya reproyectadas al CRS del
+   proyecto, campos a valores planos. El worker
+   (`population_logic.run_pipeline`, datos puros) corre vía
+   `TaskHost._submit_task` (retiene la tarea en `_ACTIVE_TASKS` hasta
+   terminarla); `done()`/`fail()` tocan Qt en el hilo GUI y TOLERAN que el
+   diálogo ya se haya cerrado (nunca un `QMessageBox` sobre C++ borrado).
+   NUNCA se pasa un `QgsVectorLayer` al worker (no es thread-safe).
+2. «Descargar alturas 3D-GloBFP…»: dado un bbox (validado ANTES de tocar la
+   red), baja el índice de figshare con caché en disco (TTL 24 h), elige el
+   tile con mayor solapamiento (`globfp_tile_for_bbox`, puro), baja el ZIP
+   con `urllib` en el worker y lo descomprime con `zipfile` en una
+   SUBCARPETA nueva (el ZIP se elimina tras extraer; `extractall` de la
+   stdlib neutraliza miembros con `../`). La cancelación del worker termina
+   en `_cancelled()` (nunca en un error crítico del log) y borra el ZIP
+   parcial. Devuelve la ruta del SHP para usarlo como fuente de alturas.
+   El JOIN de alturas queda diferido (H2b, decisión D-2): la selección del
+   campo de altura del tile ya funciona hoy vía height/floors field.
+
+Los dos diálogos exponen `shutdown()`: cancela la tarea en vuelo, DETACHA
+sus callbacks y libera la referencia, de modo que `unload()` pueda
+`deleteLater` sin tocar una tarea viva ni un C++ borrado.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import zipfile
+
+from qgis.core import (Qgis, QgsCoordinateReferenceSystem,
+                       QgsCoordinateTransform, QgsMapLayerProxyModel,
+                       QgsMessageLog, QgsProject, QgsSettings, QgsTask)
+from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
+                                 QDialogButtonBox, QFormLayout, QGroupBox,
+                                 QLabel, QLineEdit, QMessageBox,
+                                 QPlainTextEdit, QPushButton, QSpinBox,
+                                 QVBoxLayout)
+from qgis.gui import (QgsFieldComboBox, QgsFileWidget, QgsMapLayerComboBox)
+
+from .plugin_tasks import _CallbackTask
+from .population_logic import (
+    PopulationError,
+    PopulationInputs,
+    cached_globfp_index,
+    globfp_tile_for_bbox,
+    KEY_USE_GLOBFP,
+    resolve_globfp_shp,
+    save_population_settings,
+    stored_population_settings,
+    validate_bbox,
+    validate_population_inputs,
+)
+
+#: ObjectName de la acción (contrato de integración con `mainPlugin.py`).
+POPULATION_ACTION = "qgis2matsimPopulationGenerate"
+GLOBFP_ACTION = "qgis2matsimGlobfpDownload"
+
+#: Título exacto de las acciones y submenú donde se registran («Datos»).
+ACTION_TITLE = "Generar población MATSim…"
+GLOBFP_TITLE = "Descargar alturas 3D-GloBFP…"
+ACTION_GROUP = "Datos"
+
+#: Atributos de diálogo que `unload()` debe liberar.
+DIALOG_ATTRS = ("population_dialog", "globfp_dialog")
+
+LOG_TAG = "QGIS2MATSim/población"
+
+#: Ajustes propios de la descarga GloBFP (fuera del dominio `population/`).
+KEY_GLOBFP_LAST_DIR = "QGIS2MATSim/globfp/last_dir"
+KEY_GLOBFP_CACHE_DIR = "QGIS2MATSim/globfp/cache_dir"
+
+#: Filtro del selector de CSV OD.
+OD_FILTER = "CSV (*.csv);;Todos los archivos (*)"
+
+#: Filtro del selector del tile 3D-GloBFP.
+GLOBFP_SHP_FILTER = "Shapefile (*.shp);;Todos los archivos (*)"
+
+
+def default_globfp_shp(settings) -> str:
+    """Ruta default del tile 3D-GloBFP para el diálogo de población.
+
+    Fuente: ``QGIS2MATSim/globfp/last_dir`` (la carpeta destino de la
+    última descarga). Si hay una subcarpeta ``tile_<grid_id>`` con su
+    .shp (o un único .shp en la carpeta), se devuelve esa ruta; cualquier
+    carpeta ambigua o vacía ⇒ ``""`` (el usuario elige a mano).
+    """
+    last = str(settings.value(KEY_GLOBFP_LAST_DIR, "") or "")
+    if not last or not os.path.isdir(last):
+        return ""
+    try:
+        return resolve_globfp_shp(last)
+    except PopulationError:
+        return ""
+
+
+def _standard_icon(kind):
+    """Enum de `QMessageBox.Icon` como plano (PyQt5) o scoped (PyQt6)."""
+    holder = getattr(QMessageBox, "Icon", None)
+    return getattr(holder, kind) if holder is not None else getattr(
+        QMessageBox, kind)
+
+
+def _standard_button(name):
+    """Botón de `QMessageBox` como enum plano (PyQt5) o scoped (PyQt6)."""
+    holder = getattr(QMessageBox, "StandardButton", None)
+    return getattr(holder, name) if holder is not None else getattr(
+        QMessageBox, name)
+
+
+def _file_widget(directory=False, filter_text=""):
+    widget = QgsFileWidget()
+    widget.setStorageMode(
+        QgsFileWidget.StorageMode.GetDirectory if directory
+        else QgsFileWidget.StorageMode.GetFile)
+    if filter_text:
+        widget.setFilter(filter_text)
+    return widget
+
+
+def _layer_combo(geom_filter=None):
+    combo = QgsMapLayerComboBox()
+    combo.setAllowEmptyLayer(True)
+    filters = geom_filter or getattr(
+        QgsMapLayerProxyModel, "Filter", QgsMapLayerProxyModel).VectorLayer
+    combo.setFilters(filters)
+    return combo
+
+
+def _field_combo(optional=False):
+    combo = QgsFieldComboBox()
+    if optional:
+        combo.setAllowEmptyFieldName(True)
+    return combo
+
+
+class PopulationPipelineTask(_CallbackTask):
+    """`QgsTask` del worker puro: ``work`` = `run_pipeline` (datos planos).
+
+    `done`/`fail` los entrega el llamante (hilo GUI); la clase existe para
+    dar nombre a la tarea en el registro de tareas de QGIS.
+    """
+
+    def __init__(self, inputs, done, fail):
+        super().__init__(
+            ACTION_TITLE, lambda task: run_pipeline_with_progress(
+                inputs, task), done, fail)
+
+
+def run_pipeline_with_progress(inputs, task=None):
+    """Worker puro con progreso; nunca toca Qt salvo `setProgress`."""
+    from .population_logic import run_pipeline
+
+    return run_pipeline(inputs, rng_seed=None, task=task)
+
+
+# --------------------------------------------------------------------------- #
+# Extracción de capas (hilo GUI) → datos planos
+# --------------------------------------------------------------------------- #
+
+
+def _field_value(feature, name, cast):
+    """Valor de campo con cast tolerante; ``None`` si falta, es NULL o falla.
+
+    El cast puede fallar por datos sucios del insumo (texto en una columna
+    numérica): se acota a ESTE feature, nunca al proceso.
+    """
+    if not name:
+        return None
+    try:
+        value = feature[name]
+    except Exception:  # noqa: BLE001 - campo inexistente o esquema cambiado
+        return None
+    if value is None:
+        return None
+    try:
+        return cast(value)
+    except Exception:  # noqa: BLE001 - dato sucio: feature acotado
+        return None
+
+
+def _transform_for(layer):
+    """Transformador capa → CRS del proyecto (o ``None`` si ya coincide).
+
+    Un CRS de capa INVÁLIDO es error (no se adivina): la población quedaría
+    desplazada en silencio.
+    """
+    project_crs = QgsProject.instance().crs()
+    layer_crs = layer.crs()
+    if not layer_crs.isValid():
+        raise PopulationError(
+            f"La capa '{layer.name()}' tiene CRS inválido: asignale un CRS "
+            "en el proyecto antes de generar población.")
+    if not project_crs.isValid() \
+            or layer_crs.authid() == project_crs.authid():
+        return None
+    return QgsCoordinateTransform(layer_crs, project_crs,
+                                  QgsProject.instance())
+
+
+def _wkt_of_geometry(feature, transform):
+    """WKT del punto/polígono del feature, reproyectado al CRS del proyecto."""
+    geometry = feature.geometry()
+    if geometry is None or geometry.isEmpty():
+        return None
+    if transform is not None:
+        try:
+            geometry.transform(transform)
+        except Exception:  # noqa: BLE001 - geometría fuera del área del CRS
+            return None
+    return geometry.constGet().asWkt()
+
+
+def extract_radios(layer, *, zone_field, population_field,
+                   households_field="", attractor_field="",
+                   variables_fields=()):
+    """Radios → dicts planos (GUI): zone_id, population, variables y WKT.
+
+    SOLO los campos listados en ``variables_fields`` pasan como variables
+    del censo (allowlist explícita: nada de passthrough silencioso). El
+    spec default de `population_logic` NO consume variables (semilla
+    degenerada uniforme 1-4); mapearlas es para un `spec` de
+    `build_dims_from_variables` (H6/documentado allí).
+
+    Devuelve ``(rows, attractors, warnings)``; un feature sin geometría
+    válida o sin zone_id NO se descarta en silencio: queda contado en
+    ``warnings``.
+    """
+    rows, attractors, warnings = [], {}, []
+    transform = _transform_for(layer)
+    dropped_geo = dropped_id = 0
+    mapped = {zone_field, population_field, households_field,
+              attractor_field}
+    for feature in layer.getFeatures():
+        wkt = _wkt_of_geometry(feature, transform)
+        if wkt is None:
+            dropped_geo += 1
+            continue
+        zone_id = _field_value(feature, zone_field, str)
+        if not zone_id:
+            dropped_id += 1
+            continue
+        population = _field_value(feature, population_field, int)
+        variables = {}
+        for name in variables_fields or ():
+            if name in mapped or name in variables:
+                continue
+            value = _field_value(feature, name, float)
+            if value is not None:
+                variables[name] = value
+        row = {
+            "zone_id": zone_id,
+            "population": population,
+            "wkt": wkt,
+            "variables": variables,
+        }
+        hh = _field_value(feature, households_field, int)
+        if hh is not None:
+            row["households"] = hh
+        if attractor_field:
+            attractor = _field_value(feature, attractor_field, float)
+            if attractor is not None:
+                attractors[zone_id] = attractor
+        rows.append(row)
+    if dropped_geo:
+        warnings.append(
+            f"{dropped_geo} radio(s) sin geometría válida (fuera del área "
+            "del CRS o vacíos): se saltan y quedan en el reporte.")
+    if dropped_id:
+        warnings.append(
+            f"{dropped_id} radio(s) sin {zone_field!r} (valor vacío): se "
+            "saltan y quedan en el reporte.")
+    return rows, attractors, warnings
+
+
+def extract_buildings(layer, *, height_field="", floors_field=""):
+    """Edificios → dicts planos (GUI): bid (feature id), height_m, floors y
+    WKT. Un feature sin geometría queda contado en ``warnings``."""
+    rows, warnings = [], []
+    transform = _transform_for(layer)
+    dropped = 0
+    for feature in layer.getFeatures():
+        wkt = _wkt_of_geometry(feature, transform)
+        if wkt is None:
+            dropped += 1
+            continue
+        rows.append({
+            "bid": f"F{feature.id()}",
+            "wkt": wkt,
+            "height_m": _field_value(feature, height_field, float),
+            "floors": _field_value(feature, floors_field, int),
+            "source": "user",
+        })
+    if dropped:
+        warnings.append(
+            f"{dropped} edificio(s) sin geometría válida: se saltan y "
+            "quedan en el reporte.")
+    return rows, warnings
+
+
+def extract_pois(layer, *, category_field=""):
+    """POIs → dicts planos (GUI): category y WKT (punto)."""
+    rows, warnings = [], []
+    transform = _transform_for(layer)
+    dropped = 0
+    for feature in layer.getFeatures():
+        wkt = _wkt_of_geometry(feature, transform)
+        if wkt is None:
+            dropped += 1
+            continue
+        rows.append({
+            "category": _field_value(feature, category_field, str) or "other",
+            "wkt": wkt,
+        })
+    if dropped:
+        warnings.append(f"{dropped} POI(s) sin geometría: se saltan.")
+    return rows, warnings
+
+
+def _crs_is_geographic(crs) -> bool:
+    """Aviso GUI de CRS geográfico (pattern `project_actions`)."""
+    type_fn = getattr(crs, "type", None)
+    if type_fn is None:
+        return crs.isGeographic()
+    try:
+        return type_fn() == Qgis.CrsType.Geographic
+    except Exception:  # noqa: BLE001 - deriva de API: aproximación segura
+        return crs.isGeographic()
+
+
+# --------------------------------------------------------------------------- #
+# Diálogo principal
+# --------------------------------------------------------------------------- #
+
+#: Campos que el diálogo restaura/guarda (todos los combos de campos).
+_FIELD_WIDGETS = ("zoneField", "populationField", "householdsField",
+                  "attractorField", "heightField", "floorsField",
+                  "poiCategoryField")
+_LAYER_WIDGETS = ("radiosCombo", "buildingsCombo", "poisCombo")
+
+
+class PopulationDialog(QDialog):
+    """Insumos del flujo de población; persiste en `QGIS2MATSim/population/*`."""
+
+    def __init__(self, iface, parent=None, settings=None, host=None):
+        super().__init__(parent)
+        self.iface = iface
+        self._settings = settings or QgsSettings()
+        self._host = host
+        self.result_summary = None
+        self.task = None
+        self._closed = False
+        self.setWindowTitle(ACTION_TITLE)
+        self.setMinimumWidth(560)
+        layout = QVBoxLayout(self)
+
+        form = QFormLayout()
+        # --- radios
+        self.radiosCombo = _layer_combo()
+        form.addRow("Capa de radios censales", self.radiosCombo)
+        self.zoneField = _field_combo()
+        form.addRow("Campo zone id", self.zoneField)
+        self.populationField = _field_combo()
+        form.addRow("Campo population", self.populationField)
+        self.householdsField = _field_combo(optional=True)
+        form.addRow("Campo hogares (opcional)", self.householdsField)
+        self.attractorField = _field_combo(optional=True)
+        self.attractorField.setToolTip(
+            "Campo opcional del radio con el atractor por zona (empleo). "
+            "Vacío = población del radio como atractor.")
+        form.addRow("Campo atractor (opcional)", self.attractorField)
+        # --- edificios
+        self.buildingsCombo = _layer_combo()
+        form.addRow("Capa de edificios", self.buildingsCombo)
+        self.heightField = _field_combo(optional=True)
+        form.addRow("Campo altura (m, opcional)", self.heightField)
+        self.floorsField = _field_combo(optional=True)
+        form.addRow("Campo pisos (opcional)", self.floorsField)
+        # --- alturas 3D-GloBFP (H2b)
+        self.globfpWidget = _file_widget(filter_text=GLOBFP_SHP_FILTER)
+        self.globfpWidget.setToolTip(
+            "Tile 3D-GloBFP (.shp) descargado con «Descargar alturas "
+            "3D-GloBFP»; acepta el .shp o la carpeta de descarga. Los "
+            "edificios sin altura toman la del mejor solape.")
+        form.addRow("Alturas 3D-GloBFP (.shp, opcional)", self.globfpWidget)
+        self.useGlobfp = QCheckBox(
+            "Usar alturas 3D-GloBFP del tile")
+        form.addRow(self.useGlobfp)
+        # --- POIs
+        self.poisCombo = _layer_combo()
+        form.addRow("Capa de POIs (opcional)", self.poisCombo)
+        self.poiCategoryField = _field_combo(optional=True)
+        form.addRow("Campo categoría POI", self.poiCategoryField)
+        # --- OD
+        self.odWidget = _file_widget(filter_text=OD_FILTER)
+        form.addRow("Matriz OD (CSV, opcional)", self.odWidget)
+        self.modeCombo = QComboBox()
+        self.modeCombo.addItems(["auto", "od"])
+        form.addRow("Modo de destinos", self.modeCombo)
+        # --- semilla y salida
+        self.seedSpin = QSpinBox()
+        self.seedSpin.setRange(-1, 2_147_483_647)
+        self.seedSpin.setSpecialValueText("determinista")
+        self.seedSpin.setValue(-1)
+        form.addRow("Semilla", self.seedSpin)
+        self.outWidget = _file_widget(directory=True)
+        form.addRow("Carpeta de salida", self.outWidget)
+        layout.addLayout(form)
+
+        # --- CRS-001
+        crs_box = QGroupBox("CRS-001: confirmación del CRS proyectado")
+        crs_form = QFormLayout(crs_box)
+        self.crsLabel = QLabel()
+        crs_form.addRow("CRS del proyecto:", self.crsLabel)
+        self.crsConfirm = QCheckBox(
+            "Confirmo que el CRS declarado es proyectado (metros) y "
+            "corresponde a las capas seleccionadas")
+        crs_form.addRow(self.crsConfirm)
+        layout.addWidget(crs_box)
+
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(96)
+        layout.addWidget(self.log)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        self.okButton = buttons.button(
+            QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(self._start)
+        buttons.rejected.connect(self.reject)
+        self._buttons = buttons
+        layout.addWidget(buttons)
+
+        self.radiosCombo.layerChanged.connect(self.zoneField.setLayer)
+        self.radiosCombo.layerChanged.connect(self.populationField.setLayer)
+        self.radiosCombo.layerChanged.connect(self.householdsField.setLayer)
+        self.radiosCombo.layerChanged.connect(self.attractorField.setLayer)
+        self.buildingsCombo.layerChanged.connect(self.heightField.setLayer)
+        self.buildingsCombo.layerChanged.connect(self.floorsField.setLayer)
+        self.poisCombo.layerChanged.connect(self.poiCategoryField.setLayer)
+        self._restore_settings()
+
+    # ---------------------------------------------------------- settings
+
+    def _restore_settings(self):
+        """Restaura capas, TODOS los combos de campos y los archivos."""
+        values = stored_population_settings(self._settings)
+        seed = values.get("seed")
+        self.seedSpin.setValue(-1 if seed is None else seed)
+        self.modeCombo.setCurrentText(values.get("mode") or "auto")
+        self.outWidget.setFilePath(values.get("output_dir") or "")
+        self.odWidget.setFilePath(values.get("od_csv") or "")
+        # alturas 3D-GloBFP: default = tile de la última descarga
+        default_shp = (values.get("globfp_shp")
+                       or default_globfp_shp(self._settings))
+        self.globfpWidget.setFilePath(default_shp)
+        stored_use = self._settings.value(KEY_USE_GLOBFP, None, type=str)
+        if stored_use is None or str(stored_use) == "":
+            # sin preferencia guardada: pre-marcada si hay tile default
+            self.useGlobfp.setChecked(bool(default_shp))
+        else:
+            self.useGlobfp.setChecked(
+                str(stored_use).strip().lower() in ("1", "true", "yes"))
+        crs = QgsProject.instance().crs()
+        self.crsLabel.setText(crs.authid() if crs.isValid() else "(inválido)")
+        self._project_crs_text = crs.authid() if crs.isValid() else ""
+        # capas: por nombre (el modelo de QgsMapLayerComboBox guarda el texto)
+        for widget_name, key in (("radiosCombo", "radios_layer"),
+                                 ("buildingsCombo", "buildings_source"),
+                                 ("poisCombo", "pois_layer")):
+            combo = getattr(self, widget_name)
+            name = values.get(key) or ""
+            index = combo.findText(name)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        # campos: re-anclar la capa explícitamente (el layerChanged del
+        # setCurrentIndex puede llegar antes de que el modelo de campos
+        # esté listo) y fijar el campo persistido
+        layer_map = {
+            "zoneField": self.radiosCombo.currentLayer(),
+            "populationField": self.radiosCombo.currentLayer(),
+            "householdsField": self.radiosCombo.currentLayer(),
+            "attractorField": self.radiosCombo.currentLayer(),
+            "heightField": self.buildingsCombo.currentLayer(),
+            "floorsField": self.buildingsCombo.currentLayer(),
+            "poiCategoryField": self.poisCombo.currentLayer(),
+        }
+        for widget_name, key in (("zoneField", "zone_field"),
+                                 ("populationField", "population_field"),
+                                 ("householdsField", "households_field"),
+                                 ("attractorField", "attractor_field"),
+                                 ("heightField", "height_field"),
+                                 ("floorsField", "floors_field"),
+                                 ("poiCategoryField", "poi_category_field")):
+            combo = getattr(self, widget_name)
+            name = values.get(key) or ""
+            try:
+                layer = layer_map[widget_name]
+                if layer is not None:
+                    combo.setLayer(layer)
+                combo.setField(name)
+            except Exception:  # noqa: BLE001 - campo ya no existe: se ignora
+                pass
+
+    def _collect_settings(self):
+        values = {
+            "radios_layer": self.radiosCombo.currentText(),
+            "buildings_source": self.buildingsCombo.currentText(),
+            "pois_layer": self.poisCombo.currentText(),
+            "od_csv": self.odWidget.filePath(),
+            "attractor_field": self.attractorField.currentField(),
+            "seed": self.seedSpin.value(),
+            "mode": self.modeCombo.currentText(),
+            "output_dir": self.outWidget.filePath(),
+            "globfp_shp": self.globfpWidget.filePath(),
+            "use_globfp": self.useGlobfp.isChecked(),
+        }
+        return save_population_settings(self._settings, values)
+
+    #: (widget, clave) que `_save_settings` persiste además de `_collect`.
+    _EXTRA_FIELD_KEYS = (
+        ("zoneField", "zone_field"),
+        ("populationField", "population_field"),
+        ("householdsField", "households_field"),
+        ("attractorField", "attractor_field"),
+        ("heightField", "height_field"),
+        ("floorsField", "floors_field"),
+        ("poiCategoryField", "poi_category_field"),
+    )
+
+    def _save_settings(self):
+        """Persiste TODO el dominio, incluidos los campos de cada capa."""
+        saved = self._collect_settings()
+        for widget_name, key in self._EXTRA_FIELD_KEYS:
+            widget = getattr(self, widget_name)
+            self._settings.setValue(
+                f"QGIS2MATSim/population/{key}", widget.currentField())
+        return saved
+
+    # ------------------------------------------------------------ helpers
+
+    def _selected_layer(self, combo, label):
+        layer = combo.currentLayer()
+        if layer is None:
+            raise PopulationError(f"Elegí la capa de {label}.")
+        return layer
+
+    def _log(self, text):
+        self.log.appendPlainText(str(text))
+
+    def _build_inputs(self):
+        radios_layer = self._selected_layer(self.radiosCombo, "radios")
+        buildings_layer = self._selected_layer(self.buildingsCombo,
+                                               "edificios")
+        if not self.crsConfirm.isChecked():
+            raise PopulationError(
+                "CRS-001: confirmá el CRS proyectado del escenario antes de "
+                "generar (casilla del diálogo).")
+        project_crs = QgsProject.instance().crs()
+        if not project_crs.isValid():
+            raise PopulationError(
+                "El proyecto QGIS no tiene CRS válido: fijá el CRS del "
+                "escenario (proyectado en metros).")
+        if _crs_is_geographic(project_crs):
+            raise PopulationError(
+                f"El CRS del proyecto ({project_crs.authid()}) es geográfico "
+                "(lat/lon): MATSim necesita metros. Reprojectá el proyecto o "
+                "las capas antes de generar.")
+        globfp_shp = self.globfpWidget.filePath() \
+            if self.useGlobfp.isChecked() else ""
+        if self.useGlobfp.isChecked() and not globfp_shp:
+            raise PopulationError(
+                "«Usar alturas 3D-GloBFP» está activado: elegí el .shp del "
+                "tile (o desactivá la casilla para repartir sin alturas "
+                "reales).")
+        pois_layer = self.poisCombo.currentLayer()
+        data = {
+            "crs": project_crs.authid(),
+            "out_dir": self.outWidget.filePath(),
+            "od_csv": self.odWidget.filePath(),
+            "mode": self.modeCombo.currentText(),
+            "seed": None if self.seedSpin.value() < 0
+            else self.seedSpin.value(),
+            "crs_confirmed": True,
+            "globfp_shp": globfp_shp or None,
+        }
+        radios_rows, attractors, warn = extract_radios(
+            radios_layer,
+            zone_field=self.zoneField.currentField(),
+            population_field=self.populationField.currentField(),
+            households_field=self.householdsField.currentField() or "",
+            attractor_field=self.attractorField.currentField() or "")
+        buildings_rows, bwarn = extract_buildings(
+            buildings_layer,
+            height_field=self.heightField.currentField() or "",
+            floors_field=self.floorsField.currentField() or "")
+        extraction_warnings = list(warn) + list(bwarn)
+        pois_rows = ()
+        if pois_layer is not None:
+            pois_rows, pwarn = extract_pois(
+                pois_layer, category_field=self.poiCategoryField.currentField()
+                or "")
+            extraction_warnings.extend(pwarn)
+        return PopulationInputs(
+            radios=tuple(radios_rows), buildings=tuple(buildings_rows),
+            pois=tuple(pois_rows), attractors=attractors or None,
+            extraction_warnings=tuple(extraction_warnings), **data)
+
+    # --------------------------------------------------------------- run
+
+    def _start(self):
+        try:
+            inputs = self._build_inputs()
+        except PopulationError as exc:
+            QMessageBox.warning(self, ACTION_TITLE, str(exc))
+            return
+        errors = validate_population_inputs(inputs)
+        if errors:
+            QMessageBox.warning(self, ACTION_TITLE, "\n\n".join(errors))
+            return
+        for warning in inputs.extraction_warnings:
+            self._log(f"[aviso] {warning}")
+        self._save_settings()
+        self.log.appendPlainText("Generando población en segundo plano…")
+        self._pending_inputs = inputs
+        self.okButton.setEnabled(False)  # una tarea a la vez
+        self._submit()
+
+    def _submit(self):
+        """Arranca la tarea vía `TaskHost._submit_task` del host.
+
+        La tarea queda RETENIDA en `plugin_tasks._ACTIVE_TASKS` hasta
+        terminar (una `QgsTask` destruida en vuelo cae QGIS) y se guarda en
+        ``self.task`` para que `reject()` pueda cancelarla. Sin host (tests
+        headless) se ejecuta inline: el worker corre en el hilo que llama y
+        `done`/`fail` siguen siendo callbacks planos.
+        """
+        task = PopulationPipelineTask(
+            self._pending_inputs, self._guarded_done, self.fail)
+        self.task = task
+        submit = getattr(self._host, "_submit_task", None)
+        if submit is not None:
+            submit(task)
+            return
+        try:
+            result = task.run()
+            task.finished(bool(result))
+        except Exception as exc:  # noqa: BLE001 - mismo contrato que fail
+            self.fail(exc)
+
+    # ---------------------------------------------------------- callbacks
+
+    def _guarded_done(self, result):
+        """Puente del contrato de `TaskHost._run_background` (GUI thread)."""
+        self.done(result)
+
+    def done(self, result):
+        """Éxito: resumen COMPLETO + reporte .txt junto a la salida (GUI)."""
+        if self._closed:
+            return  # el diálogo ya no existe para el usuario: solo el .txt
+        try:
+            self._show_done(result)
+        except RuntimeError:
+            pass  # C++ del diálogo ya borrado: el .txt igual se escribió
+        finally:
+            self._task_done()
+
+    def _show_done(self, result):
+        report = result.get("report", {}) if isinstance(result, dict) else {}
+        counts = report.get("counts", {})
+        warnings = list(report.get("warnings") or [])
+        lines = [
+            "population.xml.gz generado:",
+            str(result.get("population_path", "")),
+            "",
+            f"Radios: {counts.get('radios', 0)} — edificios aptos: "
+            f"{counts.get('buildings_apt', 0)}",
+            f"Hogares: {counts.get('households', 0)} — personas: "
+            f"{counts.get('persons', 0)}",
+        ]
+        if warnings:
+            lines.append("")
+            lines.append("Avisos:")
+            lines.extend(f"- {w}" for w in warnings)
+        self.result_summary = result
+        out_dir = os.path.dirname(str(result.get("population_path") or ""))
+        if out_dir:
+            try:
+                with open(os.path.join(out_dir, "population_report.txt"),
+                          "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError:
+                pass
+        box = QMessageBox(self)
+        box.setIcon(_standard_icon("Information"))
+        box.setWindowTitle(ACTION_TITLE)
+        box.setText("\n".join(lines[:3] + (["… (ver population_report.txt)"]
+                                           if len(lines) > 3 else [])))
+        box.setDetailedText("\n".join(lines))
+        box.exec()
+
+    def fail(self, error):
+        """Fallo del worker: mensaje accionable (hilo GUI)."""
+        self._task_done()
+        if self._closed:
+            return
+        if error is None:
+            error = PopulationError("La tarea se canceló.")
+        try:
+            QMessageBox.critical(
+                self, ACTION_TITLE, f"{type(error).__name__}: {error}")
+        except RuntimeError:
+            pass
+
+    def _task_done(self):
+        """Libera el estado de tarea (idempotente) y re-habilita el OK."""
+        self.task = None
+        ok = getattr(self, "okButton", None)
+        if ok is not None:
+            try:
+                ok.setEnabled(True)
+            except RuntimeError:
+                pass
+
+    # --------------------------------------------------------- lifecycle
+
+    def shutdown(self):
+        """Cancela la tarea en vuelo y DETACHA sus callbacks.
+
+        Los callbacks nulos evitan que `finished()` (hilo GUI) llame a
+        `done`/`fail` sobre este diálogo tras `deleteLater()`.
+        """
+        task = self.task
+        self.task = None
+        if task is not None:
+            try:
+                task._done = None  # noqa: SLF001 - detach deliberado
+                task._fail = None  # noqa: SLF001
+            except Exception:  # noqa: BLE001 - tarea ya terminada
+                pass
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
+    def reject(self):  # noqa: D401 - API de QDialog
+        if self.task is not None and getattr(self.task, "result", None) is None:
+            answer = QMessageBox.question(
+                self, ACTION_TITLE,
+                "¿Cerrar mientras se genera la población? La tarea se "
+                "cancela; si ya terminó, su resultado queda en el log.")
+            if answer != _standard_button("Yes"):
+                return
+            self.shutdown()
+        self._closed = True
+        super().reject()
+
+    def closeEvent(self, event):
+        self.reject()
+        if not event.spontaneous():
+            event.accept()
+
+
+# --------------------------------------------------------------------------- #
+# Descarga 3D-GloBFP (D-2)
+# --------------------------------------------------------------------------- #
+
+
+class GlobfpDownloadTask(QgsTask):
+    """Descarga el índice (con caché), elige el tile y baja/descomprime.
+
+    Worker puro (`run`): red + zip, sin Qt salvo `setProgress`. CANCELACIÓN:
+    se consulta `isCanceled()` entre artículos del índice y en cada chunk;
+    una cancelación termina en ``_cancelled()`` (borra el ZIP parcial) y
+    NUNCA en un error crítico del log. Resultados leídos por el diálogo en
+    el hilo GUI: ``shp_paths``, ``error_msg``, ``tile_name``, ``grid_id``.
+    """
+
+    def __init__(self, bbox, target_dir, *, cache_dir=None, refresh=False):
+        super().__init__(GLOBFP_TITLE, QgsTask.CanCancel)
+        self.bbox = tuple(float(v) for v in bbox)
+        self.target_dir = str(target_dir or "")
+        self.cache_dir = cache_dir
+        self.refresh = bool(refresh)
+        self.shp_paths: list[str] = []
+        self.error_msg = ""
+        self.tile_name = ""
+        self.grid_id = None
+
+    def _cancelled(self, temp_path="", extract_dir=""):
+        self.error_msg = "Descarga cancelada."
+        for path in (temp_path,):
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        if extract_dir and os.path.isdir(extract_dir):
+            shutil.rmtree(extract_dir, ignore_errors=True)
+        return False
+
+    def run(self):  # noqa: D401 - contrato de QgsTask
+        zip_path = ""
+        extract_dir = ""
+        try:
+            bbox = validate_bbox(self.bbox)
+            os.makedirs(self.target_dir, exist_ok=True)
+            self.setProgress(2)
+            index = cached_globfp_index(
+                self.cache_dir, refresh=self.refresh,
+                should_cancel=self.isCanceled)
+            if index is None or self.isCanceled():
+                return self._cancelled()
+            self.setProgress(10)
+            grid_id, url = globfp_tile_for_bbox(bbox, index)
+            self.grid_id = grid_id
+            self.tile_name = f"tile {grid_id}"
+            self.setProgress(15)
+            zip_path = os.path.join(self.target_dir, f"globfp_{grid_id}.zip")
+            extract_dir = os.path.join(self.target_dir, f"tile_{grid_id}")
+            if not self._download(url, zip_path) or self.isCanceled():
+                return self._cancelled(zip_path)
+            self.setProgress(92)
+            self.shp_paths = self._unzip(zip_path, extract_dir)
+            # el ZIP se elimina tras extraer: solo queda el SHP/DBF/SHX
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+            zip_path = ""
+            self.setProgress(100)
+            return True
+        except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
+            self.error_msg = f"{type(exc).__name__}: {exc}"
+            QgsMessageLog.logMessage(
+                f"Descarga 3D-GloBFP falló: {exc}", LOG_TAG, Qgis.Critical)
+            # limpieza de restos parciales del fallo
+            if zip_path and os.path.exists(zip_path):
+                try:
+                    os.remove(zip_path)
+                except OSError:
+                    pass
+            if extract_dir and os.path.isdir(extract_dir):
+                shutil.rmtree(extract_dir, ignore_errors=True)
+            return False
+
+    def _download(self, url, zip_path):
+        """Baja el ZIP; ``False`` si se canceló (el parcial se borra arriba)."""
+        import urllib.request
+
+        chunk = 1024 * 256
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "qgis2matsim-plugin/1.0"})
+        with urllib.request.urlopen(request, timeout=60) as response, \
+                open(zip_path, "wb") as handle:
+            while True:
+                if self.isCanceled():
+                    return False
+                data = response.read(chunk)
+                if not data:
+                    break
+                handle.write(data)
+                self.setProgress(min(90, self.progress() + 2))
+        return True
+
+    def _unzip(self, zip_path, extract_dir):
+        """Extrae a SUBCARPETA nueva y devuelve los .shp de ELLA.
+
+        `ZipFile.extractall` (stdlib) neutraliza rutas absolutas y
+        componentes ``..`` de los miembros; el glob se acota al directorio
+        de extracción, nunca al target.
+        """
+        os.makedirs(extract_dir, exist_ok=True)
+        with zipfile.ZipFile(zip_path) as archive:
+            archive.extractall(extract_dir)
+        out = [
+            os.path.join(extract_dir, name)
+            for name in sorted(os.listdir(extract_dir))
+            if name.lower().endswith(".shp")
+        ]
+        if not out:
+            raise PopulationError(
+                "El ZIP del tile no contiene un .shp: revisá el contenido "
+                f"en '{extract_dir}'.")
+        return out
+
+
+class GlobfpDialog(QDialog):
+    """BBox (default: extensión del canvas) + carpeta destino → tile SHP."""
+
+    def __init__(self, iface, parent=None, settings=None, host=None):
+        super().__init__(parent)
+        self.iface = iface
+        self._settings = settings or QgsSettings()
+        self._host = host
+        self.task = None
+        self._closed = False
+        self.setWindowTitle(GLOBFP_TITLE)
+        self.setMinimumWidth(480)
+        form = QFormLayout()
+        self.xmin = QLineEdit()
+        self.ymin = QLineEdit()
+        self.xmax = QLineEdit()
+        self.ymax = QLineEdit()
+        form.addRow("xmin (lon)", self.xmin)
+        form.addRow("ymin (lat)", self.ymin)
+        form.addRow("xmax (lon)", self.xmax)
+        form.addRow("ymax (lat)", self.ymax)
+        fill = QPushButton("Usar extensión del mapa (WGS 84)")
+        fill.clicked.connect(self._fill_from_canvas)
+        form.addRow(fill)
+        self.refreshIndex = QCheckBox(
+            "Actualizar el índice de tiles (ignora el caché de 24 h)")
+        form.addRow(self.refreshIndex)
+        self.dirWidget = _file_widget(directory=True)
+        form.addRow("Carpeta destino", self.dirWidget)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumHeight(96)
+        outer = QVBoxLayout(self)
+        outer.addLayout(form)
+        outer.addWidget(self.log)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        self.okButton = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(self._start)
+        buttons.rejected.connect(self.reject)
+        self._buttons = buttons
+        outer.addWidget(buttons)
+        self._restore_settings()
+
+    def _restore_settings(self):
+        self.dirWidget.setFilePath(
+            str(self._settings.value(KEY_GLOBFP_LAST_DIR, "") or ""))
+
+    def _fill_from_canvas(self):
+        canvas = self.iface.mapCanvas() if self.iface is not None else None
+        if canvas is None:
+            self.log.appendPlainText(
+                "No hay canvas: escribí el bbox a mano (WGS 84).")
+            return
+        extent = canvas.mapSettings().destinationCrs()
+        bounds = canvas.extent()
+        transform = None
+        if extent.isValid() and extent.authid() not in ("EPSG:4326",):
+            transform = QgsCoordinateTransform(
+                extent, QgsCoordinateReferenceSystem("EPSG:4326"),
+                QgsProject.instance())
+        try:
+            if transform is not None:
+                bounds = transform.transformBoundingBox(bounds)
+        except Exception:  # noqa: BLE001 - fuera del área del CRS
+            self.log.appendPlainText(
+                "No se pudo transformar la extensión a WGS 84; escribí el "
+                "bbox a mano.")
+            return
+        self.xmin.setText(f"{bounds.xMinimum():.4f}")
+        self.ymin.setText(f"{bounds.yMinimum():.4f}")
+        self.xmax.setText(f"{bounds.xMaximum():.4f}")
+        self.ymax.setText(f"{bounds.yMaximum():.4f}")
+
+    def _start(self):
+        try:
+            bbox = tuple(float(getattr(self, k).text())
+                         for k in ("xmin", "ymin", "xmax", "ymax"))
+        except ValueError:
+            QMessageBox.warning(self, GLOBFP_TITLE,
+                                "Escribí un bbox numérico en WGS 84.")
+            return
+        try:
+            validate_bbox(bbox)
+        except PopulationError as exc:
+            QMessageBox.warning(self, GLOBFP_TITLE, str(exc))
+            return
+        if not self.dirWidget.filePath():
+            QMessageBox.warning(self, GLOBFP_TITLE,
+                                "Elegí la carpeta destino del tile.")
+            return
+        self._settings.setValue(KEY_GLOBFP_LAST_DIR, self.dirWidget.filePath())
+        self.log.appendPlainText("Consultando el índice de figshare…")
+        self.okButton.setEnabled(False)
+        self._submit(bbox)
+
+    def _submit(self, bbox):
+        """Arranca la tarea vía `TaskHost._submit_task` (o inline headless)."""
+        task = GlobfpDownloadTask(
+            bbox, self.dirWidget.filePath(),
+            cache_dir=self._settings.value(KEY_GLOBFP_CACHE_DIR, "") or "",
+            refresh=self.refreshIndex.isChecked())
+        self.task = task
+        submit = getattr(self._host, "_submit_task", None)
+        if submit is not None:
+            task.taskCompleted.connect(self._on_done)
+            task.taskTerminated.connect(self._on_fail)
+            submit(task)
+            return
+        ok = task.run()
+        task.finished(bool(ok))
+
+    def _on_done(self):
+        task = self.task
+        self.task = None
+        self.okButton.setEnabled(True)
+        if self._closed or task is None:
+            return
+        try:
+            QMessageBox.information(
+                self, GLOBFP_TITLE,
+                "Tile 3D-GloBFP descargado:\n" + "\n".join(task.shp_paths)
+                + "\n\nUsá el SHP del tile como fuente de alturas de "
+                "edificios (join por campo height: H2b, decisión D-2).")
+        except RuntimeError:
+            pass
+
+    def _on_fail(self):
+        task = self.task
+        self.task = None
+        self.okButton.setEnabled(True)
+        if self._closed or task is None:
+            return
+        message = task.error_msg or "La descarga falló."
+        try:
+            if message == "Descarga cancelada.":
+                QMessageBox.information(self, GLOBFP_TITLE, message)
+            else:
+                QMessageBox.critical(self, GLOBFP_TITLE, message)
+        except RuntimeError:
+            pass
+
+    def shutdown(self):
+        """Cancela la tarea en vuelo y desata sus señales GUI."""
+        task = self.task
+        self.task = None
+        if task is not None:
+            try:
+                task.taskCompleted.disconnect(self._on_done)
+                task.taskTerminated.disconnect(self._on_fail)
+            except (RuntimeError, TypeError):
+                pass
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
+    def reject(self):  # noqa: D401 - API de QDialog
+        if self.task is not None:
+            self.shutdown()
+        self._closed = True
+        super().reject()
+
+
+# --------------------------------------------------------------------------- #
+# Mixin del plugin (patrón EqasimActions)
+# --------------------------------------------------------------------------- #
+
+
+class PopulationActions:
+    """Slots de las acciones de población; el host aporta `iface`."""
+
+    population_dialog = None
+    globfp_dialog = None
+
+    def _open_population_generate(self, _checked=False):
+        dialog = None
+        try:
+            existing = getattr(self, "population_dialog", None)
+            if existing is not None:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            iface = getattr(self, "iface", None)
+            window = iface.mainWindow() if iface is not None else None
+            dialog = PopulationDialog(iface, window, host=self)
+            self.population_dialog = dialog
+            dialog.exec()
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde slot
+            self._report_population_error(exc, "abrir el diálogo de población")
+        finally:
+            if dialog is not None:
+                if getattr(self, "population_dialog", None) is dialog:
+                    self.population_dialog = None
+                dialog.deleteLater()
+
+    def _open_globfp_download(self, _checked=False):
+        dialog = None
+        try:
+            existing = getattr(self, "globfp_dialog", None)
+            if existing is not None:
+                existing.show()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            iface = getattr(self, "iface", None)
+            window = iface.mainWindow() if iface is not None else None
+            dialog = GlobfpDialog(iface, window, host=self)
+            self.globfp_dialog = dialog
+            dialog.exec()
+        except Exception as exc:  # noqa: BLE001 - nunca propagar desde slot
+            self._report_population_error(exc, "descargar alturas 3D-GloBFP")
+        finally:
+            if dialog is not None:
+                if getattr(self, "globfp_dialog", None) is dialog:
+                    self.globfp_dialog = None
+                dialog.deleteLater()
+
+    def _report_population_error(self, exc, action):
+        iface = getattr(self, "iface", None)
+        if iface is None:
+            QgsMessageLog.logMessage(
+                f"{type(exc).__name__}: {exc}", LOG_TAG, Qgis.Critical)
+            return
+        from .action_errors import report_action_error
+
+        report_action_error(iface, exc, action)
+
+
+def action_specs(plugin):
+    """Specs para `mainPlugin.py`: dos acciones en el submenú «Datos»."""
+    slot_pop = getattr(plugin, "_open_population_generate", None)
+    slot_glo = getattr(plugin, "_open_globfp_download", None)
+    if slot_pop is None or slot_glo is None:
+        raise AttributeError(
+            "El plugin debe componer PopulationActions (slots "
+            "_open_population_generate y _open_globfp_download).")
+    return [
+        {"title": ACTION_TITLE, "object_name": POPULATION_ACTION,
+         "slot": slot_pop, "checkable": False},
+        {"title": GLOBFP_TITLE, "object_name": GLOBFP_ACTION,
+         "slot": slot_glo, "checkable": False},
+    ]
+
+
+__all__ = [
+    "ACTION_GROUP",
+    "ACTION_TITLE",
+    "GLOBFP_ACTION",
+    "GLOBFP_TITLE",
+    "POPULATION_ACTION",
+    "DIALOG_ATTRS",
+    "GlobfpDialog",
+    "GlobfpDownloadTask",
+    "PopulationActions",
+    "PopulationDialog",
+    "PopulationPipelineTask",
+    "action_specs",
+    "default_globfp_shp",
+    "extract_buildings",
+    "extract_pois",
+    "extract_radios",
+]
