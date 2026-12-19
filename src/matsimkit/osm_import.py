@@ -454,8 +454,9 @@ def _host_osr():
     El import de osgeo es perezoso y tolerante: matsimkit no depende de GDAL
     (igual que ``lxml`` en :mod:`matsimkit.compress`). Solo se usa si está.
     Devuelve además el lock del backend (``OsrCrsBackend.lock``) para
-    serializar TODAS las llamadas osr del proceso con un único lock; sin
-    backend osr, ``(None, None)``.
+    serializar TODAS las llamadas osr del proceso con un único lock; el
+    backend comparte ese objeto con el lock de sus propias transformaciones.
+    Sin backend osr, ``(None, None)``.
     """
     try:
         from .crs import get_backend

@@ -94,6 +94,21 @@ def test_gz_explicit_suffix_not_duplicated(tmp_path):
     assert path == out
 
 
+def test_gz_legible_sin_tocar_os_umask(tmp_path, monkeypatch):
+    """write_population no altera el umask global (multi-hilo) y el .gz lee."""
+    def prohibido(*args, **kwargs):
+        raise AssertionError("write_population no debe llamar os.umask")
+
+    monkeypatch.setattr(os, "umask", prohibido)
+    path = _write(tmp_path, name="population.xml", persons=[_person()],
+                  compression="gz")
+    assert os.path.isfile(path)
+    with gzip.open(path, "rt", encoding="utf-8") as fh:
+        data = fh.read()
+    assert "<population>" in data and "</population>" in data
+    assert "id=\"p1\"" in data
+
+
 # ---------------------------------------------------------------- determinismo
 
 def test_deterministic_bytes(tmp_path):

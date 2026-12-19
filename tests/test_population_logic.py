@@ -444,10 +444,22 @@ def test_build_control_zones_partial_zone_dim_uses_uniform():
     assert sorted(marg.values()) == [6, 6, 7, 7, 7, 7]
 
 
+def _scaled_indec_radio_vars(scale=10):
+    """Variables INDEC con hogares suficientes para redondeo no trivial.
+
+    Con 1 hogar por categoría de tamaño, `integerize` reparte 6 hogares por
+    restos mayores y puede concentrar las réplicas en las primeras categorías;
+    la semilla tipológica (4 combinaciones binarias por tamaño) necesita una
+    zona con varios hogares por tamaño para verificar el contrato de planes.
+    """
+    return {key: value * scale
+            for key, value in _indec_radio_vars().items()}
+
+
 def test_run_pipeline_indec_variables_produce_work_education_plans(tmp_path):
     radios = [
-        _radio("R1", 0.0, 0.0, 40, variables=_indec_radio_vars()),
-        _radio("R2", 10_000.0, 0.0, 20, variables=_indec_radio_vars()),
+        _radio("R1", 0.0, 0.0, 400, variables=_scaled_indec_radio_vars()),
+        _radio("R2", 10_000.0, 0.0, 200, variables=_scaled_indec_radio_vars()),
     ]
     result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=7)
     report = result["report"]
@@ -569,8 +581,8 @@ def test_run_pipeline_respects_person_presence_proportion(tmp_path):
 def test_run_pipeline_indec_seed_none_reaches_education(tmp_path):
     """rng=None (diálogo determinista): education debe ser alcanzable."""
     radios = [
-        _radio("R1", 0.0, 0.0, 40, variables=_indec_radio_vars()),
-        _radio("R2", 10_000.0, 0.0, 20, variables=_indec_radio_vars()),
+        _radio("R1", 0.0, 0.0, 400, variables=_scaled_indec_radio_vars()),
+        _radio("R2", 10_000.0, 0.0, 200, variables=_scaled_indec_radio_vars()),
     ]
     result = pl.run_pipeline(_inputs(tmp_path, radios=radios))
     act_types: list[str] = []
@@ -931,6 +943,113 @@ def test_run_pipeline_aborts_when_task_cancelled(tmp_path):
     with pytest.raises(pl.PopulationError, match="cancelada"):
         pl.run_pipeline(inputs, task=_CancelledTask())
     assert not (tmp_path / "population.xml.gz").exists()
+
+
+def _fake_cancel_task():
+    class _Task:
+        def __init__(self):
+            self.cancelled = False
+            self.progress = []
+
+        def setProgress(self, value):
+            self.progress.append(value)
+
+        def isCanceled(self):
+            return self.cancelled
+
+    return _Task()
+
+
+def test_run_pipeline_cancela_durante_assign_destinations_sin_escritura(
+        tmp_path, monkeypatch):
+    task = _fake_cancel_task()
+    original = pl.assign_destinations
+    seen = {"returned": False}
+
+    def wrapped(*args, **kwargs):
+        assert kwargs.get("should_cancel") is not None
+        task.cancelled = True
+        result = original(*args, **kwargs)
+        seen["returned"] = True
+        return result
+
+    monkeypatch.setattr(pl, "assign_destinations", wrapped)
+    with pytest.raises(pl.PopulationError,
+                       match=pl.POPULATION_CANCELLED_MSG):
+        pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
+    assert seen["returned"] is False
+    assert not (tmp_path / "population.xml.gz").exists()
+
+
+def test_run_pipeline_cancela_justo_antes_de_write_population(
+        tmp_path, monkeypatch):
+    task = _fake_cancel_task()
+    base = _inputs(tmp_path)
+
+    class _InputsProxy:
+        def __init__(self, wrapped, the_task):
+            self._wrapped = wrapped
+            self._task = the_task
+
+        @property
+        def out_dir(self):
+            self._task.cancelled = True
+            return self._wrapped.out_dir
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+    called = {"write": False}
+
+    def fake_write(*args, **kwargs):
+        called["write"] = True
+        raise AssertionError("write_population no debe llamarse si se cancela")
+
+    monkeypatch.setattr(pl, "write_population", fake_write)
+    with pytest.raises(pl.PopulationError,
+                       match=pl.POPULATION_CANCELLED_MSG):
+        pl.run_pipeline(_InputsProxy(base, task), rng_seed=7, task=task)
+    assert called["write"] is False
+    assert not (tmp_path / "population.xml.gz").exists()
+
+
+def test_reproject_globfp_records_should_cancel_periodico(monkeypatch):
+    pytest.importorskip("shapely")
+    records = [pl.GlobfpRecord("r", None, 9.0)] * 1001
+    calls = {"n": 0}
+
+    def should_cancel():
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    monkeypatch.setattr(pl, "require_backend", lambda: object())
+    with pytest.raises(pl.PopulationError,
+                       match=pl.POPULATION_CANCELLED_MSG):
+        pl.reproject_globfp_records(
+            records, "EPSG:4326", CRS, should_cancel=should_cancel)
+    assert calls["n"] == 2  # inicio (False) y registro 1000 (True)
+
+
+def test_prepare_globfp_records_propaga_should_cancel(monkeypatch):
+    monkeypatch.setattr(pl, "is_geographic_crs", lambda crs: False)
+    monkeypatch.setattr(pl, "resolve_globfp_shp", lambda value: value)
+    monkeypatch.setattr(
+        pl, "read_globfp_shapefile",
+        lambda path, height_field="height", notes=None: [
+            pl.GlobfpRecord("r", None, 9.0)])
+    seen = {}
+
+    def fake_reproject(records, src, dst, *, should_cancel=None):
+        seen["should_cancel"] = should_cancel
+        return list(records)
+
+    monkeypatch.setattr(pl, "reproject_globfp_records", fake_reproject)
+    marker = lambda: False  # noqa: E731
+    out = pl.prepare_globfp_records(
+        pl.PopulationInputs(crs=CRS, globfp_shp="tile.shp"),
+        [], should_cancel=marker)
+    assert seen["should_cancel"] is marker
+    assert len(out) == 1
 
 
 def test_run_pipeline_globfp_all_invalid_heights_falls_back(tmp_path):

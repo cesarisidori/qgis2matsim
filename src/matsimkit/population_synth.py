@@ -658,19 +658,26 @@ def degenerate_seed(
 
     Para cada combinación de categorías de las dimensiones de hogar (producto
     cartesiano, solo categorías con marginal > 0 en alguna zona; si ninguna
-    zona declara la categoría, se usa el spec completo) se crea UN hogar con:
+    zona declara la categoría, se usa el spec completo), y para cada
+    combinación de PERFILES de las dimensiones de personas, se crea UN hogar
+    con:
 
     - atributos de hogar = la categoría de cada dimensión de hogar (guardada
       como string, de modo que un `matches` de identidad la re-detecta);
     - `size` miembros, tomado de la primera dimensión de hogar con categoría
       numérica cuyo nombre menciona tamaño ("size"/"tam"), si existe; si no, 1;
-    - un miembro por dimensión de personas: el miembro `j` de la dimensión `di`
-      toma la categoría `(j + di + desfase) % n` (reparto uniforme con
-      desfasaje por dimensión para evitar correlación perfecta entre dims de
-      personas del mismo tamaño de categorías; el desfasaje de `di` es
-      determinista y por índice de hogar cuando `rng=None` —`hh_index*(di+1)`—
-      y con `rng` cada dimensión recibe además un desfase aleatorio por hogar
-      `rng.randrange(n)`).
+    - perfiles de personas: para `size == 1` cada dimensión aporta un perfil
+      por categoría (el miembro solo); para `size >= 2` cada dimensión aporta
+      un perfil homogéneo por categoría (todos los miembros en la misma
+      categoría, p. ej. todo "yes" o todo "no") y un perfil mixto que cicla
+      las categorías con desfasaje. El producto cartesiano de perfiles entre
+      dimensiones cubre las combinatorias de incidencia (incluidas las 4
+      combinaciones `employed`×`is_student`), evitando el residual forzado
+      cuando `marginal < count(hogares con size >= 2)`. El desfasaje del
+      perfil mixto de la dimensión `di` es determinista y por índice de hogar
+      cuando `rng=None` (`hh_index*(di+1)`), y con `rng` cada dimensión recibe
+      además un desfase aleatorio por hogar (`rng.randrange(n)`), de modo que
+      dos dims de personas no quedan perfectamente correlacionadas.
 
     Todos los pesos valen 1.0; el IPU los ajusta por zona.
 
@@ -679,11 +686,9 @@ def degenerate_seed(
     (`matches(categoria) == categoria`); se valida antes de usar y un
     incumplimiento es un `ValueError` accionable.
 
-    Limitación documentada: aunque el desfasaje por dimensión evita la
-    correlación perfecta entre dims de personas del mismo tamaño de categorías
-    (p. ej. `employed`/`is_student`), la semilla degenerada puede seguir
-    generando celdas de rango deficiente y los marginales de dims de personas
-    pueden no alcanzarse: el IPU hace mejor esfuerzo con PS-W012.
+    Límite: el total de hogares semilla (categorías de hogar × perfiles de
+    personas) no puede superar `MAX_SEED_COMBOS`; si lo excede se levanta un
+    `ValueError` accionable antes de construir la semilla.
     """
     hh_dims: list[DimensionSpec] = []
     person_dims: list[DimensionSpec] = []
@@ -758,15 +763,51 @@ def degenerate_seed(
                 pass
         return 1
 
+    def profile_count(dim: DimensionSpec, size: int) -> int:
+        """Cantidad de perfiles de una dim de personas para un tamaño."""
+        n = len(dim.categories)
+        if n <= 1:
+            return 1
+        if size <= 1:
+            return n
+        return n + 1  # homogéneo por categoría + un mixto cíclico
+
+    def profiles_for(dim: DimensionSpec, size: int, offset: int):
+        """Perfiles (tupla de `size` etiquetas) de una dim de personas."""
+        cats = dim.categories
+        n = len(cats)
+        if n == 0:
+            return [()]
+        if n == 1:
+            return [(cats[0],) * size]
+        if size <= 1:
+            return [(c,) for c in cats]
+        profiles = [(c,) * size for c in cats]
+        profiles.append(tuple(cats[(j + offset) % n] for j in range(size)))
+        return profiles
+
+    hh_combos = list(itertools.product(*cat_lists))
+    total_seed = 0
+    for combo in hh_combos:
+        size = size_of(combo)
+        per_hh = 1
+        for d in person_dims:
+            per_hh *= profile_count(d, size)
+        total_seed += per_hh
+    if total_seed > MAX_SEED_COMBOS:
+        raise ValueError(
+            f"degenerate_seed: el producto cartesiano tipológico ({total_seed} "
+            f"combinaciones) excede el techo MAX_SEED_COMBOS={MAX_SEED_COMBOS}; "
+            "reduzca categorías por dimensión o provea microdatos reales."
+        )
+
     seed: list[SeedHousehold] = []
-    for hh_index, combo in enumerate(itertools.product(*cat_lists)):
+    for hh_index, combo in enumerate(hh_combos):
         attributes = {d.name: c for d, c in zip(hh_dims, combo)}
         size = size_of(combo)
-        members = []
         # Desfase por dimensión (además de j) para que dos dims de personas
         # con igual nº de categorías no queden perfectamente correlacionadas.
-        # rng=None: desfase determinista por índice de hogar, con el primer
-        # hogar igual al contrato base (j + di) % n; con rng: desfase
+        # rng=None: desfase determinista por índice de hogar; con rng: desfase
         # aleatorio por hogar y dimensión.
         offsets = []
         for di, d in enumerate(person_dims):
@@ -777,20 +818,27 @@ def degenerate_seed(
             else:
                 offset = (di + hh_index * (di + 1)) % n
             offsets.append(offset)
-        for j in range(size):
-            attrs: dict[str, str] = {}
-            for di, d in enumerate(person_dims):
-                n = len(d.categories)
-                attrs[d.name] = d.categories[(j + offsets[di]) % n]
-            members.append(SeedPerson(attributes=attrs))
-        seed.append(
-            SeedHousehold(
-                hh_id=f"seed_tip_{len(seed)}",
-                weight=1.0,
-                members=tuple(members),
-                attributes=attributes,
+        per_dim_profiles = [
+            profiles_for(d, size, offsets[di])
+            for di, d in enumerate(person_dims)
+        ]
+        profile_combos = (
+            itertools.product(*per_dim_profiles) if per_dim_profiles else [()])
+        for profile_combo in profile_combos:
+            members = []
+            for j in range(size):
+                attrs: dict[str, str] = {}
+                for di, d in enumerate(person_dims):
+                    attrs[d.name] = profile_combo[di][j]
+                members.append(SeedPerson(attributes=attrs))
+            seed.append(
+                SeedHousehold(
+                    hh_id=f"seed_tip_{len(seed)}",
+                    weight=1.0,
+                    members=tuple(members),
+                    attributes=attributes,
+                )
             )
-        )
     return seed
 
 

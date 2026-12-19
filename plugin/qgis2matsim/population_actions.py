@@ -14,11 +14,13 @@ Dos acciones en el submenú «Datos» (patrón `eqasim_actions.py`):
 2. «Descargar alturas 3D-GloBFP…»: dado un bbox (validado ANTES de tocar la
    red), baja el índice de figshare con caché en disco (TTL 24 h), elige el
    tile con mayor solapamiento (`globfp_tile_for_bbox`, puro), baja el ZIP
-   con `urllib` en el worker y lo descomprime con `zipfile` en una
-   SUBCARPETA nueva (el ZIP se elimina tras extraer; `extractall` de la
-   stdlib neutraliza miembros con `../`). La cancelación del worker termina
-   en `_cancelled()` (nunca en un error crítico del log) y borra el ZIP
-   parcial. Devuelve la ruta del SHP para usarlo como fuente de alturas.
+   con `urllib` en el worker y lo descomprime con `zipfile` en una carpeta
+   TEMPORAL hermana que luego intercambia (swap con backup) por la definitiva
+   (el ZIP se elimina tras extraer; `ZipFile.extract` de la stdlib neutraliza
+   miembros con `../` y una cancelación descarta el temporal sin tocar el
+   tile previo). La cancelación del worker termina en `_cancelled()` (nunca
+   en un error crítico del log) y borra el ZIP parcial. Devuelve la ruta del
+   SHP para usarlo como fuente de alturas.
    El JOIN de alturas queda diferido (H2b, decisión D-2): la selección del
    campo de altura del tile ya funciona hoy vía height/floors field.
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import tempfile
 import zipfile
 
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem,
@@ -1255,6 +1258,8 @@ class GlobfpDownloadTask(QgsTask):
                 return self._cancelled(zip_path)
             self.setProgress(92)
             self.shp_paths = self._unzip(zip_path, extract_dir)
+            if not self.shp_paths:
+                return self._cancelled(zip_path)
             # el ZIP se elimina tras extraer: solo queda el SHP/DBF/SHX
             try:
                 os.remove(zip_path)
@@ -1267,14 +1272,14 @@ class GlobfpDownloadTask(QgsTask):
             self.error_msg = f"{type(exc).__name__}: {exc}"
             QgsMessageLog.logMessage(
                 f"Descarga 3D-GloBFP falló: {exc}", LOG_TAG, Qgis.Critical)
-            # limpieza de restos parciales del fallo
+            # limpieza de restos parciales del fallo: solo artefactos
+            # propios (ZIP); el staging y el rollback de extract_dir los
+            # gestiona `_unzip` sin destruir un tile preexistente.
             if zip_path and os.path.exists(zip_path):
                 try:
                     os.remove(zip_path)
                 except OSError:
                     pass
-            if extract_dir and os.path.isdir(extract_dir):
-                shutil.rmtree(extract_dir, ignore_errors=True)
             return False
 
     def _last_shp_path(self) -> str:
@@ -1325,25 +1330,95 @@ class GlobfpDownloadTask(QgsTask):
         return True
 
     def _unzip(self, zip_path, extract_dir):
-        """Extrae a SUBCARPETA nueva y devuelve los .shp de ELLA.
+        """Extrae a carpeta TEMPORAL y hace swap con backup a `extract_dir`.
 
-        `ZipFile.extractall` (stdlib) neutraliza rutas absolutas y
-        componentes ``..`` de los miembros; el glob se acota al directorio
-        de extracción, nunca al target.
+        Consulta `isCanceled()` por miembro, una vez terminada la extracción
+        y UNA vez más inmediatamente antes de iniciar el swap: una
+        cancelación hasta ese punto limpia el temporal (patrón
+        `_cancelled(extract_dir=...)`) y deja `extract_dir` intacto (devuelve
+        ``[]``; `run` lo traduce a `_cancelled()`). Los miembros se extraen
+        con `ZipFile.extract` (stdlib), que neutraliza rutas absolutas y
+        componentes ``..``; el temporal vive en el mismo directorio padre
+        para que el swap final sea un rename.
+
+        Rollback: si el destino existía se mueve a un backup; si el swap
+        falla se intenta restaurar el backup y, si el rename de restauración
+        falla, se copia el backup de vuelta y se CONSERVA el backup (nunca se
+        borra el único respaldo del tile anterior). El backup se elimina solo
+        si el swap se completó o la restauración fue exitosa.
+
+        Ventana residual: una cancelación posterior a que el swap se haya
+        completado se considera éxito (no hay transacción atómica de dos
+        renombres en el sistema de archivos); el tile nuevo queda en su
+        lugar.
         """
-        os.makedirs(extract_dir, exist_ok=True)
-        with zipfile.ZipFile(zip_path) as archive:
-            archive.extractall(extract_dir)
-        out = [
-            os.path.join(extract_dir, name)
-            for name in sorted(os.listdir(extract_dir))
-            if name.lower().endswith(".shp")
-        ]
-        if not out:
-            raise PopulationError(
-                "El ZIP del tile no contiene un .shp: revisá el contenido "
-                f"en '{extract_dir}'.")
-        return out
+        parent = os.path.dirname(os.path.abspath(extract_dir)) or "."
+        os.makedirs(parent, exist_ok=True)
+        staging = tempfile.mkdtemp(
+            prefix="." + os.path.basename(os.path.normpath(extract_dir)) + ".",
+            dir=parent)
+        try:
+            with zipfile.ZipFile(zip_path) as archive:
+                for member in archive.infolist():
+                    if self.isCanceled():
+                        self._cancelled(extract_dir=staging)
+                        return []
+                    archive.extract(member, staging)
+            if self.isCanceled():
+                self._cancelled(extract_dir=staging)
+                return []
+            out = [
+                os.path.join(staging, name)
+                for name in sorted(os.listdir(staging))
+                if name.lower().endswith(".shp")
+            ]
+            if not out:
+                raise PopulationError(
+                    "El ZIP del tile no contiene un .shp: revisá el contenido "
+                    f"en '{extract_dir}'.")
+            if self.isCanceled():  # ventana entre validación y swap
+                self._cancelled(extract_dir=staging)
+                return []
+            backup = None
+            swapped = False
+            try:
+                if os.path.exists(extract_dir):
+                    backup = staging + ".old"
+                    os.replace(extract_dir, backup)
+                try:
+                    os.replace(staging, extract_dir)
+                    swapped = True
+                except OSError:
+                    if backup is not None and os.path.exists(backup):
+                        try:
+                            os.replace(backup, extract_dir)
+                        except OSError:
+                            # Restauración por rename falló: copiar el tile
+                            # anterior de vuelta y conservar el backup.
+                            try:
+                                shutil.copytree(
+                                    backup, extract_dir, dirs_exist_ok=True)
+                            except OSError:
+                                pass
+                    raise
+            finally:
+                if swapped and backup is not None \
+                        and os.path.exists(backup):
+                    if os.path.isdir(backup):
+                        shutil.rmtree(backup, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(backup)
+                        except OSError:
+                            pass
+            return [
+                os.path.join(extract_dir, os.path.basename(path))
+                for path in out
+            ]
+        except Exception:
+            if os.path.isdir(staging):
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
 
 
 class GlobfpDialog(QDialog):

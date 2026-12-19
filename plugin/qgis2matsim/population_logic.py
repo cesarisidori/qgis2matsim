@@ -99,6 +99,7 @@ from matsimkit.building_localization import (
     classify_buildings,
 )
 from matsimkit.activity_assignment import (
+    ActivityAssignmentCancelled,
     PersonDraft,
     aggregate_attractor_weights_with_report,
     assign_destinations,
@@ -1413,7 +1414,8 @@ def _xform_rings_bulk(rings, backend, src, dst, bulk):
     return out
 
 
-def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
+def reproject_globfp_records(records, src_crs, dst_crs,
+                             should_cancel=None) -> list[GlobfpRecord]:
     """`GlobfpRecord`s NUEVOS con `polygon` llevada de src_crs a dst_crs.
 
     Puro (worker): cada vértice pasa por el backend de `matsimkit.crs`
@@ -1432,9 +1434,17 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     se transforman en UN lote; si no lo expone se cae al camino por vértice
     de `_xform_ring`. En ambos casos las geometrías de salida tienen el mismo
     orden y los mismos valores float.
+
+    ``should_cancel``: callable opcional (``() -> bool``) consultado al
+    inicio y cada 1000 registros; si devuelve True se levanta
+    `PopulationError(POPULATION_CANCELLED_MSG)` sin devolver resultados
+    parciales. Con ``None`` el comportamiento es idéntico al histórico y no
+    se consulta nada.
     """
     src = str(src_crs or "").strip()
     dst = str(dst_crs or "").strip()
+    if should_cancel is not None and should_cancel():
+        raise PopulationError(POPULATION_CANCELLED_MSG)
     if not records or src == dst:
         return list(records)
     sp = _shapely_or_raise()
@@ -1444,7 +1454,10 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
         bulk = getattr(backend, "transform_points", None)
         if not callable(bulk):
             bulk = None
-        for rec in records:
+        for index, rec in enumerate(records):
+            if (index and index % 1000 == 0 and should_cancel is not None
+                    and should_cancel()):
+                raise PopulationError(POPULATION_CANCELLED_MSG)
             poly = rec.polygon
             if poly is None or poly.is_empty:
                 out.append(rec)
@@ -1504,7 +1517,7 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     return out
 
 
-def prepare_globfp_records(inputs, notes):
+def prepare_globfp_records(inputs, notes, should_cancel=None):
     """Lee + reproyecta el tile de `inputs.globfp_shp` al CRS de los
     edificios. Devuelve los `GlobfpRecord` listos para `apply_heights`
     o ``None`` si no aplica.
@@ -1513,6 +1526,12 @@ def prepare_globfp_records(inputs, notes):
     omite en lugar de forzar joins en un CRS equivocado. (En la práctica el
     gate CRS-001 de `run_pipeline` ya rechaza el CRS geográfico; el chequeo
     queda para el helper puro y para `validate_population_inputs`.)
+
+    ``should_cancel`` se consulta antes de leer el shapefile y se pasa a
+    `reproject_globfp_records` (chequeo periódico durante la reproyección);
+    con ``None`` no cambia nada. La lectura del shapefile en sí
+    (`read_globfp_shapefile`) es monolítica y no interrumpible: no hay
+    chequeos dentro de ella.
     """
     notes = notes if notes is not None else []
     if not str(inputs.globfp_shp or "").strip():
@@ -1525,12 +1544,17 @@ def prepare_globfp_records(inputs, notes):
             "metros. Reprojectá el escenario a un CRS proyectado y "
             "regenerá los insumos con el tile.")
         return None
+    if should_cancel is not None and should_cancel():
+        raise PopulationError(POPULATION_CANCELLED_MSG)
     shp_path = resolve_globfp_shp(inputs.globfp_shp)
     read_notes: list[str] = []
+    # lectura monolítica (no interrumpible); el chequeo previo evita
+    # empezar la lectura si la tarea ya fue cancelada.
     records = read_globfp_shapefile(shp_path, height_field="height",
                                     notes=read_notes)
     notes.extend(read_notes)
-    return reproject_globfp_records(records, "EPSG:4326", crs)
+    return reproject_globfp_records(
+        records, "EPSG:4326", crs, should_cancel=should_cancel)
 
 
 def _coords_look_geographic(coords) -> bool:
@@ -1578,6 +1602,16 @@ def _crs_gate(inputs, radios, buildings):
 POPULATION_CANCELLED_MSG = "Generación de población cancelada."
 
 
+def _cancel_checker(task):
+    """Callable ``() -> bool`` para `should_cancel`, o ``None`` sin task."""
+    if task is None:
+        return None
+    is_cancelled = getattr(task, "isCanceled", None)
+    if not callable(is_cancelled):
+        return None
+    return lambda: bool(is_cancelled())
+
+
 def _check_cancelled(task) -> None:
     """Aborta el pipeline si el `QgsTask` fue cancelado (hito de etapa).
 
@@ -1585,10 +1619,8 @@ def _check_cancelled(task) -> None:
     (`write_population` es la última etapa). Headless (``task=None``) es
     no-op.
     """
-    if task is None:
-        return
-    is_cancelled = getattr(task, "isCanceled", None)
-    if callable(is_cancelled) and is_cancelled():
+    checker = _cancel_checker(task)
+    if checker is not None and checker():
         raise PopulationError(POPULATION_CANCELLED_MSG)
 
 
@@ -1616,6 +1648,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     if rng_seed is None:
         rng_seed = inputs.seed
     rng = random.Random(rng_seed) if rng_seed is not None else None
+    should_cancel = _cancel_checker(task)
 
     def progress(pct, text=""):
         if task is not None:
@@ -1628,6 +1661,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     buildings = _buildings_from_dicts(inputs.buildings)
     pois = _pois_from_dicts(inputs.pois) if inputs.pois else None
     _crs_gate(inputs, radios, buildings)
+    _check_cancelled(task)
 
     # H2b: alturas 3D-GloBFP ANTES de la aptitud (leer el tile +
     # reproyectarlo es puro: worker). Un footprint >500 m² cuya ÚNICA altura
@@ -1635,13 +1669,16 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     # solo si floors >= 3) y las reglas POI ven los pisos correctos:
     # apply_heights sobre TODOS los edificios, luego classify.
     globfp_notes: list[str] = []
-    records = prepare_globfp_records(inputs, globfp_notes)
+    _check_cancelled(task)
+    records = prepare_globfp_records(
+        inputs, globfp_notes, should_cancel=should_cancel)
     _check_cancelled(task)
     if records is not None:
         enriched, heights_report = apply_heights(
             buildings, records=records)
     else:
         enriched, heights_report = buildings, None
+    _check_cancelled(task)
 
     progress(5, "clasificando edificios")
     apt = classify_buildings(enriched, pois)
@@ -1654,6 +1691,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         f.name: getattr(result.report, f.name)
         for f in dc_fields(result.report)
     }
+    _check_cancelled(task)
 
     # ---- H4: composición -------------------------------------------------
     progress(25, "sintetizando hogares (IPU)")
@@ -1670,29 +1708,37 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     control_notes: list[str] = []
     zones = build_control_zones(radios, spec_resolved, notes=control_notes)
     ipu_report: list[str] = []
+    _check_cancelled(task)
     seed = degenerate_seed(zones, dims, rng=rng)
+    _check_cancelled(task)
     synthetic = synthesize_population(
         zones, seed, dims, rng=rng, report=ipu_report)
+    _check_cancelled(task)
     tmp_dir = tempfile.mkdtemp(prefix="qgis2matsim_pop_")
     try:
         hh_csv, p_csv = write_canonical_csvs(
             synthetic, [m for sh in synthetic for m in sh.members], tmp_dir)
         # ---- puente + ubicación de hogares --------------------------------
+        _check_cancelled(task)
         progress(40, "ubicando hogares en edificios")
         households: dict[str, list[PersonDraft]] = drafts_from_households(
             load_households_csv(hh_csv, p_csv))
     finally:
         # el CSV canónico es transitorio: leído (o fallido), se borra
         shutil.rmtree(tmp_dir, ignore_errors=True)
+    _check_cancelled(task)
     hh_by_zone: dict[str, list[str]] = {}
     persons_total = 0
     for sh in synthetic:
         hh_by_zone.setdefault(sh.zone_id, []).append(sh.hh_id)
         persons_total += len(sh.members)
+    _check_cancelled(task)
     places = allocate_households(result, hh_by_zone, rng=rng)
+    _check_cancelled(task)
 
     # ---- H3: actividades ---------------------------------------------------
     progress(60, "asignando destinos")
+    _check_cancelled(task)
     od = None
     warnings: list[str] = list(indec_notes) + list(control_notes)
     if str(inputs.od_csv or "").strip():
@@ -1706,9 +1752,11 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     attractor_report = None
     if inputs.attractor_features:
         zones_polygons = {r.zone_id: r.polygon for r in radios}
+        _check_cancelled(task)
         weights, attractor_notes, attractor_stats = (
             aggregate_attractor_weights_with_report(
                 inputs.attractor_features, zones_polygons))
+        _check_cancelled(task)
         # La capa de atractores PISA al campo por zona `attractor_field`
         # donde ambos existen; las zonas sin features conservan el fallback
         # (campo por zona o población del radio).
@@ -1718,16 +1766,24 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     else:
         attractors = base_attractors
     zone_points = representative_points(radios)
-    plans: list[PersonPlan] = assign_destinations(
-        places, households, od=od, attractors=attractors,
-        zone_points=zone_points, rng=rng, typicals=None)
+    _check_cancelled(task)
+    try:
+        plans: list[PersonPlan] = assign_destinations(
+            places, households, od=od, attractors=attractors,
+            zone_points=zone_points, rng=rng, typicals=None,
+            should_cancel=should_cancel)
+    except ActivityAssignmentCancelled as exc:
+        raise PopulationError(POPULATION_CANCELLED_MSG) from exc
+    _check_cancelled(task)
 
     # ---- H1: escritura -----------------------------------------------------
     progress(85, "escribiendo population.xml.gz")
+    _check_cancelled(task)
     out_dir = str(inputs.out_dir or "").strip()
     if not out_dir:
         raise PopulationError(
             "Falta la carpeta de salida del population.xml.gz.")
+    _check_cancelled(task)
     path = write_population(
         os.path.join(out_dir, "population.xml"), plans,
         crs=str(inputs.crs), compression="gz")

@@ -70,6 +70,7 @@ from .population_writer import Act, Leg, PersonPlan
 
 __all__ = [
     "ActivityAssignmentError",
+    "ActivityAssignmentCancelled",
     "PersonDraft",
     "load_od_matrix",
     "load_households_csv",
@@ -142,6 +143,10 @@ _TRUTHY = {"yes", "true", "1"}
 
 class ActivityAssignmentError(ValueError):
     """Error accionable de carga OD, CSV canónico o asignación."""
+
+
+class ActivityAssignmentCancelled(ActivityAssignmentError):
+    """`should_cancel` devolvió True durante `assign_destinations`."""
 
 
 # --------------------------------------------------------------------------- #
@@ -728,6 +733,7 @@ def assign_destinations(
     mode: str = "car",
     typicals: Mapping[str, str] | None = None,
     walk_threshold_m: float | None = None,
+    should_cancel=None,
 ) -> list[PersonPlan]:
     """Hogares ubicados + borradores de personas → `PersonPlan` listos para H1.
 
@@ -779,6 +785,13 @@ def assign_destinations(
       unidades del CRS proyectado de `zone_points`/placements: CRS-001 exige
       metros; un CRS proyectado no métrico (p. ej. pies) distorsiona la regla
       walk.
+    - ``should_cancel``: callable opcional (``() -> bool``) consultado por
+      hogar antes de procesarlo; si devuelve True se levanta
+      `ActivityAssignmentCancelled` sin emitir planes parciales. Con
+      ``None`` (default) el comportamiento es idéntico al histórico. El
+      chequeo no consume RNG ni cambia el orden de cómputo: con un callable
+      que siempre devuelve False, planes y estado del RNG son idénticos a
+      pasar ``None``.
     """
     if zone_points is None:
         raise ActivityAssignmentError(
@@ -822,6 +835,9 @@ def assign_destinations(
         attractors=attractors, zone_points=zone_points, zone_list=zone_list)
     out: list[PersonPlan] = []
     for hid in sorted(places):
+        if should_cancel is not None and should_cancel():
+            raise ActivityAssignmentCancelled(
+                "asignación de destinos cancelada")
         px, py, origin = places[hid]
         for person in households[hid]:
             if person.age is not None and person.age < 0:

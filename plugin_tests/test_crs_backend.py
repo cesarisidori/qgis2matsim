@@ -8,6 +8,7 @@ del backend en ``matsimkit.crs`` (el warm-up deja de importar pyproj).
 """
 
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ import pytest
 pytest.importorskip("osgeo.osr", reason="requiere osgeo/osr (QGIS)")
 
 from matsimkit import crs as crs_mod  # noqa: E402
+from qgis2matsim import crs_backend  # noqa: E402
 from qgis2matsim.crs_backend import (  # noqa: E402
     OsrCrsBackend,
     register_qgis_crs_backend,
@@ -143,6 +145,64 @@ def test_crs_invalido_es_un_error_claro(backend):
         backend.to_wkt("ESPG:32720")
     with pytest.raises(ValueError):
         backend.transform(0.0, 0.0, "ESPG:32720", "EPSG:4326")
+
+
+def test_lock_de_osr_backend_es_el_mismo_objeto_que_osr_lock():
+    """OsrCrsBackend.lock y transform* comparten el MISMO lock del proceso."""
+    assert OsrCrsBackend.lock is crs_backend._OSR_LOCK
+    assert OsrCrsBackend().lock is crs_backend._OSR_LOCK
+
+
+def test_concurrencia_transform_points_y_is_geographic_crs(backend):
+    """Dos hilos (transform_points + is_geographic_crs) usan un único lock.
+
+    `is_geographic_crs` con un WKT (no atajo por EPSG) consulta osr a través
+    de `_host_osr()`; el backend registrado debe exponer el mismo lock que
+    serializa las transformaciones, sin errores bajo concurrencia.
+    """
+    from matsimkit import osm_import
+
+    crs_mod.set_backend(backend)
+    osr, lock = osm_import._host_osr()
+    assert osr is not None
+    assert lock is crs_backend._OSR_LOCK
+    wkt = backend.to_wkt("EPSG:32720")
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker_transform():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(30):
+                out = backend.transform_points(
+                    "EPSG:32720", "EPSG:4326", [ROSARIO_UTM] * 4)
+                assert len(out) == 4
+                lon, lat = out[0]
+                assert lon == pytest.approx(
+                    ROSARIO_WGS84[0], abs=TOLERANCE)
+                assert lat == pytest.approx(
+                    ROSARIO_WGS84[1], abs=TOLERANCE)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def worker_geo():
+        try:
+            barrier.wait(timeout=5)
+            for _ in range(30):
+                assert osm_import.is_geographic_crs(wkt) is False
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker_transform),
+        threading.Thread(target=worker_geo),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
 
 
 def test_register_instala_osr_en_matsimkit():

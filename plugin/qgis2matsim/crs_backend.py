@@ -52,8 +52,10 @@ class OsrCrsBackend:
     #: Lock que serializa TODAS las llamadas osr del proceso: el backend
     #: (transform/to_wkt/epsg_of) y las ayudas osr del núcleo
     #: (``osm_import._host_osr``) comparten ESTE lock — osr no es thread-safe
-    #: y las llamadas cruzan hilos (GUI ↔ QgsTask).
-    lock = threading.Lock()
+    #: y las llamadas cruzan hilos (GUI ↔ QgsTask). Es EXACTAMENTE el mismo
+    #: objeto que ``_OSR_LOCK`` (no una copia): así las transformaciones del
+    #: backend y las consultas osr del núcleo se excluyen mutuamente.
+    lock = _OSR_LOCK
 
     def __init__(self) -> None:
         # Import perezoso: sin osgeo (CLI, tests puros) la clase no debe

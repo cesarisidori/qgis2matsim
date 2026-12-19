@@ -1015,6 +1015,147 @@ def test_globfp_download_task_cancellation(qgis_app, tmp_path, monkeypatch):
     assert task.error_msg == "Descarga cancelada."
     assert not os.path.exists(os.path.join(str(tmp_path), "globfp_373.zip"))
 
+def _small_zip(path, names=("a.shp", "b.shp", "c.shp")):
+    import zipfile as zf
+
+    with zf.ZipFile(path, "w") as archive:
+        for name in names:
+            archive.writestr(name, name.encode("utf-8"))
+    return str(path)
+
+
+def test_globfp_unzip_cancelado_a_mitad_limpia_temporal_y_conserva_destino(
+        qgis_app, tmp_path):
+    zip_path = _small_zip(tmp_path / "tile.zip")
+    target = tmp_path / "tile_373"
+    target.mkdir()
+    (target / "previo.shp").write_bytes(b"previo")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    calls = {"n": 0}
+
+    def is_canceled():
+        calls["n"] += 1
+        return calls["n"] >= 2  # cancela en el segundo miembro
+
+    task.isCanceled = is_canceled
+    assert task._unzip(zip_path, str(target)) == []
+    assert task.error_msg == "Descarga cancelada."
+    assert (target / "previo.shp").read_bytes() == b"previo"
+    assert not any(p.name.startswith(".tile_373.")
+                   for p in tmp_path.iterdir())
+
+
+def test_globfp_unzip_swap_reemplaza_carpeta_destino(qgis_app, tmp_path):
+    zip_path = _small_zip(tmp_path / "tile.zip", ("nuevo.shp", "nuevo.dbf"))
+    target = tmp_path / "tile_373"
+    target.mkdir()
+    (target / "viejo.shp").write_bytes(b"viejo")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    result = task._unzip(zip_path, str(target))
+    assert [os.path.basename(p) for p in result] == ["nuevo.shp"]
+    assert all(os.path.dirname(p) == str(target) for p in result)
+    assert (target / "nuevo.shp").read_bytes() == b"nuevo.shp"
+    assert (target / "nuevo.dbf").read_bytes() == b"nuevo.dbf"
+    assert not (target / "viejo.shp").exists()
+    assert not any(p.name.startswith(".tile_373.")
+                   for p in tmp_path.iterdir())
+
+
+def test_globfp_run_fallo_unzip_conserva_tile_preexistente(
+        qgis_app, tmp_path, monkeypatch):
+    """Un fallo de `_unzip` no borra el `tile_<id>` que ya existía."""
+    import io
+    import urllib.request
+    import zipfile as zf
+
+    listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+                "download_url": "https://ndownloader.figshare.com/files/59226989",
+                "size": 1}]
+    monkeypatch.setattr(pl, "fetch_globfp_index",
+                        lambda ids=None, timeout=60.0: listing)
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("solo.dbf", b"dbf")  # sin .shp ⇒ _unzip falla
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda request, timeout=60: _FakeResponse(buffer.getvalue(), []))
+
+    target = tmp_path / "tile_373"
+    target.mkdir()
+    (target / "viejo.shp").write_bytes(b"viejo")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path),
+        cache_dir=str(tmp_path / "cache"))
+    ok = task.run()
+    assert not ok
+    assert "no contiene un .shp" in task.error_msg
+    assert (target / "viejo.shp").read_bytes() == b"viejo"
+    assert not (tmp_path / "globfp_373.zip").exists()
+    assert not any(p.name.startswith(".tile_373.")
+                   for p in tmp_path.iterdir())
+
+
+def test_globfp_unzip_fallo_restauracion_conserva_backup(
+        qgis_app, tmp_path, monkeypatch):
+    """Si el rename de restauración falla, el backup del tile sobrevive."""
+    zip_path = _small_zip(tmp_path / "tile.zip", ("nuevo.shp",))
+    target = tmp_path / "tile_373"
+    target.mkdir()
+    (target / "viejo.shp").write_bytes(b"viejo")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    real_replace = os.replace
+    target_abs = os.path.abspath(str(target))
+
+    def flaky_replace(src, dst):
+        if os.path.abspath(str(dst)) == target_abs:
+            raise OSError("replace simulado (swap/restauración)")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(pa.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="replace simulado"):
+        task._unzip(zip_path, str(target))
+    # restauración por copia: destino con el tile anterior y backup intacto
+    assert (target / "viejo.shp").read_bytes() == b"viejo"
+    backups = [
+        p for p in tmp_path.iterdir()
+        if p.name.startswith(".tile_373.") and p.name.endswith(".old")
+    ]
+    assert len(backups) == 1
+    assert (backups[0] / "viejo.shp").read_bytes() == b"viejo"
+    # staging temporal eliminado
+    assert not any(
+        p.name.startswith(".tile_373.") and not p.name.endswith(".old")
+        for p in tmp_path.iterdir())
+
+
+def test_globfp_unzip_cancelado_antes_del_swap_no_lo_comitea(
+        qgis_app, tmp_path):
+    """Cancelación en la ventana post-extracción/pre-swap: sin swap."""
+    zip_path = _small_zip(tmp_path / "tile.zip", ("nuevo.shp",))
+    target = tmp_path / "tile_373"
+    target.mkdir()
+    (target / "viejo.shp").write_bytes(b"viejo")
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    calls = {"n": 0}
+
+    def is_canceled():
+        calls["n"] += 1
+        # 1) miembro, 2) post-extracción, 3) pre-swap
+        return calls["n"] >= 3
+
+    task.isCanceled = is_canceled
+    assert task._unzip(zip_path, str(target)) == []
+    assert task.error_msg == "Descarga cancelada."
+    assert (target / "viejo.shp").read_bytes() == b"viejo"
+    assert not (target / "nuevo.shp").exists()
+    assert not any(p.name.startswith(".tile_373.")
+                   for p in tmp_path.iterdir())
+
+
 def test_globfp_download_persists_last_shp_as_dialog_default(
         qgis_app, tmp_path, monkeypatch):
     """El .shp concreto descargado (`last_shp`) es el default del diálogo.

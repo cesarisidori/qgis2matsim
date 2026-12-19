@@ -330,6 +330,11 @@ def write_population(path: str, persons: Iterable[PersonPlan], *,
     MATSim); `version` solo acepta esquemas de población; `compression`
     ('gz'/'bz2'/'zst') agrega el sufijo si falta. Devuelve la ruta escrita
     (crea el directorio padre si no existe).
+
+    Permisos: no se altera la máscara de permisos global del proceso (estado
+    compartido no seguro con hilos). El temporal de `tempfile.mkstemp`
+    conserva su modo restrictivo (0600 en POSIX) y `os.replace` lo mantiene
+    en el destino.
     """
     _validate_version(version)
     out_path = _resolve_path(path, compression)
@@ -340,11 +345,6 @@ def write_population(path: str, persons: Iterable[PersonPlan], *,
     final_suffix = f".{suffix}" if suffix else ".xml"
     fd, tmp_path = tempfile.mkstemp(prefix=".mk_popw_", suffix=final_suffix,
                                     dir=out_dir)
-    # Umask del proceso: mkstemp crea 0600 y os.replace lo conserva; el
-    # resultado debe respetar el umask como cualquier escritura normal.
-    umask = os.umask(0)
-    os.umask(umask)
-    os.chmod(tmp_path, 0o666 & ~umask)
     try:
         os.close(fd)
         with _writer_context(tmp_path) as fh:

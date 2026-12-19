@@ -30,9 +30,9 @@ overturemaps) para atractores y UNO de los siguientes para edificios:
   - `duckdb` 0.10+ con `httpfs`/`spatial` (se instalan con INSTALL/LOAD en la
     primera corrida) — la vía del prototipo.
 CRS: las salidas van en EPSG:4326; el plugin las reproyecta al CRS del
-proyecto (para Rosario: EPSG:22194 / CGCS?? no — usar UTM 20S EPSG:32720) al
-extraer. El campo de población se toma de la tabla del censo 2022 por radio;
-si el shapefile trae múltiples tablas de variables, se cruza por LINK.
+proyecto (para Rosario: UTM 20S EPSG:32720) al extraer. El campo de población
+se toma de la tabla del censo 2022 por radio; si el shapefile trae múltiples
+tablas de variables, se cruza por LINK.
 """
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ import argparse
 import json
 import math
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -55,10 +56,77 @@ DEPARTAMENTO_DEFAULT = "082054"
 BBOX_DEFAULT = (-60.88, -33.14, -60.60, -32.85)
 
 OVERTURE_RELEASE = "2026-12-16.0"
-OVERTURE_S3 = (
-    f"s3://overturemaps-us-west-2/release/{OVERTURE_RELEASE}"
-    "/theme=buildings/type=building/*.parquet"
-)
+
+
+def overture_s3(release: str | None = None) -> str:
+    """URI S3 de edificios para un release de Overture (default: actual)."""
+    text = str(OVERTURE_RELEASE if release is None else release).strip()
+    if not text:
+        raise ValueError("release de Overture vacío")
+    return (
+        f"s3://overturemaps-us-west-2/release/{text}"
+        "/theme=buildings/type=building/*.parquet"
+    )
+
+
+OVERTURE_S3 = overture_s3()
+
+
+def sql_literal(value: object) -> str:
+    """Literal SQL entre comillas simples, con ``'`` duplicada (escape)."""
+    text = "" if value is None else str(value)
+    return "'" + text.replace("'", "''") + "'"
+
+
+def validate_dept(dept: str) -> str:
+    """Código INDEC de departamento: solo dígitos (vacío permitido)."""
+    text = "" if dept is None else str(dept)
+    if not re.fullmatch(r"[0-9]*", text):
+        raise ValueError(
+            f"--dept inválido ({dept!r}): debe contener solo dígitos "
+            "(código INDEC del departamento)."
+        )
+    return text
+
+
+def validate_bbox(bbox) -> tuple[float, float, float, float]:
+    """BBox WGS 84: 4 floats finitos, rangos geográficos y min < max."""
+    try:
+        values = tuple(float(v) for v in bbox)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"bbox inválido ({bbox!r}): se esperaban 4 números "
+            "(xmin, ymin, xmax, ymax)."
+        ) from exc
+    if len(values) != 4:
+        raise ValueError(
+            f"bbox inválido ({bbox!r}): se esperaban 4 números "
+            "(xmin, ymin, xmax, ymax)."
+        )
+    xmin, ymin, xmax, ymax = values
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("bbox inválido: todos los valores deben ser finitos.")
+    if not (-180.0 <= xmin <= 180.0 and -180.0 <= xmax <= 180.0
+            and -90.0 <= ymin <= 90.0 and -90.0 <= ymax <= 90.0):
+        raise ValueError(
+            "bbox inválido: fuera de rango WGS 84 "
+            "(x en [-180, 180], y en [-90, 90])."
+        )
+    if not (xmin < xmax and ymin < ymax):
+        raise ValueError(
+            "bbox inválido: se requiere xmin < xmax e ymin < ymax.")
+    return xmin, ymin, xmax, ymax
+
+
+def parse_bbox(text: str) -> tuple[float, float, float, float]:
+    """Parsea ``--bbox`` («xmin,ymin,xmax,ymax») y lo valida."""
+    parts = str(text).split(",")
+    if len(parts) != 4:
+        raise ValueError(
+            f"bbox inválido ({text!r}): se esperaban 4 números separados "
+            "por comas (xmin,ymin,xmax,ymax)."
+        )
+    return validate_bbox(parts)
 
 #: URLs de INDEC (bypersonal): shapefiles Censo 2022, radios por provincia.
 #: El zip provincial trae la capa de radios (ej. pxprovincias/radios…).
@@ -172,17 +240,19 @@ def clip_departamento(shp: pathlib.Path, out: pathlib.Path, dept: str) -> pathli
     en QGIS a mano (se avisa).
     """
     dest = out / "radios_rosario.geojson"
+    dept_like = sql_literal(f"{dept}%")
+    where = f"LINK LIKE {dept_like}" if dept else ""
     if shutil.which("ogr2ogr"):
         run([
             "ogr2ogr", "-f", "GeoJSON", str(dest), str(shp),
-            "-where", f"LINK LIKE '{dept}%'" if dept else "",
+            "-where", where,
         ])
     elif shutil.which("duckdb"):
         run([
             "duckdb", "-c",
             (f"INSTALL spatial; LOAD spatial;"
-             f"COPY (SELECT * FROM ST_Read('{shp}') "
-             f"WHERE LINK LIKE '{dept}%') TO '{dest}' "
+             f"COPY (SELECT * FROM ST_Read({sql_literal(str(shp))}) "
+             f"WHERE LINK LIKE {dept_like}) TO {sql_literal(str(dest))} "
              "(FORMAT GDAL, DRIVER 'GeoJSON');"),
         ])
     else:
@@ -193,8 +263,11 @@ def clip_departamento(shp: pathlib.Path, out: pathlib.Path, dept: str) -> pathli
     return dest
 
 
-def download_overture(out: pathlib.Path, bbox: tuple[float, float, float, float]) -> pathlib.Path:
+def download_overture(out: pathlib.Path,
+                      bbox: tuple[float, float, float, float],
+                      release: str | None = None) -> pathlib.Path:
     """Edificios Overture por bbox → GeoJSON (o parquet que luego se exporta)."""
+    bbox = validate_bbox(bbox)
     dest = out / "edificios_rosario.geojson"
     bb = ",".join(f"{v}" for v in bbox)
     if shutil.which("overturemaps"):
@@ -202,14 +275,15 @@ def download_overture(out: pathlib.Path, bbox: tuple[float, float, float, float]
              "-t", "building", "-o", str(dest)])
         return dest
     if shutil.which("duckdb"):
+        s3 = sql_literal(overture_s3(release))
         sql = (
             "INSTALL httpfs; INSTALL spatial; LOAD httpfs; LOAD spatial; "
-            f"COPY (SELECT id, height, num_floors, geometry FROM read_parquet('{OVERTURE_S3}', "
+            f"COPY (SELECT id, height, num_floors, geometry FROM read_parquet({s3}, "
             "filename=true, hive_partitioning=true) "
-            f"WHERE bbox.xmin >= {bbox[0]} AND bbox.ymin >= {bbox[1]} "
-            f"AND bbox.xmax <= {bbox[2]} AND bbox.ymax <= {bbox[3]} "
+            f"WHERE bbox.xmin >= {bbox[0]!r} AND bbox.ymin >= {bbox[1]!r} "
+            f"AND bbox.xmax <= {bbox[2]!r} AND bbox.ymax <= {bbox[3]!r} "
             "AND geometry IS NOT NULL) "
-            f"TO '{dest}' (FORMAT GDAL, DRIVER 'GeoJSON');"
+            f"TO {sql_literal(str(dest))} (FORMAT GDAL, DRIVER 'GeoJSON');"
         )
         run(["duckdb", "-c", sql])
         return dest
@@ -315,6 +389,7 @@ def download_attractors(out: pathlib.Path,
     taxonomy.hierarchy / basic_category) y deja por Feature solo `category`
     y, si la fuente la trae válida, `capacity`. Cuenta e imprime descartados.
     """
+    bbox = validate_bbox(bbox)
     if not shutil.which("overturemaps"):
         sys.exit("Instalá el CLI: pip install overturemaps (o duckdb con httpfs).")
     dest = out / "atractores_rosario.geojson"
@@ -369,38 +444,44 @@ def download_attractors(out: pathlib.Path,
     return dest
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True, help="carpeta de salida")
-    ap.add_argument("--bbox", default=None,
-                    help="xmin,ymin,xmax,ymax (default: Rosario)")
+    ap.add_argument("--bbox", default=None, type=parse_bbox,
+                    help="xmin,ymin,xmax,ymax en WGS 84 (default: Rosario)")
     ap.add_argument("--prov", default=PROVINCIA_DEFAULT)
     ap.add_argument("--dept", default=DEPARTAMENTO_DEFAULT,
+                    type=validate_dept,
                     help="código INDEC del departamento (LINK prefix)")
+    ap.add_argument("--overture-release", default=OVERTURE_RELEASE,
+                    help="release de Overture Maps (default: %(default)s)")
     ap.add_argument("--skip-indec", action="store_true")
     ap.add_argument("--skip-overture", action="store_true")
     ap.add_argument("--skip-attractors", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    bbox = BBOX_DEFAULT
-    if args.bbox:
-        bbox = tuple(float(v) for v in args.bbox.split(","))  # type: ignore
+    bbox = args.bbox if args.bbox is not None else BBOX_DEFAULT
 
     if not args.skip_indec:
         shp = download_radios(out, args.prov, args.dept)
         dest = clip_departamento(shp, out, args.dept)
         print("✓ radios:", dest)
     if not args.skip_overture:
-        dest = download_overture(out, bbox)  # type: ignore
+        dest = download_overture(
+            out, bbox, release=args.overture_release)
         print("✓ edificios:", dest)
     if not args.skip_attractors:
-        dest = download_attractors(out, bbox)  # type: ignore
+        dest = download_attractors(out, bbox)
         print("✓ atractores:", dest)
 
     print("\nPasos siguientes en QGIS:")
-    print("  1. Cargar los dos GeoJSON; fijar el CRS del proyecto a EPSG:32720.")
+    print("  1. Cargar los tres GeoJSON; fijar el CRS del proyecto a EPSG:32720.")
     print("  2. «Generar población…»: radios + edificios + CRS confirmado.")
     print("  3. Opcional: «Descargar alturas 3D-GloBFP» y apuntar el campo")
     print("     de alturas al .shp del tile (join por solape, CC BY 4.0).")

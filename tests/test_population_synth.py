@@ -219,15 +219,23 @@ def test_degenerate_seed_without_microdata():
     dims = _tip_dims()
     seed = degenerate_seed([_tip_zone()], dims)
     # solo combinaciones con marginal > 0 (hh_size 3 no tiene datos en la zona)
-    assert len(seed) == 2
+    assert all(s.attributes["hh_size"] in {"1", "2"} for s in seed)
     assert all(s.weight == 1.0 for s in seed)
     sizes = {s.attributes["hh_size"]: len(s.members) for s in seed}
     assert sizes == {"1": 1, "2": 2}
-    # categorías de personas repartidas miembro a miembro (con desfase de
-    # dimensión/hogar: no se pinea el orden exacto)
-    hh2 = next(s for s in seed if s.attributes["hh_size"] == "2")
-    assert sorted(m.attributes["age"] for m in hh2.members) == [
-        "adult", "young"]
+    # hogar de 1 miembro: un hogar por cada categoría de la dimensión persona
+    size1_ages = {s.members[0].attributes["age"] for s in seed
+                  if s.attributes["hh_size"] == "1"}
+    assert size1_ages == {"young", "adult"}
+    # hogares >= 2: perfiles homogéneos (todo young / todo adult) y mixto
+    size2_profiles = {
+        tuple(m.attributes["age"] for m in s.members)
+        for s in seed if s.attributes["hh_size"] == "2"
+    }
+    assert ("young", "young") in size2_profiles
+    assert ("adult", "adult") in size2_profiles
+    assert any(set(profile) == {"young", "adult"}
+               for profile in size2_profiles)
     # la semilla re-clasifica con los mismos matches (roundtrip del spec)
     inc = [
         any(d.matches(m.attributes.get(d.name)) for m in s.members)
@@ -271,25 +279,27 @@ def _binary_person_zone():
 
 
 def test_degenerate_seed_breaks_person_dim_correlation_rng_none():
-    """Dos dims binarias: rng=None NO debe espejarlas (j%n en ambas)."""
+    """Dos dims binarias: perfiles + desfase evitan correlación perfecta."""
     dims = _binary_person_dims()
     zone = _binary_person_zone()
     seed = degenerate_seed([zone], dims)
-    combos = {
+    pairs = [
         (m.attributes["employed"], m.attributes["is_student"])
         for hh in seed for m in hh.members
-    }
+    ]
+    combos = set(pairs)
     assert combos == {
         ("yes", "yes"), ("yes", "no"),
         ("no", "yes"), ("no", "no"),
     }
-    employed_counts = Counter(
-        m.attributes["employed"] for hh in seed for m in hh.members)
-    student_counts = Counter(
-        m.attributes["is_student"] for hh in seed for m in hh.members)
+    # para cada valor de employed aparecen ambos valores de is_student:
+    # las dimensiones no están perfectamente correlacionadas
+    for employed in ("yes", "no"):
+        assert {student for emp, student in pairs if emp == employed} == {
+            "yes", "no"}
+    employed_counts = Counter(emp for emp, _ in pairs)
+    student_counts = Counter(student for _, student in pairs)
     assert employed_counts != student_counts
-    assert employed_counts == {"yes": 4, "no": 2}
-    assert student_counts == {"yes": 2, "no": 4}
     # determinista con rng=None
     seed2 = degenerate_seed([zone], dims)
     assert [
@@ -341,7 +351,9 @@ def test_degenerate_seed_filters_categories_without_data():
     seed = degenerate_seed([zone], dims)
     # hh_size 3 sin datos en ninguna zona → no genera hogar tipológico
     assert all(s.attributes["hh_size"] != "3" for s in seed)
-    assert len(seed) == 2
+    assert {s.attributes["hh_size"] for s in seed} == {"1", "2"}
+    # perfiles: size 1 (2 categorías) + size 2 (2 homogéneos + 1 mixto)
+    assert len(seed) == 2 + 3
 
 
 # --------------------------------------------------------------------------- validación
@@ -529,12 +541,7 @@ def test_nonconvergence_reported_as_ps_w012():
     assert len(weights["hard"]) == 5  # best effort igual devuelve pesos
 
 
-def test_rake_stationary_rank_deficient_best_effort_no_nan():
-    """Zona real 820843322: sistema de rango deficiente (seed alternada).
-
-    Antes: la búsqueda lineal aceptaba pasos con igualdad (`f_new <= base`)
-    y λ divergía; el fallback IPF producía inf*0=nan y `integerize` reventaba.
-    """
+def _real_zone_820843322():
     def ident(categories):
         allowed = set(categories)
 
@@ -562,17 +569,149 @@ def test_rake_stationary_rank_deficient_best_effort_no_nan():
             "is_student": {"yes": 133, "no": 69},
         },
     )
+    return dims, zone
+
+
+def _incidence_residual_abs(seed, weights, zone, dims):
+    """Residual absoluto máximo (en hogares) de los marginales del IPU."""
+    def in_category(hh, dim, cat):
+        if dim.table == "households":
+            return dim.matches(hh.attributes.get(dim.name)) == cat
+        return any(dim.matches(m.attributes.get(dim.name)) == cat
+                   for m in hh.members)
+
+    worst = 0.0
+    for dim in dims:
+        for cat in dim.categories:
+            target = zone.marginals.get(dim.name, {}).get(cat, 0)
+            achieved = sum(
+                weight for hh, weight in zip(seed, weights)
+                if in_category(hh, dim, cat)
+            )
+            worst = max(worst, abs(achieved - target))
+    return worst
+
+
+def test_zona_real_820843322_converge_sin_residual_forzado():
+    """Zona real: perfiles homogéneos/mixtos hacen alcanzables los marginales.
+
+    Antes cada hogar size >= 2 aportaba a las 4 celdas binarias (mínimo
+    forzado ≈ count(size >= 2) - marginal). Ahora el IPU converge de verdad.
+    """
+    dims, zone = _real_zone_820843322()
     seed = degenerate_seed([zone], dims)
-    assert len(seed) == 6
-    weights, report = fit_ipu_report(seed, [zone], dims)
+    # hay perfiles por tamaño (49 hogares tipológicos: 1×4 + 5×9)
+    assert len(seed) == 4 + 5 * 9 == 49
+    weights, report = fit_ipu_report(
+        seed, [zone], dims, max_iter=200, tol=1e-6)
     zone_weights = weights["820843322"]
-    assert len(zone_weights) == 6
+    assert len(zone_weights) == len(seed)
     assert all(math.isfinite(w) and w >= 0.0 for w in zone_weights)
-    assert any("PS-W012" in r and "no convergió" in r and "residual" in r
-               for r in report)
+    assert not any("PS-W012" in r for r in report)
+    # residual numérico real: umbral holgado pero muy lejos del mínimo forzado
+    residual = _incidence_residual_abs(seed, zone_weights, zone, dims)
+    assert residual < 0.5, f"residual de incidencia demasiado alto: {residual}"
     # integerize/synthesize_zone no revienta (sin nan hacia integerize)
     out = synthesize_zone(zone, seed, dims)
     assert len(out) == 202
+
+
+def test_zona_real_820843322_produccion_sin_ps_w012():
+    """Camino de producción: `synthesize_zone` (30, 1e-4) sin PS-W012.
+
+    Mismos defaults que `synthesize_zone`; el residual absoluto medido en
+    este fixture ronda 0.009 hogares, así que el umbral 0.05 es realista y
+    deja margen sin aceptar el mínimo forzado anterior.
+    """
+    dims, zone = _real_zone_820843322()
+    seed = degenerate_seed([zone], dims)
+    weights, report = fit_ipu_report(seed, [zone], dims)
+    assert not any("PS-W012" in r for r in report)
+    residual = _incidence_residual_abs(
+        seed, weights["820843322"], zone, dims)
+    assert residual < 0.05, f"residual de producción alto: {residual}"
+    synth_report: list[str] = []
+    out = synthesize_zone(zone, seed, dims, report=synth_report)
+    assert not any("PS-W012" in r for r in synth_report)
+    assert len(out) == 202
+
+
+def test_zona_real_820843322_integerize_conserva_total():
+    dims, zone = _real_zone_820843322()
+    seed = degenerate_seed([zone], dims)
+    weights = fit_ipu(seed, [zone], dims, max_iter=200, tol=1e-6)
+    counts = integerize(weights["820843322"], zone.total_households)
+    assert len(counts) == len(seed)
+    assert sum(counts) == zone.total_households == 202
+    out = synthesize_zone(zone, seed, dims)
+    assert len(out) == zone.total_households
+    assert len({h.hh_id for h in out}) == zone.total_households
+
+
+def test_degenerate_seed_zona_real_determinista():
+    dims, zone = _real_zone_820843322()
+
+    def dump(seed):
+        return [
+            (hh.hh_id, hh.attributes,
+             [m.attributes for m in hh.members])
+            for hh in seed
+        ]
+
+    assert dump(degenerate_seed([zone], dims)) == dump(
+        degenerate_seed([zone], dims))
+    assert dump(degenerate_seed([zone], dims, rng=random.Random(5))) == dump(
+        degenerate_seed([zone], dims, rng=random.Random(5)))
+
+
+def test_degenerate_seed_cap_incluye_perfiles_de_personas():
+    def ident(value):
+        return value
+
+    dims = [
+        DimensionSpec(
+            "hh_size", "households",
+            ("1", "2", "3", "4", "5", "6"),
+            lambda v: v if v in {"1", "2", "3", "4", "5", "6"} else None),
+        *[
+            DimensionSpec(f"p{i}", "persons",
+                          ("a", "b", "c", "d", "e"), ident)
+            for i in range(5)
+        ],
+    ]
+    zone = ControlZone(
+        zone_id="T",
+        total_households=6,
+        marginals={"hh_size": {str(s): 1 for s in range(1, 7)}},
+    )
+    with pytest.raises(ValueError, match="MAX_SEED_COMBOS"):
+        degenerate_seed([zone], dims)
+
+
+def test_degenerate_seed_muchas_dims_bajo_cap_no_explota():
+    def ident(value):
+        return value
+
+    dims = [
+        DimensionSpec(
+            "hh_size", "households",
+            ("1", "2", "3", "4", "5", "6"),
+            lambda v: v if v in {"1", "2", "3", "4", "5", "6"} else None),
+        *[
+            DimensionSpec(f"p{i}", "persons",
+                          ("a", "b", "c", "d", "e"), ident)
+            for i in range(3)
+        ],
+    ]
+    zone = ControlZone(
+        zone_id="T",
+        total_households=6,
+        marginals={"hh_size": {str(s): 1 for s in range(1, 7)}},
+    )
+    seed = degenerate_seed([zone], dims)
+    # 1 cat de hogar size 1: 5³; 5 tamaños >=2: 6³ cada uno
+    assert len(seed) == 5 ** 3 + 5 * 6 ** 3
+    assert len(seed) <= MAX_SEED_COMBOS
 
 
 def test_negative_seed_weight_rejected_by_synthesize():

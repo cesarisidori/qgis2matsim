@@ -16,6 +16,7 @@ from matsimkit import Scenario
 from matsimkit.activity_assignment import (SCHOOL_AGE_MIN, DEFAULT_D0,
                                            DEFAULT_TYPICALS,
                                            ActivityAssignmentError,
+                                           ActivityAssignmentCancelled,
                                            DEFAULT_CATEGORY_WEIGHTS,
                                            PersonDraft,
                                            aggregate_attractor_weights,
@@ -534,6 +535,45 @@ def test_rng_seeded_reproducible_end_to_end():
     a = assign_destinations(places, households, rng=random.Random(5), **kw)
     b = assign_destinations(places, households, rng=random.Random(5), **kw)
     assert [(p.pid, p.plan) for p in a] == [(p.pid, p.plan) for p in b]
+
+
+def test_should_cancel_false_es_identico_a_none_y_no_consume_rng():
+    places = [_place(f"h{i}", zone=["R01", "R02", "R03"][i % 3])
+              for i in range(6)]
+    households = {
+        f"h{i}": [PersonDraft(pid=f"h{i}-a", age=40,
+                              employed=(i % 2 == 0)),
+                  PersonDraft(pid=f"h{i}-b", age=12, is_student=True)]
+        for i in range(6)}
+    kw = dict(zone_points=ZONES, attractors=None)
+    rng_none = random.Random(17)
+    rng_false = random.Random(17)
+    a = assign_destinations(places, households, rng=rng_none, **kw)
+    b = assign_destinations(
+        places, households, rng=rng_false,
+        should_cancel=lambda: False, **kw)
+    assert [(p.pid, p.attributes, p.plan) for p in a] == [
+        (p.pid, p.attributes, p.plan) for p in b]
+    assert rng_none.getstate() == rng_false.getstate()
+
+
+def test_should_cancel_true_a_mitad_aborta_sin_planes_parciales():
+    places = [_place(f"h{i}", zone=["R01", "R02", "R03"][i % 3])
+              for i in range(6)]
+    households = {
+        f"h{i}": [PersonDraft(pid=f"h{i}-a", age=40, employed=True)]
+        for i in range(6)}
+    calls = {"n": 0}
+
+    def should_cancel():
+        calls["n"] += 1
+        return calls["n"] > 2
+
+    with pytest.raises(ActivityAssignmentCancelled, match="cancelada"):
+        assign_destinations(
+            places, households, zone_points=ZONES, attractors=None,
+            rng=random.Random(5), should_cancel=should_cancel)
+    assert calls["n"] == 3
 
 
 def test_houshold_and_placement_mismatch_errors():
