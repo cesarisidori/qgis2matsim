@@ -28,7 +28,8 @@ No se usan geopandas ni h3 (diseño §2.1).
 
 CRS: las geometrías de entrada deben venir en un **CRS proyectado en metros**;
 este módulo NO transforma ni comprueba magnitudes (el gate CRS-001/CRS-002
-corre en `population_logic.py` antes de llamarlo; transformaciones reales via
+corre en `population_globfp_reproject.py` (fachada `population_logic.py`)
+antes de llamarlo; transformaciones reales via
 `crs.py` en el hilo GUI).
 
 Pendiente documentado:

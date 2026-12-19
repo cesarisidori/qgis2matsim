@@ -60,7 +60,7 @@ flowchart TD
     end
 
     subgraph PL["plugin/qgis2matsim/ — Qt/QgisTask wrapper"]
-        P1["population_logic.py (puro):<br/>settings, validación de insumos, CRS"]
+        P1["population_pipeline.py (puro, fachada<br/>population_logic.py):<br/>settings, validación de insumos, CRS"]
         P2["population_actions.py:<br/>PopulationPipelineTask (TaskHost)<br/>+ acción GUI"]
         P3["processing_provider.py:<br/>algoritmo generate_population"]
     end
@@ -91,7 +91,7 @@ Contratos entre pasos:
 | 2. Localización | radios (geometría+población), edificios, CSV canónico | `AllocationResult`: hogar → edificio (x,y) | `building_localization.py` (puro) |
 | 3. Actividades | `AllocationResult`, OD, config | lista de planes por persona | `activity_assignment.py` (puro) |
 | 4. Escritura | planes, CRS, atributos | `population.xml` | `population_writer.py` (puro, streaming) |
-| envoltorio | rutas de archivos/capas | ejecución de 1–4 | `population_logic.py` + `population_actions.py` (+ Processing) |
+| envoltorio | rutas de archivos/capas | ejecución de 1–4 | `population_pipeline.py` (fachada `population_logic.py`) + `population_actions.py` (+ Processing) |
 
 Reglas de ubicación (invariantes del repo): nunca `import qgis`/PyQt en
 `src/matsimkit/` (check `rg`); el worker de `TaskHost._run_background` solo
@@ -201,10 +201,16 @@ def draw_end_times(person: PersonDraft, typicals: dict[str, str], *, rng
 
 ### 2.6 Plugin
 
-- `plugin/qgis2matsim/population_logic.py` (puro, patrón `toolchain_logic.py`):
-  claves `QGIS2MATSim/population/*` con `stored_*/save_*`, validadores de
-  insumos (`validate_population_inputs`: existen radios, ≥1 edificio, semilla
-  u OD según modo), resolución de CRS del proyecto y mensajes accionables.
+- `plugin/qgis2matsim/population_logic.py` — **fachada** (0.11.10, solo
+  re-exports; el código vive en los módulos temáticos
+  `population_settings.py`, `population_inputs.py`, `population_ipu.py`,
+  `population_globfp_source.py`, `population_globfp_reproject.py`,
+  `population_entities.py` y `population_pipeline.py`;
+  patrón `toolchain_logic.py`): claves `QGIS2MATSim/population/*` con
+  `stored_*/save_*`, validadores de insumos (`validate_population_inputs`:
+  existen radios, ≥1 edificio, semilla u OD según modo), resolución de CRS
+  del proyecto y mensajes accionables. Los módulos son puros; la fachada
+  re-exporta (incl. `os`/`json` para los patches de tests).
 - `plugin/qgis2matsim/population_actions.py`: `PopulationPipelineTask`
   (`QgsTask` + `TaskHost._run_background`, worker = datos puros; GUI/log en
   `done()`), botón en el panel y encadenado a import/validate. Sin
@@ -473,7 +479,8 @@ fatal si hay población):
   no de composición).
 
 CRS: la función asume metros y **no** transforma; el gate `CRS-001`/`CRS-002`
-(comprobación de magnitud de coordenadas) corre en `population_logic.py`
+(comprobación de magnitud de coordenadas) corre en
+`population_globfp_reproject.py` (fachada: `population_logic.py`)
 antes de llamarla. Transformaciones reales vía backend `crs.py`; en H2b el
 tile 3D-GloBFP se reproyecta en el worker (`reproject_globfp_records` usa
 `OsrCrsBackend` con lock: seguro fuera del hilo GUI).
@@ -544,7 +551,7 @@ aritmética y secuencia RNG que el cálculo por persona).
 | H2 | **Localización radio→edificio** | `src/matsimkit/building_localization.py` (+ fixtures GeoJSON en `tests/fixtures/`) | `tests/test_building_localization.py`: conservación exacta por radio y total; `floors_of` (clamp 2,5, default 1, ≥3 pisos para >500 m²); reglas apto con/sin POIs; radio sin aptos → fallbacks 1/2 con notas; reproducibilidad `rng=None` |
 | H3 | **Actividades (Hito H3; no Uber H3)** | `src/matsimkit/activity_assignment.py` | `tests/test_activity_assignment.py`: loader dialecto/esquema/ids faltantes; gravedad determinista; atractores por STRtree; `GravityCache` y streaming `iter_assign_destinations`; endTimes dentro de typicals del config; plan de actividad única para no-trabajadores |
 | H4 | **IPU (camino B)** | `src/matsimkit/population_synth.py` | `tests/test_population_synth.py`: marginales dentro de tolerancia en fixture chico; conservación de `total_households` tras integerize; PS-E001/PS-W011; determinismo |
-| H5 | **Pipeline + plugin** | `population_logic.py`, `population_actions.py`, `plugin_tasks.py` (worker puro), `mainPlugin.py` (registro) | `tests/test_population_logic.py` (validadores, settings); test del worker puro con estructuras en memoria (patrón de `test_toolchain_logic.py`) |
+| H5 | **Pipeline + plugin** | `population_pipeline.py` (fachada `population_logic.py`), `population_actions.py`, `plugin_tasks.py` (worker puro), `mainPlugin.py` (registro) | `tests/test_population_logic.py` (validadores, settings); test del worker puro con estructuras en memoria (patrón de `test_toolchain_logic.py`) |
 | H6 | **Processing** (opcional) | `processing_provider.py` | el algoritmo reusa H5; solo smoke si se hace |
 | H7 | Camino A PopulationSim (opcional, fuera de este flujo) | `populationsim_io.py`, `populationsim_logic.py`, `populationsim_actions.py` | según fases PS-0..PS-3 del doc previo; comparte H1 |
 

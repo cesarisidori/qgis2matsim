@@ -156,8 +156,10 @@ alta/media):
 | 6.2 | baja | diferido |
 
 Otros tickets conocidos fuera del ciclo:
-- Partir `plugin/qgis2matsim/population_logic.py` en módulos temáticos (el plan
-  de remediación lo dejó como ticket separado para mantener el diff revisable).
+- COMPLETADO (0.11.10): `population_logic.py` partido en 7 módulos temáticos
+  (`population_settings/inputs/ipu/globfp_source/globfp_reproject/entities/pipeline.py`)
+  con fachada de re-exports; cuerpos byte-idénticos verificados por revisión
+  (94/95) y prueba en vivo vía MCP (run_pipeline real en QGIS 3.40.10).
 - COMPLETADO (0.11.9): los 2 tests de `plugin_tests/test_project_open.py`
   bajo QGIS 4.0 eran test-side (`int(QFileDialog.Option.*)` crudo sobre enums
   strict de PyQt6) → corregidos con `qt_compat.as_int` e import perezoso.

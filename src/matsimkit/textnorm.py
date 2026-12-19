@@ -3,7 +3,7 @@
 Única fuente para los helpers que antes estaban duplicados en
 `counts._normalize_header`, `activity_assignment._normalize_header`,
 `activity_assignment._fold_category` y
-`plugin/qgis2matsim/population_logic._fold_field_alias`: puro, stdlib, sin
+`plugin/qgis2matsim/population_settings._fold_field_alias`: puro, stdlib, sin
 QGIS/PyQt.
 """
 from __future__ import annotations
