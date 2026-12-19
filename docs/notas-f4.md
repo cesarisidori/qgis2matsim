@@ -32,9 +32,11 @@ Decisiones de lectura (`read_counts`):
   horaria (`interval <= 3600` y divisor de 3600, como
   `Measurable.supportsHourlyAggregate`); `interval >= 86400` es diario; otro
   intervalo (7200, 1000, 43200…) es error claro (no se hace bucketing falso).
-  `t % interval != 0` es error con el texto de MATSim. Si una estación v2 trae
-  varios grupos `volumes` se elige `car` > `any_vehicle` > primero (modo en
-  `CountStation.mode`).
+  `t % interval != 0` es error con el texto de MATSim. Desde 0.10.16 una
+  estación v2 con varios grupos `volumes` produce UNA `CountStation` POR GRUPO
+  (modo en `CountStation.mode`); ya no se reduce a uno con la prioridad
+  `car` > `any_vehicle` > primero (`_pick_volume_measurement`/`PREFERRED_MODES`
+  fueron eliminados); un par (link, modo) repetido es error accionable.
 - Estaciones sin observación: un `<count>` v1 sin `<volume>` o un
   `<measurements type="volumes">` v2 sin `<value>` se OMITEN con aviso en
   `CountsData.warnings` (nunca se comparan contra 0, igual que MATSim solo
@@ -316,5 +318,7 @@ acciones, 7 entradas de menú, 7 iconos y el ciclo de vida. matsimkit pasa a
   bloque de 128 KB + lote de 10k filas). `pop_limit` («Límite de personas»)
   sigue disponible para recortar el propio GPKG, y el aviso de 50 MB explica
   ambos modos.
-- Los conteos v2 con varios modos de volumen se reducen a uno (car >
-  any_vehicle > primero).
+- Los conteos v2 con varios modos de volumen NO se reducen a uno: desde
+  0.10.16 cada grupo `volumes` de una location es su propia estación por modo
+  (comparación por modo contra `output_links.csv`; ver la decisión de lectura
+  v2 al principio de este documento).

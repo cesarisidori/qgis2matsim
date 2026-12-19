@@ -53,11 +53,14 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 
 ## Calibración (F4)
 
-- **Conteos v2 multi-modo (EN CURSO)**: una estación con varios modos de
-  volumen se reduce a uno (`car` > `any_vehicle` > primero,
-  `matsimkit/counts.py`); la corrección está en marcha — la comparación por
-  modo contra `output_links.csv` ya existe, falta respetar el modo en la
-  reducción del grupo de volúmenes. (`docs/notas-f4.md`)
+- **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`
+  (`networkMode`) de una location de counts_v2 es su propia `CountStation`
+  por modo (se eliminó `_pick_volume_measurement`/`PREFERRED_MODES`, que
+  reducía a uno con la prioridad `car` > `any_vehicle` > primero); la
+  comparación por modo contra `output_links.csv`/`linkstats` ya existía y los
+  tests `tests/test_counts_multimode.py` cubren lector, agregación y GEH por
+  modo. El ticket de 2026-12-19 confirmó que el código ya respeta el modo;
+  solo quedó por actualizar `docs/notas-f4.md` y este BACKLOG.
 - **Bin de overflow (hora 25)**: con conteos de 24 h y eventos con tráfico
   >24 h, el GEH diario incluye el bin de overflow que el conteo no contiene:
   sesgo conocido, documentado y testeado. (`docs/notas-f4.md`)
