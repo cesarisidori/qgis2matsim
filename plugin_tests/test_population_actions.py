@@ -93,6 +93,72 @@ def test_extract_radios_variables_need_explicit_allowlist(qgis_app):
     assert rows[0]["variables"] == {"N_HOG_1": 4.0}
 
 
+def test_extract_radios_default_variables_use_indec_prefixes(qgis_app):
+    """Default: solo campos PERSONA_/HOGAR_; una lista explícita la reemplaza."""
+    from qgis.core import QgsFields
+
+    layer = _polygon_layer("EPSG:32719")
+    fields = QgsFields()
+    fields.append(QgsField("id", QVariant.String))
+    fields.append(QgsField("pob", QVariant.Int))
+    fields.append(QgsField("PERSONA_ESTUDIA", QVariant.Int))
+    fields.append(QgsField("HOGAR_TOTPOBH_1", QVariant.Int))
+    fields.append(QgsField("OTRO_NUM", QVariant.Int))
+    layer.dataProvider().addAttributes(fields)
+    layer.updateFields()
+    _add_radio(layer, 0.0, 0.0, "R2", 10, extra=[3, 7, 99])
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    rows, _, _ = pa.extract_radios(layer, zone_field="id",
+                                   population_field="pob")
+    assert rows[0]["variables"] == {
+        "PERSONA_ESTUDIA": 3.0, "HOGAR_TOTPOBH_1": 7.0}
+    rows2, _, _ = pa.extract_radios(
+        layer, zone_field="id", population_field="pob",
+        variables_fields=("HOGAR_TOTPOBH_1",))
+    assert rows2[0]["variables"] == {"HOGAR_TOTPOBH_1": 7.0}
+
+
+def test_population_dialog_build_inputs_passes_indec_variable_default(
+        qgis_app, tmp_path):
+    from qgis.core import QgsFields
+
+    radios = _polygon_layer("EPSG:32719")
+    radios.setName("radios_indec")
+    fields = QgsFields()
+    fields.append(QgsField("id", QVariant.String))
+    fields.append(QgsField("pob", QVariant.Int))
+    fields.append(QgsField("PERSONA_CONDACT_Ocupado", QVariant.Int))
+    fields.append(QgsField("OTRO_NUM", QVariant.Int))
+    radios.dataProvider().addAttributes(fields)
+    radios.updateFields()
+    _add_radio(radios, 0.0, 0.0, "R1", 10, extra=[6, 99])
+    buildings = _polygon_layer("EPSG:32719")
+    buildings.setName("buildings_indec")
+    QgsProject.instance().addMapLayer(radios)
+    QgsProject.instance().addMapLayer(buildings)
+    QgsProject.instance().setCrs(
+        QgsCoordinateReferenceSystem("EPSG:32719"))
+    try:
+        dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+        dialog.radiosCombo.setLayer(radios)
+        dialog.buildingsCombo.setLayer(buildings)
+        dialog.zoneField.setField("id")
+        dialog.populationField.setField("pob")
+        dialog.heightField.setField("")
+        dialog.floorsField.setField("")
+        dialog.crsConfirm.setChecked(True)
+        dialog.outWidget.setFilePath(str(tmp_path))
+        assert "PERSONA_" in dialog.radiosCombo.toolTip()
+        assert "HOGAR_" in dialog.radiosCombo.toolTip()
+        inputs = dialog._build_inputs()
+        assert inputs.radios[0]["variables"] == {
+            "PERSONA_CONDACT_Ocupado": 6.0}
+        dialog.hide()
+    finally:
+        QgsProject.instance().removeMapLayer(radios.id())
+        QgsProject.instance().removeMapLayer(buildings.id())
+
+
 def test_extract_radios_rejects_invalid_layer_crs(qgis_app):
     layer = QgsVectorLayer("Polygon?crs=", "radios", "memory")
     with pytest.raises(pl.PopulationError, match="CRS"):

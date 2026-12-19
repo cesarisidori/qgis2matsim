@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -324,6 +325,265 @@ def test_run_pipeline_end_to_end(tmp_path):
     assert counts["persons"] == 100 + 50
     assert result["report"]["allocation"]["persons_assigned"] == 150
     _check_population_xml(path, CRS)
+
+
+def _indec_radio_vars(**overrides):
+    variables = {
+        "HOGAR_TOTPOBH_1": 1,
+        "HOGAR_TOTPOBH_2": 1,
+        "HOGAR_TOTPOBH_3": 1,
+        "HOGAR_TOTPOBH_4": 1,
+        "HOGAR_TOTPOBH_5": 1,
+        "HOGAR_TOTPOBH_6mas": 1,
+        "PERSONA_CONDACT_Ocupado": 3,
+        "PERSONA_CONDACT_NO": 3,
+        "PERSONA_ESTUDIA": 2,
+        "PERSONA_NO_ESTUDIA": 4,
+    }
+    variables.update(overrides)
+    return variables
+
+
+def test_resolve_indec_dims_complete_partial_and_absent():
+    assert pl.INDEC_VARIABLE_PREFIXES == ("PERSONA_", "HOGAR_")
+    assert pl.resolve_indec_dims({}) == (None, [])
+    assert pl.resolve_indec_dims({"R1": {"OTRA": 1}}) == (None, [])
+    spec, notes = pl.resolve_indec_dims(
+        {"R1": _indec_radio_vars(), "R2": {}})
+    assert [d["name"] for d in spec] == [
+        "hh_size", "employed", "is_student"]
+    assert notes == []
+    partial = _indec_radio_vars()
+    del partial["PERSONA_CONDACT_NO"]
+    spec2, notes2 = pl.resolve_indec_dims({"R1": partial})
+    assert [d["name"] for d in spec2] == ["hh_size", "is_student"]
+    assert notes2 == [
+        "dim 'employed' omitida: falta variable 'PERSONA_CONDACT_NO' "
+        "(los hogares se sintetizan sin esa característica)"]
+    hh_partial = _indec_radio_vars()
+    del hh_partial["HOGAR_TOTPOBH_6mas"]
+    spec3, notes3 = pl.resolve_indec_dims({"R1": hh_partial})
+    assert [d["name"] for d in spec3] == ["employed", "is_student"]
+    assert notes3 == [
+        "dim 'hh_size' omitida por falta de variables: se usa el default "
+        "uniforme (1-4)"]
+
+
+def test_indec_hh_size_bucket_6_synthesizes_six_members(tmp_path):
+    from matsimkit.population_synth import (degenerate_seed,
+                                            synthesize_population,
+                                            write_canonical_csvs)
+    spec, _ = pl.resolve_indec_dims({"R1": _indec_radio_vars()})
+    hh_spec = next(d for d in spec if d["name"] == "hh_size")
+    assert hh_spec["categories"] == ("1", "2", "3", "4", "5", "6")
+    assert hh_spec["variables"]["6"] == "HOGAR_TOTPOBH_6mas"
+    dims, resolved = pl.build_dims_from_variables({}, [hh_spec])
+    radio_vars = {name: 0 for name in hh_spec["variables"].values()}
+    radio_vars["HOGAR_TOTPOBH_6mas"] = 2
+    radio = type("R", (), {
+        "zone_id": "R6", "population": 12, "households": None,
+        "variables": radio_vars})()
+    zones = pl.build_control_zones([radio], resolved)
+    seed = degenerate_seed(zones, dims)
+    synthetic = synthesize_population(zones, seed, dims)
+    hh_csv, _ = write_canonical_csvs(
+        synthetic, [m for sh in synthetic for m in sh.members],
+        str(tmp_path))
+    lines = Path(hh_csv).read_text(encoding="utf-8").splitlines()
+    assert lines[0].split(";")[:3] == ["household_id", "zone_id", "size"]
+    sizes = [int(line.split(";")[2]) for line in lines[1:]]
+    assert sizes == [6, 6]
+
+
+def test_build_control_zones_clamps_person_marginals_and_warns():
+    spec = [{
+        "name": "employed",
+        "table": "persons",
+        "categories": ("yes", "no"),
+        "variables": {"yes": "OCUP", "no": "NO_OCUP"},
+    }]
+    _, resolved = pl.build_dims_from_variables({}, spec)
+
+    def radio(variables):
+        return type("R", (), {
+            "zone_id": "R1", "population": 100, "households": 10,
+            "variables": variables})()
+
+    notes = []
+    zones = pl.build_control_zones(
+        [radio({"OCUP": 14, "NO_OCUP": 3})], resolved, notes=notes)
+    assert zones[0].total_households == 10
+    assert zones[0].marginals["employed"] == {"yes": 10, "no": 3}
+    assert notes == [
+        "marginal 'employed/yes' (14) excede el total de hogares (10): se "
+        "interpreta como hogares con presencia y se acota"]
+    # un marginal correcto (≤ total) se respeta tal cual y no avisa
+    notes_ok = []
+    zones_ok = pl.build_control_zones(
+        [radio({"OCUP": 6, "NO_OCUP": 4})], resolved, notes=notes_ok)
+    assert zones_ok[0].marginals["employed"] == {"yes": 6, "no": 4}
+    assert notes_ok == []
+
+
+def test_build_control_zones_partial_zone_dim_uses_uniform():
+    spec, _ = pl.resolve_indec_dims({"R1": _indec_radio_vars()})
+    hh_spec = next(d for d in spec if d["name"] == "hh_size")
+    _, resolved = pl.build_dims_from_variables({}, [hh_spec])
+    # 5 de 6 variables: NO se usa el marginal parcial
+    partial = {name: 1 for name in hh_spec["variables"].values()
+               if name != "HOGAR_TOTPOBH_6mas"}
+    radio = type("R", (), {
+        "zone_id": "R1", "population": 100, "households": None,
+        "variables": partial})()
+    zones = pl.build_control_zones([radio], resolved)
+    zone = zones[0]
+    assert zone.total_households == 40  # fallback población/2.8, no suma 5
+    marg = zone.marginals["hh_size"]
+    assert set(marg) == set(hh_spec["categories"])
+    assert sum(marg.values()) == 40
+    assert sorted(marg.values()) == [6, 6, 7, 7, 7, 7]
+
+
+def test_run_pipeline_indec_variables_produce_work_education_plans(tmp_path):
+    radios = [
+        _radio("R1", 0.0, 0.0, 40, variables=_indec_radio_vars()),
+        _radio("R2", 10_000.0, 0.0, 20, variables=_indec_radio_vars()),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=7)
+    report = result["report"]
+    assert report["spec_dims"] == {
+        "hh_size": "households", "employed": "persons",
+        "is_student": "persons"}
+    assert not any("omitida" in w for w in report["warnings"])
+    counts = report["counts"]
+    assert counts["plans"] == counts["persons"] > 0
+    path = result["population_path"]
+    assert os.path.isfile(path)
+    five_elements = 0
+    leg_modes = set()
+    act_types = set()
+    with gzip.open(path, "rb") as fh:
+        for _event, elem in ET.iterparse(fh, events=("end",)):
+            if elem.tag != "person":
+                continue
+            plan = elem.find("plan")
+            if plan is not None:
+                children = list(plan)
+                tags = [child.tag for child in children]
+                if len(tags) == 5:
+                    five_elements += 1
+                for child in children:
+                    if child.tag == "leg":
+                        leg_modes.add(child.get("mode"))
+                    elif child.tag == "activity":
+                        act_types.add(child.get("type"))
+            elem.clear()
+    assert five_elements >= 1
+    assert leg_modes <= {"walk", "car"} and leg_modes
+    assert {"work", "education"} <= act_types
+    _check_population_xml(path, CRS)
+
+
+def test_run_pipeline_indec_missing_variable_omits_dim_with_warning(tmp_path):
+    broken = _indec_radio_vars()
+    del broken["PERSONA_CONDACT_NO"]
+    radios = [
+        _radio("R1", 0.0, 0.0, 40, variables=broken),
+        _radio("R2", 10_000.0, 0.0, 20, variables=broken),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=7)
+    report = result["report"]
+    assert "employed" not in report["spec_dims"]
+    assert "hh_size" in report["spec_dims"]
+    assert any(
+        "dim 'employed' omitida: falta variable 'PERSONA_CONDACT_NO'" in w
+        for w in report["warnings"])
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_indec_missing_hh_var_uses_uniform_default_note(
+        tmp_path):
+    broken = _indec_radio_vars()
+    del broken["HOGAR_TOTPOBH_6mas"]
+    radios = [
+        _radio("R1", 0.0, 0.0, 20, variables=broken),
+        _radio("R2", 10_000.0, 0.0, 20, variables=broken),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=7)
+    report = result["report"]
+    assert report["spec_dims"]["hh_size"] == "households"
+    assert any(
+        w == "dim 'hh_size' omitida por falta de variables: se usa el "
+        "default uniforme (1-4)" for w in report["warnings"])
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_person_marginal_clamped_warns(tmp_path):
+    radios = [
+        _radio("R1", 0.0, 0.0, 40, variables=_indec_radio_vars(
+            PERSONA_CONDACT_Ocupado=9)),
+        _radio("R2", 10_000.0, 0.0, 20, variables=_indec_radio_vars(
+            PERSONA_CONDACT_Ocupado=9)),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=7)
+    warnings = result["report"]["warnings"]
+    assert any(
+        "marginal 'employed/yes' (9) excede el total de hogares (6)" in w
+        for w in warnings)
+    _check_population_xml(result["population_path"], CRS)
+
+
+def test_run_pipeline_respects_person_presence_proportion(tmp_path):
+    # Hogares tamaño 1 (6) y 2 (4) = 10 hogares, 14 personas; presencia
+    # Ocupado = 10 hogares, NO = 4 hogares (hogares con ≥1 miembro).
+    base = _indec_radio_vars()
+    base.update({
+        "HOGAR_TOTPOBH_1": 6, "HOGAR_TOTPOBH_2": 4,
+        "HOGAR_TOTPOBH_3": 0, "HOGAR_TOTPOBH_4": 0,
+        "HOGAR_TOTPOBH_5": 0, "HOGAR_TOTPOBH_6mas": 0,
+        "PERSONA_CONDACT_Ocupado": 10, "PERSONA_CONDACT_NO": 4,
+    })
+    for key in ("PERSONA_ESTUDIA", "PERSONA_NO_ESTUDIA"):
+        base.pop(key)
+    radios = [
+        _radio("R1", 0.0, 0.0, 14, variables=base),
+        _radio("R2", 10_000.0, 0.0, 14, variables=base),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios), rng_seed=11)
+    expected = 10.0 / 14.0
+    total = employed = 0
+    with gzip.open(result["population_path"], "rb") as fh:
+        for _event, elem in ET.iterparse(fh, events=("end",)):
+            if elem.tag != "person":
+                continue
+            total += 1
+            for attr in elem.iter("attribute"):
+                if attr.get("name") == "employed" \
+                        and (attr.text or "").strip() == "yes":
+                    employed += 1
+            elem.clear()
+    assert total > 0
+    assert employed / total == pytest.approx(expected, abs=0.03)
+
+
+def test_run_pipeline_without_indec_variables_keeps_home_only_plans(
+        tmp_path, monkeypatch):
+    captured = {}
+    original = pl.assign_destinations
+
+    def spy(*args, **kwargs):
+        plans = original(*args, **kwargs)
+        captured["plans"] = plans
+        return plans
+
+    monkeypatch.setattr(pl, "assign_destinations", spy)
+    result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
+    report = result["report"]
+    assert report["spec_dims"] == {"hh_size": "households"}
+    assert not any("omitida" in w for w in report["warnings"])
+    assert captured["plans"]
+    assert all(len(p.plan) == 1 and p.plan[0].type == "home"
+               for p in captured["plans"])
 
 
 def test_run_pipeline_with_od(tmp_path):

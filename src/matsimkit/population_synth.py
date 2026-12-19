@@ -241,6 +241,7 @@ def _fit_zone(
     """IPU de una zona: pesos ajustados + reporte (PS-W011, celdas vacías)."""
     report = _validate_zone(zone, dims)
     weights = [max(hh.weight, 0.0) for hh in seed]
+    initial_weights = list(weights)
 
     # offsets acumulados de celda, mismos que _household_incidence
     offsets: list[int] = []
@@ -292,6 +293,14 @@ def _fit_zone(
             f"{max_iter} iteraciones (residual máximo {residual:.1%} sobre "
             "los marginales); se usa el mejor esfuerzo."
         )
+    # Red de seguridad: nunca devolver pesos no finitos hacia `integerize`.
+    if not all(math.isfinite(x) for x in weights):
+        weights = list(initial_weights)
+        report.append(
+            f"PS-W012: zona '{zone.zone_id}': el IPU produjo pesos no "
+            "finitos; se usan los pesos iniciales de la semilla (mejor "
+            "esfuerzo)."
+        )
     return weights, report
 
 
@@ -341,10 +350,17 @@ def _rake(
     own_by_hh: list[list[int]] = [
         [cell_index[c] for c in own if c in cell_index] for own in incidence
     ]
+    # entradas no finitas/negativas no deben propagarse (contrato: _rake
+    # jamás deja pesos no finitos)
+    for i, wi in enumerate(weights):
+        if not math.isfinite(wi) or wi < 0.0:
+            weights[i] = 0.0
     lam = [0.0] * m
     exps = [0.0] * len(weights)  # E_i = Σ_k λ_k·b_ik
     w = weights[:]  # w_i = w0_i·e^{E_i}
     n_hh = len(weights)
+    prev_gmax = None
+    stalled = 0
 
     for _ in range(max_iter):
         grad = [targets[k] for k in range(m)]
@@ -354,8 +370,23 @@ def _rake(
                 grad[k] -= wi
         gmax = max((abs(g) for g in grad), default=0.0)
         if gmax / scale < tol:
-            weights[:] = w  # nunca devolver pesos desactualizados
-            return True
+            if all(math.isfinite(x) for x in w):
+                weights[:] = w  # nunca devolver pesos desactualizados
+                return True
+            return False
+        # Sistema inconsistente: el dual puede bajar en una dirección con
+        # pendiente lineal constante mientras los pesos colapsan a 0. F
+        # decrece estrictamente, pero el gradiente se estanca; cortar antes
+        # de que los exponentes subdesborden evita λ sin cota y deja el
+        # mejor esfuerzo al IPF.
+        if prev_gmax is not None:
+            if gmax >= prev_gmax * (1.0 - 1e-3):
+                stalled += 1
+                if stalled >= 3:
+                    break
+            else:
+                stalled = 0
+        prev_gmax = gmax
         hess = [[0.0] * m for _ in range(m)]
         for i in range(n_hh):
             wi = w[i]
@@ -403,7 +434,11 @@ def _rake(
                             ok = False
                             break
                         f_new += weights[i] * (math.exp(e) - math.exp(exps[i]))
-                if ok and f_new <= base + 1e-12:
+                # Fix A: SOLO descenso estricto. Aceptar igualdad permite
+                # que un sistema de rango deficiente "avance" con dirección
+                # nula (λ crece sin acotar y F no baja).
+                threshold = base - max(1e-12, abs(base) * 1e-15)
+                if ok and f_new <= threshold:
                     lam = [lam[k] + alpha * cand[k] for k in range(m)]
                     for i in range(n_hh):
                         exps[i] += alpha * dexp[i]
@@ -419,22 +454,29 @@ def _rake(
         weights[:] = w
     else:
         return False  # λ divergió (sistema inconsistente): sin mezclar estados
-    # respaldo de mejor esfuerzo: pases secuenciales clásicos de IPF
+    # respaldo de mejor esfuerzo: pases secuenciales clásicos de IPF.
+    # Cada paso valida denominador/ratio y revierte la celda si alguna
+    # multiplicación deja un peso no finito (p. ej. inf * 0 = nan).
     for _ in range(max_iter):
         max_rel_err = 0.0
         for cell, t in active:
-            denom = sum(
-                weights[i] for i, own in enumerate(incidence) if cell in own
-            )
+            affected = [
+                i for i, own in enumerate(incidence) if cell in own]
+            denom = sum(weights[i] for i in affected)
+            if not math.isfinite(denom) or denom <= 0.0:
+                max_rel_err = float("inf")
+                continue
             rel = abs(denom - t) / max(t, 1)
             if rel > max_rel_err:
                 max_rel_err = rel
-            if denom <= 0.0:
-                continue
             ratio = t / denom
-            for i, own in enumerate(incidence):
-                if cell in own:
-                    weights[i] *= ratio
+            if not math.isfinite(ratio) or ratio < 0.0:
+                continue
+            new_values = [weights[i] * ratio for i in affected]
+            if not all(math.isfinite(v) for v in new_values):
+                continue  # revertir la multiplicación de esta celda
+            for i, value in zip(affected, new_values):
+                weights[i] = value
         if max_rel_err < tol:
             return True
     return False
@@ -632,6 +674,12 @@ def degenerate_seed(
     `matches` de cada `DimensionSpec` debe ser idempotente sobre las etiquetas
     (`matches(categoria) == categoria`); se valida antes de usar y un
     incumplimiento es un `ValueError` accionable.
+
+    Limitación documentada: el alternado `j % n` correlaciona las dimensiones
+    de personas (p. ej. `employed`/`is_student` perfectamente correlacionadas);
+    los marginales de dims de personas pueden no alcanzarse con la semilla
+    degenerada (celdas de rango deficiente): el IPU hace mejor esfuerzo con
+    PS-W012.
     """
     hh_dims: list[DimensionSpec] = []
     person_dims: list[DimensionSpec] = []

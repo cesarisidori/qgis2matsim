@@ -251,13 +251,108 @@ def test_plan_structure_home_work_home():
     acts = [a for a in plan if isinstance(a, Act)]
     assert [a.type for a in acts] == ["home", "work", "home"]
     legs = [a for a in plan if isinstance(a, Leg)]
-    assert all(l.mode == "car" for l in legs)
+    # R01→R02 son 1000 m (< 2 km): ambos legs caminan
+    assert all(l.mode == "walk" for l in legs)
     # chaining: leg dep_time = end_time previo
     assert legs[0].dep_time == acts[0].end_time
     assert legs[1].dep_time == acts[1].end_time
     # última actividad sin end_time
     assert acts[2].end_time is None
     assert all(l.dep_time for l in legs)
+
+
+def test_walk_mode_below_2km_and_car_at_or_above():
+    from matsimkit.activity_assignment import WALK_MAX_M
+    assert WALK_MAX_M == 2000.0
+    zones = {"R01": (0.0, 0.0), "R02": (1_000.0, 0.0),
+             "R03": (2_000.0, 0.0)}
+    place = HouseholdPlace(household_id="h1", building_id="b1",
+                           zone_id="R01", x=0.0, y=0.0)
+    households = _households()
+
+    def legs_for(attractors, **kw):
+        plans = assign_destinations(
+            [place], households, zone_points=zones,
+            attractors=attractors, **kw)
+        return [a.mode for a in plans[0].plan if isinstance(a, Leg)]
+
+    # a 1 km: walk; exactamente 2000 m NO es < umbral: modo param (car)
+    assert legs_for({"R01": 0.0, "R02": 1.0, "R03": 0.0}) == ["walk", "walk"]
+    assert legs_for({"R01": 0.0, "R02": 0.0, "R03": 1.0}) == ["car", "car"]
+    # umbral explícito: 2500 m convierte los 2 km en caminata
+    assert legs_for({"R01": 0.0, "R02": 0.0, "R03": 1.0},
+                    walk_threshold_m=2500.0) == ["walk", "walk"]
+
+
+def _indec_like_dim(name, table, categories):
+    from matsimkit.population_synth import DimensionSpec
+    allowed = set(categories)
+
+    def matches(value):
+        label = str(value) if value is not None else None
+        return label if label in allowed else None
+
+    return DimensionSpec(name, table, categories, matches)
+
+
+def test_indec_dims_seed_synthesize_csv_and_assign_work_education_walk_car(
+        tmp_path):
+    """Semilla con dims employed/is_student → synth → CSV canónico → H3."""
+    from matsimkit.population_synth import (ControlZone, degenerate_seed,
+                                            synthesize_population,
+                                            write_canonical_csvs)
+    dims = [
+        _indec_like_dim("hh_size", "households", ("1", "2")),
+        _indec_like_dim("employed", "persons", ("yes", "no")),
+        _indec_like_dim("is_student", "persons", ("yes", "no")),
+    ]
+    zone = ControlZone("R01", 10, {
+        "hh_size": {"1": 5, "2": 5},
+        "employed": {"yes": 5, "no": 5},
+        "is_student": {"yes": 5, "no": 5},
+    })
+    seed = degenerate_seed([zone], dims, rng=random.Random(2))
+    synthetic = synthesize_population(
+        [zone], seed, dims, rng=random.Random(2))
+    hh_csv, p_csv = write_canonical_csvs(
+        synthetic, [m for sh in synthetic for m in sh.members], str(tmp_path))
+    households = load_households_csv(hh_csv, p_csv)
+    assert households and all(
+        hid.startswith("R01_hh") for hid in households)
+    places = [
+        HouseholdPlace(household_id=hid, building_id=f"b-{hid}",
+                       zone_id="R01", x=0.0, y=0.0)
+        for hid in sorted(households)
+    ]
+    near_zones = {"R01": (0.0, 0.0), "RNEAR": (1_000.0, 0.0)}
+    far_zones = {"R01": (0.0, 0.0), "RFAR": (10_000.0, 0.0)}
+    near = assign_destinations(
+        places, households, zone_points=near_zones,
+        attractors={"R01": 0.0, "RNEAR": 1.0}, rng=random.Random(5))
+    far = assign_destinations(
+        places, households, zone_points=far_zones,
+        attractors={"R01": 0.0, "RFAR": 1.0}, rng=random.Random(5))
+    by_pid_far = {p.pid: p for p in far}
+    seen = set()
+    for plan in near:
+        if len(plan.plan) == 1:
+            continue  # persona sin empleo ni estudios: home único
+        kinds = [type(a).__name__ for a in plan.plan]
+        assert kinds == ["Act", "Leg", "Act", "Leg", "Act"]
+        acts = [a for a in plan.plan if isinstance(a, Act)]
+        legs = [a for a in plan.plan if isinstance(a, Leg)]
+        assert [a.type for a in acts] == ["home", acts[1].type, "home"]
+        assert acts[1].type in ("work", "education")
+        assert acts[0].end_time and acts[1].end_time
+        assert legs[0].dep_time == acts[0].end_time
+        assert legs[1].dep_time == acts[1].end_time
+        # a 1 km caminata; a 10 km, modo param (car)
+        assert [l.mode for l in legs] == ["walk", "walk"]
+        far_legs = [a for a in by_pid_far[plan.pid].plan
+                    if isinstance(a, Leg)]
+        assert [l.mode for l in far_legs] == ["car", "car"]
+        seen.add(acts[1].type)
+    assert seen == {"work", "education"}
 
 
 def test_single_home_plan_for_unemployed_non_student():

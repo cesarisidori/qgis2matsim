@@ -39,6 +39,20 @@ parsearlo y elegir por intersección; la descarga del ZIP vive en
 descarga el usuario usa el SHP del tile como fuente de alturas de edificios.
 
 Variables INDEC del radio (documentación de `build_dims_from_variables`):
+- Mapeo declarativo (`INDEC_DIMS_SPEC`): los campos de la capa de zonas cuyo
+  nombre empieza con `INDEC_VARIABLE_PREFIXES` (`PERSONA_`/`HOGAR_`) se
+  resuelven con `resolve_indec_dims` en las dimensiones `hh_size` (tamaño de
+  hogar: HOGAR_TOTPOBH_1..5 y HOGAR_TOTPOBH_6mas; el nombre contiene "size"
+  para que `degenerate_seed` derive el nº de miembros), `employed`
+  (PERSONA_CONDACT_Ocupado/NO) y `is_student` (PERSONA_ESTUDIA/NO). Cada
+  dimensión entra SOLO si TODAS sus variables están presentes en alguna zona;
+  si falta una se omite con note. Sin ninguna variable INDEC el comportamiento
+  es el histórico (`DIMS_DEFAULT`, planes home únicos).
+  IMPORTANTE: las variables `PERSONA_*` de las dimensiones de personas deben
+  expresar HOGARES CON PRESENCIA (hogares con ≥1 miembro de la categoría), NO
+  conteos de personas (contrato de `population_synth._validate_zone`). El dato
+  de Rosario se prepara así; un conteo de personas es entrada inválida y
+  `build_control_zones` acota/warning los marginales que excedan el total.
 - Tamaño del hogar: marginales de hogares por tamaño (RAD_2022: hogares de
   1..4 y más personas; cada categoría es UNA variable numérica del radio).
 - Sexo: marginales de personas (o hogares con presencia) por sexo
@@ -135,6 +149,9 @@ __all__ = [
     "POPULATION_MODE_DENSITY_KM2",
     "POPULATION_MODES",
     "POPULATION_SETTINGS_KEYS",
+    "INDEC_VARIABLE_PREFIXES",
+    "INDEC_DIMS_SPEC",
+    "resolve_indec_dims",
     "build_dims_from_variables",
     "build_control_zones",
     "cached_globfp_index",
@@ -659,6 +676,116 @@ DIMS_DEFAULT = (
 #: categoría concentra los restos, el resto queda plano.
 DEFAULT_HH_SIZE_MEAN = 2.5  # media del spec default (1..4 uniforme); doc
 
+#: Prefijos de los campos de la capa de zonas que se toman como marginales
+#: del censo INDEC (allowlist EXPLÍCITA: nada de passthrough silencioso de
+#: cualquier columna de la capa).
+INDEC_VARIABLE_PREFIXES = ("PERSONA_", "HOGAR_")
+
+#: Spec declarativo de las dimensiones del IPU que salen de variables INDEC.
+#: Las categorías SON las etiquetas que escribe `degenerate_seed` y que el
+#: puente CSV (`load_households_csv`) parsea: `employed`/`is_student` con
+#: {"yes","true","1"} → `PersonDraft.employed`/`is_student`; la dimensión de
+#: hogar se llama `hh_size` (contiene "size" → define el nº de miembros) y no
+#: `size` porque `size` es columna fija del CSV canónico
+#: (`write_canonical_csvs` rechaza atributos en colisión).
+#:
+#: El bucket INDEC de 6+ personas usa la etiqueta `"6"` (mapeada a la variable
+#: `HOGAR_TOTPOBH_6mas`): `degenerate_seed.size_of` hace `int(categoría)`, así
+#: los hogares de 6+ se sintetizan con 6 miembros (subcuenta leve y documentada
+#: del bucket 6+; el marginal de `"6"` excede los hogares de exactamente 6 y
+#: es el mejor esfuerzo sin tocar `population_synth`).
+#:
+#: Las variables `PERSONA_*` de las dimensiones de personas expresan HOGARES
+#: CON PRESENCIA (hogares con ≥1 miembro de la categoría), NO conteos de
+#: personas: contrato de `population_synth` (`_validate_zone`). El dato de
+#: Rosario se prepara así; pasar conteos de personas es entrada inválida.
+INDEC_DIMS_SPEC = (
+    {
+        "name": "hh_size",
+        "table": "households",
+        "categories": ("1", "2", "3", "4", "5", "6"),
+        "variables": {
+            "1": "HOGAR_TOTPOBH_1",
+            "2": "HOGAR_TOTPOBH_2",
+            "3": "HOGAR_TOTPOBH_3",
+            "4": "HOGAR_TOTPOBH_4",
+            "5": "HOGAR_TOTPOBH_5",
+            "6": "HOGAR_TOTPOBH_6mas",
+        },
+    },
+    {
+        "name": "employed",
+        "table": "persons",
+        "categories": ("yes", "no"),
+        "variables": {
+            "yes": "PERSONA_CONDACT_Ocupado",
+            "no": "PERSONA_CONDACT_NO",
+        },
+    },
+    {
+        "name": "is_student",
+        "table": "persons",
+        "categories": ("yes", "no"),
+        "variables": {
+            "yes": "PERSONA_ESTUDIA",
+            "no": "PERSONA_NO_ESTUDIA",
+        },
+    },
+)
+
+
+def resolve_indec_dims(variables_by_zone):
+    """Resuelve `INDEC_DIMS_SPEC` contra las variables vistas en las zonas.
+
+    Mira la UNIÓN de nombres de variable de todas las zonas
+    (``{zone_id: {variable: valor}}``). Incluye cada dimensión SOLO si TODAS
+    sus variables existen en esa unión; si falta alguna, la dimensión completa
+    queda fuera y se agrega una note accionable:
+
+    - dimensión de hogares que `DIMS_DEFAULT` cubre: ``"dim 'hh_size' omitida
+      por falta de variables: se usa el default uniforme (1-4)"``;
+    - dimensión de personas: ``"dim '<name>' omitida: falta variable '<var>'
+      (los hogares se sintetizan sin esa característica)"``.
+
+    Las variables `PERSONA_*` de las dimensiones de personas expresan HOGARES
+    CON PRESENCIA (no conteos de personas; contrato de `population_synth`).
+
+    Sin ninguna variable con prefijo `INDEC_VARIABLE_PREFIXES` devuelve
+    ``(None, [])``: el pipeline conserva el comportamiento histórico
+    (`DIMS_DEFAULT`, planes home únicos). Si hay variables INDEC pero ninguna
+    dimensión queda completa, devuelve ``(None, notes)`` (también cae a
+    `DIMS_DEFAULT`). Si solo sobreviven dimensiones de personas (p. ej. falta
+    una variable de `hh_size`), devuelve esas dimensiones; `run_pipeline` agrega
+    la dimensión de hogar por defecto para que la semilla sea sintetizable.
+    """
+    seen: set[str] = set()
+    for zone_vars in (variables_by_zone or {}).values():
+        for name in (zone_vars or {}):
+            seen.add(str(name))
+    if not any(name.startswith(INDEC_VARIABLE_PREFIXES) for name in seen):
+        return None, []
+    spec = []
+    notes: list[str] = []
+    for item in INDEC_DIMS_SPEC:
+        missing = [
+            variable for variable in item["variables"].values()
+            if variable not in seen
+        ]
+        if missing:
+            if str(item.get("table") or "households") == "households":
+                notes.append(
+                    f"dim '{item['name']}' omitida por falta de variables: "
+                    "se usa el default uniforme (1-4)")
+            else:
+                for variable in missing:
+                    notes.append(
+                        f"dim '{item['name']}' omitida: falta variable "
+                        f"'{variable}' (los hogares se sintetizan sin esa "
+                        "característica)")
+            continue
+        spec.append(item)
+    return (tuple(spec) if spec else None), notes
+
 
 def _label_matches(categories):
     """`matches` de identidad sobre etiquetas (contrato de `degenerate_seed`)."""
@@ -733,56 +860,78 @@ def _largest_remainder_ints(total: int, weights):
     return out
 
 
-def build_control_zones(radios, spec_resolved):
+def _complete_marginals(spec, variables):
+    """Valores de TODAS las categorías de `spec` o ``None`` si falta alguna.
+
+    All-or-nothing por zona y dimensión: un mapeo parcial NO se usa como
+    marginal (se reemplaza por reparto uniforme en `build_control_zones`).
+    """
+    var_map = spec["variables"]
+    if var_map is None:
+        return None
+    vals = [variables.get(var_map[cat]) for cat in spec["categories"]]
+    if any(v is None for v in vals):
+        return None
+    return vals
+
+
+def build_control_zones(radios, spec_resolved, *, notes=None):
     """`Radio`s de H2 → `ControlZone`s para H4.
 
     - total_households: ``radio.households`` si el radio lo trae; si no, la
-      suma de los marginales mapeados de la primera dimensión de hogar; si
+      suma de los marginales COMPLETOS de la primera dimensión de hogar; si
       tampoco, ``max(1, round(population / 2.8))`` (promedio documentado).
-    - Marginales de hogares: de las variables mapeadas del radio (valores
-      enteros ≥ 0); sin mapeo, reparto (cuasi) uniforme.
-    - Marginales de personas (incidencia hogares): de variables mapeadas; si
-      falta una categoría, se reparte uniforme (supuesto declarado).
+    - Marginales de hogares: si el radio trae TODAS las variables mapeadas de
+      la dimensión, se usan (valores enteros ≥ 0); si falta aunque sea una, la
+      dimensión se reparte (cuasi) uniforme para esa zona (all-or-nothing: no
+      se usa un marginal parcial).
+    - Marginales de personas (HOGARES CON PRESENCIA, no personas): igual
+      all-or-nothing; además si un marginal excede `total_households` se acota
+      al total y se agrega un warning a ``notes`` (si se pasó una lista). La
+      lista opcional ``notes`` no cambia la firma de retorno (los callers que
+      esperan la lista de zonas siguen igual); `run_pipeline` la pasa para
+      volcar los avisos al reporte.
     """
     hh_names = [n for n, s in spec_resolved.items()
                 if s["table"] == "households"]
-    primary_hh = hh_names[0] if hh_names else None
     zones: list[ControlZone] = []
     for r in radios:
         variables = r.variables or {}
         total = r.households
-        if total is None and primary_hh is not None:
-            spec = spec_resolved[primary_hh]
-            if spec["variables"]:
-                vals = [
-                    variables.get(spec["variables"][cat])
-                    for cat in spec["categories"]
-                ]
-                if any(v is not None for v in vals):
-                    total = sum(max(0, round(float(v))) for v in vals
-                                if v is not None)
+        if total is None:
+            for hh_name in hh_names:
+                vals = _complete_marginals(
+                    spec_resolved[hh_name], variables)
+                if vals is not None:
+                    total = sum(max(0, round(float(v))) for v in vals)
+                    break
         if total is None:
             total = max(1, round(float(r.population) / DEFAULT_HH_SIZE_MEAN)) \
                 if r.population > 0 else 0
         total = max(0, int(total))
         marginals: dict[str, dict[str, int]] = {}
         for name, spec in spec_resolved.items():
-            var_map = spec["variables"]
             cats = list(spec["categories"])
-            if var_map is not None:
-                vals = [variables.get(var_map[cat]) for cat in cats]
-                if any(v is not None for v in vals):
-                    marginals[name] = {
-                        cat: max(0, round(float(v)))
-                        for cat, v in zip(cats, vals) if v is not None
-                    }
-                    continue
-            if spec["table"] == "households":
-                counts = _largest_remainder_ints(total, [1.0] * len(cats))
-            else:
-                # incidencia de personas sin dato: reparto uniforme del total
-                counts = _largest_remainder_ints(total, [1.0] * len(cats))
-            marginals[name] = {cat: n for cat, n in zip(cats, counts) if n > 0}
+            vals = _complete_marginals(spec, variables)
+            if vals is not None:
+                counts = {}
+                for cat, v in zip(cats, vals):
+                    count = max(0, round(float(v)))
+                    if spec["table"] != "households" \
+                            and count > total:
+                        if notes is not None:
+                            notes.append(
+                                f"marginal '{name}/{cat}' ({count}) excede "
+                                f"el total de hogares ({total}): se "
+                                "interpreta como hogares con presencia y se "
+                                "acota")
+                        count = total
+                    counts[cat] = count
+                marginals[name] = counts
+                continue
+            counts_list = _largest_remainder_ints(total, [1.0] * len(cats))
+            marginals[name] = {
+                cat: n for cat, n in zip(cats, counts_list) if n > 0}
         zones.append(ControlZone(
             zone_id=r.zone_id, total_households=total, marginals=marginals))
     return zones
@@ -1390,6 +1539,11 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     (`load_households_csv`) → ubicación de hogares → H3 (destinos
     OD/gravitatorio) → H1 (`write_population`, ``.gz``).
 
+    Las variables INDEC de los radios (`PERSONA_*`/`HOGAR_*`) se resuelven
+    con `resolve_indec_dims` en dimensiones de ocupación/estudio/tamaño; sus
+    omisiones/notes van a ``report["warnings"]``. Sin variables INDEC el
+    resultado es el histórico (semilla uniforme 1-4, planes home únicos).
+
     ``task``: `QgsTask` opcional para reportar progreso (setProgress); nunca
     se consulta Qt desde aquí salvo ese setter seguro.
 
@@ -1442,10 +1596,19 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     # ---- H4: composición -------------------------------------------------
     progress(25, "sintetizando hogares (IPU)")
     variables_by_zone = {r.zone_id: (r.variables or {}) for r in radios}
-    dims, spec_resolved = build_dims_from_variables(variables_by_zone)
-    zones = build_control_zones(radios, spec_resolved)
+    indec_spec, indec_notes = resolve_indec_dims(variables_by_zone)
+    if indec_spec is not None and not any(
+            str(item.get("table") or "households") == "households"
+            for item in indec_spec):
+        # sin dimensión de hogar la semilla no se puede construir: se agrega
+        # el tamaño uniforme por defecto y se conservan las de personas
+        indec_spec = tuple(DIMS_DEFAULT) + tuple(indec_spec)
+    dims, spec_resolved = build_dims_from_variables(
+        variables_by_zone, indec_spec)
+    control_notes: list[str] = []
+    zones = build_control_zones(radios, spec_resolved, notes=control_notes)
     ipu_report: list[str] = []
-    seed = degenerate_seed(zones, dims)
+    seed = degenerate_seed(zones, dims, rng=rng)
     synthetic = synthesize_population(
         zones, seed, dims, rng=rng, report=ipu_report)
     tmp_dir = tempfile.mkdtemp(prefix="qgis2matsim_pop_")
@@ -1469,7 +1632,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     # ---- H3: actividades ---------------------------------------------------
     progress(60, "asignando destinos")
     od = None
-    warnings: list[str] = []
+    warnings: list[str] = list(indec_notes) + list(control_notes)
     if str(inputs.od_csv or "").strip():
         od = load_od_matrix(inputs.od_csv)
     elif str(inputs.mode or "auto") == "od":

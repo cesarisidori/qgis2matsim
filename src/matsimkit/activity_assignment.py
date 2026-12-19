@@ -80,6 +80,7 @@ __all__ = [
     "DEFAULT_D0",
     "DEFAULT_TYPICALS",
     "SCHOOL_AGE_MIN",
+    "WALK_MAX_M",
 ]
 
 #: Distancia de decaimiento gravitatorio (§6.2): 5 km trabajo, 2 km educación.
@@ -94,6 +95,17 @@ DEFAULT_TYPICALS: dict[str, str] = {"work": "08:00:00", "education": "06:00:00"}
 
 #: Edad escolar mínima: estudiante con ``age < 6`` no viaja (plan home único).
 SCHOOL_AGE_MIN = 6
+
+#: Umbral de caminata: si la distancia hogar→destino es MENOR que este valor
+#: (2000 m), ambos legs del plan salen en modo ``"walk"``; si no, en el modo
+#: param `mode` (default ``"car"``). Transporte público queda diferido hasta
+#: que el flujo tenga un `transit_schedule` (documentado en
+#: `assign_destinations`/`_plan_for`).
+#:
+#: UNIDADES: el umbral se compara en las MISMAS unidades del CRS proyectado
+#: de `zone_points`/placements: CRS-001 exige metros, así que 2000 = 2 km. Un
+#: CRS proyectado no métrico (p. ej. pies) distorsiona la regla walk.
+WALK_MAX_M = 2000.0
 
 #: Pesos por categoría de atractor (H3, cadena de prioridad de
 #: `aggregate_attractor_weights`): se resuelven case/acentos-insensitive y las
@@ -601,6 +613,7 @@ def assign_destinations(
     d0: float | Mapping[str, float] | None = None,
     mode: str = "car",
     typicals: Mapping[str, str] | None = None,
+    walk_threshold_m: float | None = None,
 ) -> list[PersonPlan]:
     """Hogares ubicados + borradores de personas → `PersonPlan` listos para H1.
 
@@ -634,11 +647,23 @@ def assign_destinations(
     empleo y la tabla de equivalencia ENODAR quedan diferidas (§6.1,
     documentado en el docstring del módulo). Legs con `dep_time` = end_time
     previo y sin `trav_time`.
+
+    - ``mode``: modo de ambos legs cuando la distancia hogar→destino NO es
+      menor que ``walk_threshold_m`` (default ``"car"``). Transporte público
+      queda diferido hasta que el flujo tenga un `transit_schedule`.
+    - ``walk_threshold_m``: umbral en metros; ``None`` → `WALK_MAX_M`
+      (2000 m). Si ``hypot(dx - px, dy - py) < umbral``, ambos legs usan
+      ``"walk"`` (mismo modo en ida y vuelta). La distancia se compara en las
+      unidades del CRS proyectado de `zone_points`/placements: CRS-001 exige
+      metros; un CRS proyectado no métrico (p. ej. pies) distorsiona la regla
+      walk.
     """
     if zone_points is None:
         raise ActivityAssignmentError(
             "assign_destinations requiere zone_points: {zone_id: (x, y)} del "
             "punto representativo de cada radio")
+    walk_limit = WALK_MAX_M if walk_threshold_m is None \
+        else float(walk_threshold_m)
     od = od or {}
     purpose_set = [p for p in purposes]
     zone_list = sorted(zone_points)
@@ -681,14 +706,21 @@ def assign_destinations(
             out.append(_plan_for(
                 person, hid, px, py, origin,
                 purpose_set, od, attractors, zone_points, zone_list,
-                rng, d0, mode, typicals))
+                rng, d0, mode, typicals, walk_limit))
     return out
 
 
 def _plan_for(person: PersonDraft, hid: str, px: float, py: float,
               origin: str, purpose_set: list[str],
               od, attractors, zone_points, zone_list,
-              rng, d0, mode, typicals) -> PersonPlan:
+              rng, d0, mode, typicals,
+              walk_threshold_m: float) -> PersonPlan:
+    """Plan de UNA persona. La actividad destino y el modo de los dos legs
+    dependen de la distancia hogar→destino (en unidades del CRS proyectado:
+    CRS-001 exige metros; un CRS proyectado no métrico como pies distorsiona
+    la regla): ``dist < walk_threshold_m`` → ``"walk"``; si no → ``mode``
+    (default ``"car"``; pt diferido hasta que el flujo tenga
+    `transit_schedule`). Ambos legs usan el mismo modo."""
     attributes = dict(person.draft_attributes)
     attributes["householdId"] = hid
     attributes.setdefault("subpopulation", "person")
@@ -711,12 +743,16 @@ def _plan_for(person: PersonDraft, hid: str, px: float, py: float,
             "zone_points?)")
     dx, dy = zone_points[dest]
 
+    leg_mode = (
+        "walk"
+        if math.hypot(dx - px, dy - py) < walk_threshold_m
+        else mode)
     d_work, dep_home = draw_end_times(purpose, typicals, rng)
     return PersonPlan(pid=person.pid, attributes=attributes, plan=[
         Act(type="home", x=px, y=py, end_time=dep_home),
-        Leg(mode=mode, dep_time=dep_home),
+        Leg(mode=leg_mode, dep_time=dep_home),
         Act(type=purpose, x=dx, y=dy, end_time=d_work),
-        Leg(mode=mode, dep_time=d_work),
+        Leg(mode=leg_mode, dep_time=d_work),
         Act(type="home", x=px, y=py)])
 
 

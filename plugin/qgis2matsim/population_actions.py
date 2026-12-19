@@ -47,6 +47,7 @@ from qgis.gui import (QgsFieldComboBox, QgsFileWidget, QgsMapLayerComboBox)
 from .plugin_tasks import _CallbackTask
 from .qt_compat import GEOMETRY_POLYGON
 from .population_logic import (
+    INDEC_VARIABLE_PREFIXES,
     PopulationError,
     PopulationInputs,
     cached_globfp_index,
@@ -265,17 +266,32 @@ def _wkt_of_geometry(feature, transform):
     return geometry.constGet().asWkt()
 
 
+def _default_variable_fields(layer):
+    """Allowlist default de variables censales: campos de la capa cuyo nombre
+    empieza con `INDEC_VARIABLE_PREFIXES` (``PERSONA_``/``HOGAR_``)."""
+    if layer is None:
+        return ()
+    return tuple(
+        str(name) for name in layer.fields().names()
+        if str(name).startswith(INDEC_VARIABLE_PREFIXES))
+
+
 def extract_radios(layer, *, zone_field, population_field,
                    households_field="", attractor_field="",
-                   variables_fields=(),
+                   variables_fields=None,
                    population_mode=POPULATION_MODE_POPULATION):
     """Radios → dicts planos (GUI): zone_id, population, variables y WKT.
 
     SOLO los campos listados en ``variables_fields`` pasan como variables
-    del censo (allowlist explícita: nada de passthrough silencioso). El
-    spec default de `population_logic` NO consume variables (semilla
-    degenerada uniforme 1-4); mapearlas es para un `spec` de
-    `build_dims_from_variables` (H6/documentado allí).
+    del censo (allowlist explícita: nada de passthrough silencioso). Si
+    ``variables_fields`` es ``None`` (default), la allowlist son los campos
+    de la capa que empiezan con `INDEC_VARIABLE_PREFIXES` (``PERSONA_`` /
+    ``HOGAR_``); el caller puede pasar su propia lista para reemplazarla.
+    Los campos mapeados a otros roles (``zone_field``, ``population_field``,
+    ``households_field``, ``attractor_field``) nunca pasan como variables.
+    `run_pipeline` resuelve esas variables INDEC en dimensiones del IPU con
+    `resolve_indec_dims` (sin variables INDEC: semilla degenerada uniforme
+    1-4 y planes home únicos).
 
     ``population_mode``: ``"population"`` (default, el campo se castea a int)
     o ``"density_ha"`` / ``"density_km2"`` (el campo es densidad y
@@ -291,6 +307,8 @@ def extract_radios(layer, *, zone_field, population_field,
     if population_mode not in POPULATION_MODES:
         raise PopulationError(
             f"Modo de población desconocido: {population_mode!r}.")
+    if variables_fields is None:
+        variables_fields = _default_variable_fields(layer)
     rows, attractors, warnings = [], {}, []
     transform = _transform_for(layer)
     dropped_geo = dropped_id = 0
@@ -534,6 +552,12 @@ class PopulationDialog(QDialog):
         form = QFormLayout()
         # --- radios
         self.radiosCombo = _layer_combo()
+        self.radiosCombo.setToolTip(
+            "Capa de radios censales (polígonos con id de zona y población). "
+            "Las variables censales INDEC de la capa cuyo nombre empiece con "
+            "PERSONA_ o HOGAR_ se toman como marginales automáticos de "
+            "ocupación, estudio y tamaño de hogar; el resto de campos no "
+            "pasa al flujo.")
         form.addRow("Capa de radios censales", self.radiosCombo)
         self.zoneField = _field_combo()
         self.zoneField.setToolTip(
@@ -963,6 +987,7 @@ class PopulationDialog(QDialog):
             population_field=self.populationField.currentField(),
             households_field=self.householdsField.currentField() or "",
             attractor_field=self.attractorField.currentField() or "",
+            variables_fields=_default_variable_fields(radios_layer),
             population_mode=self._current_population_mode())
         buildings_rows, bwarn = extract_buildings(
             buildings_layer,

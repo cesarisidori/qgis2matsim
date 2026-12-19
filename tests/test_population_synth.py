@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import time
 
@@ -445,6 +446,52 @@ def test_nonconvergence_reported_as_ps_w012():
     weights, rep = fit_ipu_report(_seed(), [zone], DIMS, max_iter=1, tol=1e-9)
     assert any("PS-W012" in r and "hard" in r and "residual" in r for r in rep)
     assert len(weights["hard"]) == 5  # best effort igual devuelve pesos
+
+
+def test_rake_stationary_rank_deficient_best_effort_no_nan():
+    """Zona real 820843322: sistema de rango deficiente (seed alternada).
+
+    Antes: la búsqueda lineal aceptaba pasos con igualdad (`f_new <= base`)
+    y λ divergía; el fallback IPF producía inf*0=nan y `integerize` reventaba.
+    """
+    def ident(categories):
+        allowed = set(categories)
+
+        def matches(value):
+            label = str(value) if value is not None else None
+            return label if label in allowed else None
+
+        return matches
+
+    dims = [
+        DimensionSpec("hh_size", "households",
+                      ("1", "2", "3", "4", "5", "6"), ident("123456")),
+        DimensionSpec("employed", "persons", ("yes", "no"),
+                      ident(("yes", "no"))),
+        DimensionSpec("is_student", "persons", ("yes", "no"),
+                      ident(("yes", "no"))),
+    ]
+    zone = ControlZone(
+        zone_id="820843322",
+        total_households=202,
+        marginals={
+            "hh_size": {"1": 39, "2": 47, "3": 37, "4": 38, "5": 28,
+                        "6": 13},
+            "employed": {"yes": 88, "no": 114},
+            "is_student": {"yes": 133, "no": 69},
+        },
+    )
+    seed = degenerate_seed([zone], dims)
+    assert len(seed) == 6
+    weights, report = fit_ipu_report(seed, [zone], dims)
+    zone_weights = weights["820843322"]
+    assert len(zone_weights) == 6
+    assert all(math.isfinite(w) and w >= 0.0 for w in zone_weights)
+    assert any("PS-W012" in r and "no convergió" in r and "residual" in r
+               for r in report)
+    # integerize/synthesize_zone no revienta (sin nan hacia integerize)
+    out = synthesize_zone(zone, seed, dims)
+    assert len(out) == 202
 
 
 def test_negative_seed_weight_rejected_by_synthesize():
