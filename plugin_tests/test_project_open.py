@@ -21,7 +21,6 @@ for _path in (REPO / "src", REPO / "plugin"):
 
 from matsimkit.project_session import PROJECT_FILENAME, read_project_meta  # noqa: E402
 from qgis2matsim import import_logic, project_actions  # noqa: E402
-
 FIXTURES = REPO / "tests" / "fixtures"
 
 
@@ -318,6 +317,8 @@ def test_select_project_location_pasa_options_validas(qgis_app, tmp_path):
     _qgis()
     from qgis.PyQt.QtWidgets import QFileDialog
 
+    from qgis2matsim.qt_compat import as_int
+
     chosen = str(tmp_path / "proj")
     with mock.patch.object(
             QFileDialog, "getExistingDirectory",
@@ -330,7 +331,7 @@ def test_select_project_location_pasa_options_validas(qgis_app, tmp_path):
     assert args[2] == str(tmp_path)
     options = _dialog_options(mocked.call_args)
     assert options is not None
-    assert int(options) & int(QFileDialog.Option.ShowDirsOnly)
+    assert as_int(options) & as_int(QFileDialog.Option.ShowDirsOnly)
 
     with mock.patch.object(
             QFileDialog, "getExistingDirectory", return_value=""):
@@ -344,6 +345,8 @@ def test_slot_abre_con_la_carpeta_elegida_en_el_dialogo(qgis_app, tmp_path):
     from qgis.PyQt.QtWidgets import QFileDialog
     from qgis.core import QgsProject
 
+    from qgis2matsim.qt_compat import as_int
+
     proj, _scenario, _gpkg = _build_project(tmp_path)
     plugin = _FakePlugin(str(proj))
     _clear_layers()
@@ -355,7 +358,7 @@ def test_slot_abre_con_la_carpeta_elegida_en_el_dialogo(qgis_app, tmp_path):
         mocked.assert_called_once()
         options = _dialog_options(mocked.call_args)
         assert options is not None
-        assert int(options) & int(QFileDialog.Option.ShowDirsOnly)
+        assert as_int(options) & as_int(QFileDialog.Option.ShowDirsOnly)
         assert plugin.iface.bar.critical == []
         assert plugin.migration_prompts == []
         names = {layer.name()

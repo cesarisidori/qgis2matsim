@@ -305,6 +305,36 @@ def test_slot_overwrite_libera_las_capas_del_gpkg_antes_de_crear(
         _clear_project_layers()
 
 
+def test_load_project_layers_no_deja_la_conexion_sqlite_abierta(
+        qgis_app, tmp_path):
+    """Regresión (WinError 32 al reemplazar el GPKG): la conexión temporal
+    de la migración `ensure_columns` debe cerrarse al salir. En Python 3.12
+    `Connection.execute` crea un cursor que forma un ciclo con la conexión,
+    así que sin `close()` el archivo queda retenido hasta que pase el GC."""
+    _qgis()
+    import gc
+    import sqlite3 as _sqlite3
+
+    paths = create_project(str(tmp_path), "Migracion", "EPSG:2154")
+    _clear_project_layers()
+    gc.disable()
+    try:
+        gc.collect()
+        loaded, missing = project_actions.load_project_layers(paths)
+        assert loaded == ["mk_nodes", "mk_links"] and missing == []
+        removed = project_actions.release_project_gpkg(paths)
+        assert removed == 2
+        # Sin GC en vuelo: la conexión de la migración solo dejó de
+        # retener el GPKG si se cerró (refcounting), no si se esperó al GC.
+        os.replace(paths.gpkg_path, paths.gpkg_path + ".probe")
+        os.replace(paths.gpkg_path + ".probe", paths.gpkg_path)
+        assert not [o for o in gc.get_objects()
+                    if isinstance(o, _sqlite3.Connection)]
+    finally:
+        gc.enable()
+        _clear_project_layers()
+
+
 def test_dialogo_pide_confirmacion_antes_de_crear_con_crs_geografico(
         qgis_app, tmp_path, monkeypatch):
     _qgis()

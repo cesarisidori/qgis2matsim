@@ -667,7 +667,11 @@ def add_gpkg_layers(gpkg_path, layer_names):
 
         import sqlite3 as _sqlite3
 
-        ensure_columns(_sqlite3.connect(gpkg_path))
+        conn = _sqlite3.connect(gpkg_path)
+        try:
+            ensure_columns(conn)
+        finally:
+            conn.close()
     except Exception:  # noqa: BLE001 - sin migración, edit_session la aplica igual
         pass
     project = QgsProject.instance()
