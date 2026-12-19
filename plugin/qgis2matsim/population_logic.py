@@ -80,6 +80,7 @@ import shutil
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
 
@@ -120,6 +121,7 @@ from matsimkit.population_writer import PersonPlan, write_population
 
 __all__ = [
     "GLOBFP_ARTICLE_IDS",
+    "GLOBFP_ALLOWED_HOSTS",
     "GLOBFP_README_URL",
     "PopulationError",
     "KEY_GLOBFP_SHP",
@@ -161,6 +163,7 @@ __all__ = [
     "globfp_tiles_for_bbox",
     "fetch_globfp_index",
     "parse_globfp_index",
+    "validate_globfp_download_url",
     "validate_bbox",
     "save_population_settings",
     "stored_population_settings",
@@ -881,14 +884,16 @@ def build_control_zones(radios, spec_resolved, *, notes=None):
 
     - total_households: ``radio.households`` si el radio lo trae; si no, la
       suma de los marginales COMPLETOS de la primera dimensión de hogar; si
-      tampoco, ``max(1, round(population / 2.8))`` (promedio documentado).
+      tampoco, ``max(1, round(population / 2.5))`` (promedio documentado en
+      `DEFAULT_HH_SIZE_MEAN`).
     - Marginales de hogares: si el radio trae TODAS las variables mapeadas de
       la dimensión, se usan (valores enteros ≥ 0); si falta aunque sea una, la
       dimensión se reparte (cuasi) uniforme para esa zona (all-or-nothing: no
       se usa un marginal parcial).
     - Marginales de personas (HOGARES CON PRESENCIA, no personas): igual
       all-or-nothing; además si un marginal excede `total_households` se acota
-      al total y se agrega un warning a ``notes`` (si se pasó una lista). La
+      al total y se agrega un warning a ``notes`` (si se pasó una lista). Un
+      marginal NEGATIVO se acota a 0 y también se avisa en ``notes``. La
       lista opcional ``notes`` no cambia la firma de retorno (los callers que
       esperan la lista de zonas siguen igual); `run_pipeline` la pasa para
       volcar los avisos al reporte.
@@ -917,7 +922,15 @@ def build_control_zones(radios, spec_resolved, *, notes=None):
             if vals is not None:
                 counts = {}
                 for cat, v in zip(cats, vals):
-                    count = max(0, round(float(v)))
+                    raw = float(v)
+                    if raw < 0:
+                        if notes is not None:
+                            notes.append(
+                                f"marginal '{name}/{cat}' ({raw:g}) es "
+                                "negativo: se acota a 0")
+                        count = 0
+                    else:
+                        count = round(raw)
                     if spec["table"] != "households" \
                             and count > total:
                         if notes is not None:
@@ -959,6 +972,12 @@ GLOBFP_ARTICLE_IDS = (
 )
 #: readme del dataset (Metadatos y licencia CC BY 4.0).
 GLOBFP_README_URL = "https://zenodo.org/records/15487037"
+#: Hosts permitidos para `download_url` del índice 3D-GloBFP (esquema
+#: https obligatorio). Los `download_url` que devuelve la API v2 de figshare
+#: son de ``ndownloader.figshare.com``; se admite además el dominio
+#: ``figshare.com`` (y su alias www) pero ningún otro host.
+GLOBFP_ALLOWED_HOSTS = ("figshare.com", "www.figshare.com",
+                        "ndownloader.figshare.com")
 FIGSHARE_API = "https://api.figshare.com/v2/articles/{aid}/files?limit=1000"
 GLOBFP_USER_AGENT = "qgis2matsim-plugin/1.0"
 
@@ -994,9 +1013,13 @@ def cached_globfp_index(cache_dir=None, *, max_age_s=GLOBFP_CACHE_TTL_S,
     if fresh:
         try:
             with open(cache_path, encoding="utf-8") as fh:
-                return parse_globfp_index(json.load(fh))
+                cached_raw = json.load(fh)
         except (OSError, ValueError):
-            pass  # caché corrupto: se re-descarga
+            cached_raw = None  # caché corrupto: se re-descarga
+        if cached_raw is not None:
+            # Una URL inválida en la caché local también se valida (no se
+            # traga como "caché corrupto"): PopulationError sale accionable.
+            return parse_globfp_index(cached_raw)
     raw = []
     for aid in GLOBFP_ARTICLE_IDS:
         if should_cancel is not None and should_cancel():
@@ -1004,6 +1027,11 @@ def cached_globfp_index(cache_dir=None, *, max_age_s=GLOBFP_CACHE_TTL_S,
         raw.extend(fetch_globfp_index((aid,), timeout=timeout))
     if should_cancel is not None and should_cancel():
         return None
+    # Validar/parsear ANTES de escribir la caché: un índice remoto con una
+    # URL inválida falla accionable y no queda cacheado (los reintentos no
+    # quedan atrapados en la caché inválida hasta que expire el TTL).
+    index = parse_globfp_index(raw)
+    tmp = ""
     try:
         os.makedirs(os.path.dirname(cache_path), exist_ok=True)
         fd, tmp = tempfile.mkstemp(suffix=".json",
@@ -1011,9 +1039,16 @@ def cached_globfp_index(cache_dir=None, *, max_age_s=GLOBFP_CACHE_TTL_S,
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(raw, fh)
         os.replace(tmp, cache_path)
+        tmp = ""
     except OSError:
         pass  # sin caché: la descarga funciona igual
-    return parse_globfp_index(raw)
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return index
 
 
 def validate_bbox(bbox) -> tuple[float, float, float, float]:
@@ -1054,11 +1089,41 @@ def fetch_globfp_index(article_ids=GLOBFP_ARTICLE_IDS, *, timeout=60.0):
     return index
 
 
+def validate_globfp_download_url(url) -> str:
+    """Valida la URL de descarga de un tile 3D-GloBFP antes de tocar la red.
+
+    Exige esquema ``https://`` y un host de `GLOBFP_ALLOWED_HOSTS` (figshare /
+    ndownloader.figshare.com). Se aplica al parsear el índice (remoto o caché
+    local) y otra vez en `GlobfpDownloadTask._download` (defensa en
+    profundidad). Devuelve la URL original (sin recortes) si es válida.
+    """
+    raw = str(url or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise PopulationError(
+            f"URL de descarga 3D-GloBFP inválida ({raw!r}): {exc}.") from exc
+    if parsed.scheme.lower() != "https":
+        raise PopulationError(
+            f"URL de descarga 3D-GloBFP inválida ({raw!r}): se exige "
+            "esquema https://.")
+    host = (parsed.hostname or "").lower()
+    if host not in GLOBFP_ALLOWED_HOSTS:
+        raise PopulationError(
+            f"URL de descarga 3D-GloBFP con host no permitido ({host or raw!r}): "
+            f"solo se admite {', '.join(GLOBFP_ALLOWED_HOSTS)} por https://.")
+    return raw
+
+
 def parse_globfp_index(raw_files):
     """Lista cruda de figshare → {nombre_zip: {"bbox", "url", "size"}}.
 
     Los nombres válidos son ``<gridID>_<xmin>_<ymin>_<xmax>_<ymax>...zip``;
     las entradas que no matchean (world_grid.zip, readme.txt) se descartan.
+    La ``download_url`` de cada tile se valida con
+    `validate_globfp_download_url` (https + host permitido): una URL
+    inválida en el índice remoto o en el caché local corta con
+    `PopulationError` accionable, nunca se descarga.
     """
     out = {}
     for entry in raw_files or ():
@@ -1075,10 +1140,12 @@ def parse_globfp_index(raw_files):
             xmin, ymin, xmax, ymax = (float(p) for p in parts[1:5])
         except ValueError:
             continue  # world_grid, readme, etc.
+        url = validate_globfp_download_url(
+            str(entry.get("download_url") or ""))
         out[name] = {
             "grid_id": grid_id,
             "bbox": (xmin, ymin, xmax, ymax),
-            "url": str(entry.get("download_url") or ""),
+            "url": url,
             "size": int(entry.get("size") or 0),
         }
     return out
@@ -1168,9 +1235,19 @@ def _radios_from_dicts(rows):
             raise PopulationError(
                 f"El radio {zone_id!r} no tiene geometría materializada.")
         polygon = _from_wkt(sp, wkt, f"El radio {zone_id!r}")
-        variables = {str(k): float(v) for k, v in
-                     (row.get("variables") or {}).items()
-                     if isinstance(v, (int, float)) and not isinstance(v, bool)}
+        variables = {}
+        for key, value in (row.get("variables") or {}).items():
+            if not isinstance(value, (int, float)) \
+                    or isinstance(value, bool):
+                continue
+            number = float(value)
+            if not math.isfinite(number):
+                raise PopulationError(
+                    f"El radio {zone_id!r} tiene un valor no finito "
+                    f"({value!r}) en la variable '{key}': revisá el campo "
+                    "mapeado en la capa de radios (debe ser numérico y "
+                    "finito).")
+            variables[str(key)] = number
         hh = row.get("households")
         radios.append(Radio(
             zone_id, polygon, int(row["population"]),
@@ -1395,6 +1472,12 @@ def _xform_rings_bulk(rings, backend, src, dst, bulk):
     if transformed is None:          # backend que muta ``flat`` in-place
         transformed = flat
     transformed = list(transformed)
+    if len(transformed) != len(flat):
+        raise PopulationError(
+            f"3D-GloBFP: el backend de CRS devolvió {len(transformed)} "
+            f"coordenadas transformadas para {len(flat)} vértices "
+            f"(de {src} a {dst}): se esperaban {len(flat)}; revisá la "
+            "transformación.")
     out = []
     for start, end in spans:
         coords = []
@@ -1475,6 +1558,10 @@ def reproject_globfp_records(records, src_crs, dst_crs,
                     f"3D-GloBFP: registro {rec.bid!r} con geometría "
                     f"'{gt}' no reproyectable: el lector solo produce "
                     "polígonos de tile.")
+            if gt == "GeometryCollection" and not subs:
+                raise PopulationError(
+                    f"3D-GloBFP: registro {rec.bid!r} con GeometryCollection "
+                    "sin polígonos: no se puede reproyectar.")
             rings = []
             for sub in subs:
                 rings.append(sub.exterior)
@@ -1488,6 +1575,10 @@ def reproject_globfp_records(records, src_crs, dst_crs,
                 interiors = xformed[pos:pos + len(sub.interiors)]
                 pos += len(sub.interiors)
                 parts.append(sp.Polygon(exterior, interiors))
+            if not parts:
+                raise PopulationError(
+                    f"3D-GloBFP: registro {rec.bid!r} sin polígonos tras la "
+                    "reproyección: no se puede construir la geometría.")
             if single:
                 new = parts[0]
             else:
@@ -1745,7 +1836,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         od = load_od_matrix(inputs.od_csv)
     elif str(inputs.mode or "auto") == "od":
         raise PopulationError(
-            "Modo 'od': el CSV de matriz OD no se pudo leer.")
+            "Modo 'od': falta la ruta del CSV de matriz OD.")
     base_attractors = {
         r.zone_id: float(r.population) for r in radios}
     base_attractors.update(inputs.attractors or {})
@@ -1798,6 +1889,22 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         "households_ubicados": len(places),
         "od_rows": sum(len(m) for m in (od or {}).values()),
     }
+    plan_activities: dict[str, int] = {}
+    plan_modes: dict[str, int] = {}
+    for plan in plans:
+        for element in plan.plan:
+            activity_type = getattr(element, "type", None)
+            if activity_type is not None:
+                plan_activities[activity_type] = \
+                    plan_activities.get(activity_type, 0) + 1
+                continue
+            mode = getattr(element, "mode", None)
+            if mode is not None:
+                plan_modes[mode] = plan_modes.get(mode, 0) + 1
+    building_sources: dict[str, int] = {}
+    for building in buildings:
+        building_sources[building.source] = \
+            building_sources.get(building.source, 0) + 1
     if not od:
         warnings.append(
             "Sin matriz OD: destinos por modelo gravitario "
@@ -1831,6 +1938,12 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
                       in spec_resolved.items()},
         "heights": dict(heights_report.height_sources)
         if heights_report is not None else {},
+        "plan_summary": {
+            "plans": len(plans),
+            "activities": plan_activities,
+            "modes": plan_modes,
+        },
+        "building_sources": building_sources,
     }
     if attractor_report is not None:
         report["attractors"] = attractor_report

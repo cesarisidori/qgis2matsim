@@ -437,7 +437,7 @@ def test_build_control_zones_partial_zone_dim_uses_uniform():
         "variables": partial})()
     zones = pl.build_control_zones([radio], resolved)
     zone = zones[0]
-    assert zone.total_households == 40  # fallback población/2.8, no suma 5
+    assert zone.total_households == 40  # fallback población/2.5, no suma 5
     marg = zone.marginals["hh_size"]
     assert set(marg) == set(hh_spec["categories"])
     assert sum(marg.values()) == 40
@@ -675,8 +675,10 @@ def test_globfp_known_tile_373():
 
 def test_globfp_prefers_largest_overlap_and_rejects_disjoint():
     index = pl.parse_globfp_index([
-        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373"),
-        _tile("372_-65.0_-35.0_-62.5_-32.5_AR.zip", "u372"),
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/373"),
+        _tile("372_-65.0_-35.0_-62.5_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/372"),
     ])
     # el bbox cae íntegro en 373: ese gana aunque 372 sea de id menor
     assert pl.globfp_tile_for_bbox((-61.0, -33.7, -60.5, -33.0), index)[0] \
@@ -691,7 +693,8 @@ def test_parse_globfp_index_skips_non_tiles():
     index = pl.parse_globfp_index([
         {"name": "readme.txt", "download_url": "x", "size": 1},
         {"name": "malo.zip", "download_url": "x", "size": 1},
-        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u"),
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/373"),
     ])
     assert list(index) == ["373_-61.25_-33.75_-60.0_-32.5_AR.zip"]
 
@@ -781,8 +784,10 @@ def test_validate_bbox_rules():
 
 def test_globfp_parse_skips_malformed_and_tie_breaks_by_grid_id():
     index = pl.parse_globfp_index([
-        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373"),
-        _tile("99_-61.25_-33.75_-60.0_-32.5_AR.zip", "u99"),
+        _tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/373"),
+        _tile("99_-61.25_-33.75_-60.0_-32.5_AR.zip",
+              "https://ndownloader.figshare.com/files/99"),
         {"name": "world_grid.zip", "download_url": "x", "size": 1},
         {"name": "readme.txt", "download_url": "x", "size": 1},
         {"name": "malo_de_verdad.zip", "download_url": "x", "size": 1},
@@ -796,7 +801,7 @@ def test_globfp_parse_skips_malformed_and_tie_breaks_by_grid_id():
     # solapamiento idéntico (bbox idéntico): gana el grid_id numérico MENOR
     gid, url = pl.globfp_tile_for_bbox((-61.0, -33.5, -60.5, -33.0), index)
     assert gid == 99
-    assert url == "u99"
+    assert url == "https://ndownloader.figshare.com/files/99"
 
 
 def test_cached_globfp_index_roundtrip(tmp_path, monkeypatch):
@@ -805,7 +810,8 @@ def test_cached_globfp_index_roundtrip(tmp_path, monkeypatch):
 
     def fake_fetch(article_ids, timeout=60.0):
         calls.append(list(article_ids))
-        return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip", "u373")]
+        return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+                      "https://ndownloader.figshare.com/files/373")]
 
     monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
     cache_dir = str(tmp_path / "cache")
@@ -1383,3 +1389,188 @@ def test_reproject_globfp_records_nan_coordinates_raise():
             pl.reproject_globfp_records([record], "EPSG:4326", CRS)
     finally:
         mk_crs.set_backend(None)   # restaura el default (pyproj) del suite
+
+
+# --------------------------------------------------------------------------- #
+# Ola 2: validaciones defensivas y hardening GloBFP
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_radios_from_dicts_rejects_non_finite_variables(bad):
+    rows = [_radio("R1", 0.0, 0.0, 10, variables={"PERSONA_X": bad})]
+    with pytest.raises(pl.PopulationError) as exc:
+        pl._radios_from_dicts(rows)
+    msg = str(exc.value)
+    assert "R1" in msg and "PERSONA_X" in msg and "finito" in msg
+
+
+def test_build_control_zones_negative_marginals_warn():
+    spec = [{
+        "name": "employed",
+        "table": "persons",
+        "categories": ("yes", "no"),
+        "variables": {"yes": "OCUP", "no": "NO_OCUP"},
+    }]
+    _, resolved = pl.build_dims_from_variables({}, spec)
+
+    def radio(variables):
+        return type("R", (), {
+            "zone_id": "R1", "population": 100, "households": 10,
+            "variables": variables})()
+
+    notes = []
+    zones = pl.build_control_zones(
+        [radio({"OCUP": -3, "NO_OCUP": 4})], resolved, notes=notes)
+    assert zones[0].marginals["employed"] == {"yes": 0, "no": 4}
+    assert notes == [
+        "marginal 'employed/yes' (-3) es negativo: se acota a 0"]
+
+
+def test_run_pipeline_od_mode_without_csv_message(tmp_path):
+    inputs = _inputs(tmp_path, mode="od", od_csv="")
+    with pytest.raises(pl.PopulationError) as exc:
+        pl.run_pipeline(inputs)
+    assert str(exc.value) == (
+        "Modo 'od': falta la ruta del CSV de matriz OD.")
+
+
+@pytest.mark.parametrize("failure", ["dump", "replace"])
+def test_cached_globfp_index_cleans_tmp_on_write_failure(
+        tmp_path, monkeypatch, failure):
+    def fake_fetch(article_ids, timeout=60.0):
+        return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+                      "https://ndownloader.figshare.com/files/373")]
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    if failure == "dump":
+        def boom(*_args, **_kwargs):
+            raise OSError("disco lleno")
+        monkeypatch.setattr(pl.json, "dump", boom)
+    else:
+        def boom(*_args, **_kwargs):
+            raise OSError("replace falló")
+        monkeypatch.setattr(pl.os, "replace", boom)
+    cache_dir = tmp_path / "cache"
+    index = pl.cached_globfp_index(str(cache_dir))
+    assert "373_-61.25_-33.75_-60.0_-32.5_AR.zip" in index
+    assert not os.path.exists(pl.globfp_cache_path(str(cache_dir)))
+    leftovers = [p.name for p in cache_dir.iterdir()] \
+        if cache_dir.is_dir() else []
+    assert leftovers == []
+
+
+def test_reproject_rejects_short_bulk_result():
+    import shapely
+    from matsimkit import crs as mk_crs
+
+    class _ShortBulkBackend:
+        name = "short-bulk-stub"
+
+        def transform(self, x, y, src, dst):
+            return (x, y)
+
+        def transform_points(self, src, dst, points):
+            return list(points)[:-1]
+
+        def epsg_of(self, crs):
+            return None
+
+        def to_wkt(self, crs):
+            return ""
+
+    poly = shapely.Polygon(
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)])
+    record = pl.GlobfpRecord("short", poly, 9.0)
+    mk_crs.set_backend(_ShortBulkBackend())
+    try:
+        with pytest.raises(pl.PopulationError) as exc:
+            pl.reproject_globfp_records([record], "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)
+    msg = str(exc.value)
+    assert "4 coordenadas" in msg and "5 vértices" in msg
+
+
+def test_reproject_rejects_geometry_collection_without_polygons():
+    import shapely
+    from matsimkit import crs as mk_crs
+
+    class _IdentityBackend:
+        name = "identity-stub"
+
+        def transform(self, x, y, src, dst):
+            return (x, y)
+
+        def epsg_of(self, crs):
+            return None
+
+        def to_wkt(self, crs):
+            return ""
+
+    collection = shapely.GeometryCollection([
+        shapely.LineString([(0.0, 0.0), (1.0, 1.0)])])
+    record = pl.GlobfpRecord("solo-lineas", collection, 5.0)
+    mk_crs.set_backend(_IdentityBackend())
+    try:
+        with pytest.raises(pl.PopulationError) as exc:
+            pl.reproject_globfp_records([record], "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)
+    msg = str(exc.value)
+    assert "solo-lineas" in msg and "GeometryCollection" in msg
+
+
+def test_parse_globfp_index_validates_download_url():
+    assert "ndownloader.figshare.com" in pl.GLOBFP_ALLOWED_HOSTS
+    tile = "373_-61.25_-33.75_-60.0_-32.5_AR.zip"
+    for bad_url in (
+            "http://ndownloader.figshare.com/files/1",
+            "https://evil.example/files/1",
+            "ftp://figshare.com/files/1"):
+        with pytest.raises(pl.PopulationError, match="URL de descarga"):
+            pl.parse_globfp_index([_tile(tile, bad_url)])
+    good = pl.parse_globfp_index([
+        _tile(tile, "https://figshare.com/ndownloader/files/1")])
+    assert good[tile]["url"] == "https://figshare.com/ndownloader/files/1"
+
+
+def test_validate_globfp_download_url_malformed_raises_population_error():
+    with pytest.raises(pl.PopulationError) as exc:
+        pl.validate_globfp_download_url("https://[::1")
+    assert "https://[::1" in str(exc.value)
+    assert type(exc.value) is pl.PopulationError
+
+
+def test_cached_globfp_index_does_not_cache_invalid_remote_index(
+        tmp_path, monkeypatch):
+    tile = "373_-61.25_-33.75_-60.0_-32.5_AR.zip"
+
+    def fake_fetch(article_ids, timeout=60.0):
+        return [_tile(tile, "https://evil.example/files/1")]
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    cache_dir = tmp_path / "cache"
+    with pytest.raises(pl.PopulationError, match="URL de descarga"):
+        pl.cached_globfp_index(str(cache_dir))
+    assert not os.path.exists(pl.globfp_cache_path(str(cache_dir)))
+    assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
+
+
+def test_cached_globfp_index_rejects_invalid_cached_url(
+        tmp_path, monkeypatch):
+    import json
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    tile = "373_-61.25_-33.75_-60.0_-32.5_AR.zip"
+    pl.globfp_cache_path(str(cache_dir))
+    (cache_dir / "globfp_index.json").write_text(
+        json.dumps([_tile(tile, "http://evil.example/files/1")]),
+        encoding="utf-8")
+
+    def must_not_fetch(*_args, **_kwargs):
+        raise AssertionError("no debió consultar la red con caché inválida")
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", must_not_fetch)
+    with pytest.raises(pl.PopulationError, match="URL de descarga"):
+        pl.cached_globfp_index(str(cache_dir))

@@ -1158,11 +1158,12 @@ def test_globfp_unzip_cancelado_antes_del_swap_no_lo_comitea(
 
 def test_globfp_download_persists_last_shp_as_dialog_default(
         qgis_app, tmp_path, monkeypatch):
-    """El .shp concreto descargado (`last_shp`) es el default del diálogo.
+    """Prioridad del default GloBFP: manual guardado > `last_shp` > `last_dir`.
 
-    Aunque `last_dir` tenga 2 tiles (su resolución es ambigua ⇒ default "")
-    y haya un `globfp_shp` viejo guardado, `_restore_settings` usa
-    `last_shp`, lo pre-marca y la casilla queda habilitada.
+    `_restore_settings` respeta la selección manual persistida
+    (`globfp_shp`); sin ella usa el `.shp` concreto del último tile
+    descargado (`last_shp`), aunque `last_dir` tenga 2 tiles (ambiguo ⇒
+    default "").
     """
     import io
     import urllib.request
@@ -1201,8 +1202,504 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
     (target / "tile_999" / "otro.shp").touch()
     assert pa.default_globfp_shp(settings) == ""
 
+    # selección manual guardada: pisa al last_shp del último tile
     dialog = pa.PopulationDialog(None, None, settings=settings)
-    assert dialog.globfpWidget.filePath() == last_shp
+    assert dialog.globfpWidget.filePath() == str(tmp_path / "viejo.shp")
     assert dialog.useGlobfp.isChecked()
-    assert dialog.useGlobfp.isEnabled()
     dialog.hide()
+    # sin selección manual guardada, el default es el .shp concreto del tile
+    del settings.values[pl.KEY_GLOBFP_SHP]
+    dialog2 = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog2.globfpWidget.filePath() == last_shp
+    assert dialog2.useGlobfp.isChecked()
+    assert dialog2.useGlobfp.isEnabled()
+    dialog2.hide()
+
+
+# --------------------------------------------------------------------------- #
+# Ola 2: persistencia, UI, atribución y hardening de tareas
+# --------------------------------------------------------------------------- #
+
+class _FakeMessageBox:
+    """Captura texto/detalle del QMessageBox de `_show_done`."""
+
+    last = None
+
+    def __init__(self, parent=None):
+        self.icon = None
+        self.title = ""
+        self.text = ""
+        self.detailed = ""
+        self.executed = False
+        type(self).last = self
+
+    def setIcon(self, icon):
+        self.icon = icon
+
+    def setWindowTitle(self, title):
+        self.title = title
+
+    def setText(self, text):
+        self.text = text
+
+    def setDetailedText(self, detailed):
+        self.detailed = detailed
+
+    def exec(self):
+        self.executed = True
+        return 0
+
+
+def _pipeline_result(tmp_path, **overrides):
+    """Resultado real de `run_pipeline` con una radio y un edificio."""
+    inputs = pl.PopulationInputs(
+        radios=({"zone_id": "R1", "population": 10,
+                 "wkt": "POLYGON((0 0, 500 0, 500 500, 0 500, 0 0))"},),
+        buildings=({"bid": "b1",
+                    "wkt": "POLYGON((10 10, 22 10, 22 22, 10 22, 10 10))",
+                    "height_m": 9.0, "source": "overture"},),
+        crs="EPSG:32719", out_dir=str(tmp_path), crs_confirmed=True)
+    result = pl.run_pipeline(inputs, rng_seed=None)
+    report = result["report"]
+    for key, value in overrides.items():
+        if key == "heights":
+            report["heights"] = dict(value)
+        elif key == "warnings":
+            report["warnings"] = list(value)
+        else:
+            report[key] = value
+    return result
+
+
+def test_show_done_report_sections_attribution_and_message(
+        qgis_app, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    result = _pipeline_result(
+        out, heights={"globfp": 2, "overture": 1},
+        warnings=["aviso uno", "aviso dos"])
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    dialog._show_done(result)
+    box = _FakeMessageBox.last
+    assert box is not None and box.executed
+    report_text = (out / "population_report.txt").read_text(
+        encoding="utf-8")
+    for expected in (
+            "Alturas:", "globfp: 2", "Atractores:",
+            "no aptos:", "descartados fuera de radios:",
+            "Filas OD:", "Planes y modos:", "home=", "work=",
+            "education=", "walk=", "car=",
+            "CC BY 4.0 (3D-GloBFP)", "Overture (ODbL)",
+            "Avisos: 2", "- aviso uno", "- aviso dos"):
+        assert expected in report_text, expected
+    assert "Avisos: 2" in box.text
+    assert "ver population_report.txt" in box.text
+    assert "CC BY 4.0 (3D-GloBFP)" in box.detailed
+    dialog.hide()
+
+
+def test_show_done_falls_back_to_xml_for_plan_and_mode_counts(
+        qgis_app, tmp_path, monkeypatch):
+    import gzip
+
+    out = tmp_path / "out_xml"
+    out.mkdir()
+    pop = out / "population.xml.gz"
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<population>\n'
+        '  <person id="p1"><plan selected="yes">'
+        '<activity type="home" x="0" y="0" end_time="08:00:00"/>'
+        '<leg mode="walk"/>'
+        '<activity type="work" x="1" y="1" end_time="16:00:00"/>'
+        '<leg mode="walk"/>'
+        '<activity type="home" x="0" y="0"/>'
+        '</plan></person>\n'
+        '</population>\n')
+    with gzip.open(pop, "wt", encoding="utf-8") as fh:
+        fh.write(xml)
+    result = {
+        "population_path": str(pop),
+        "report": {
+            "counts": {"radios": 1, "buildings_apt": 1, "households": 1,
+                       "persons": 1, "plans": 1, "od_rows": 0},
+            "allocation": {"buildings_not_apt": 0,
+                           "buildings_discarded": 0},
+            "heights": {},
+            "warnings": [],
+        },
+    }
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    dialog._show_done(result)
+    report_text = (out / "population_report.txt").read_text(
+        encoding="utf-8")
+    assert "- planes: 1" in report_text
+    assert "home=2, work=1, education=0" in report_text
+    assert "walk=2, car=0" in report_text
+    assert "CC BY 4.0 (3D-GloBFP)" not in report_text
+    assert "Overture (ODbL)" not in report_text
+    assert "Avisos: 0" in _FakeMessageBox.last.text
+    dialog.hide()
+
+
+def test_show_done_omits_report_reference_when_write_fails(
+        qgis_app, tmp_path, monkeypatch):
+    missing_dir = tmp_path / "no_existe"
+    result = {
+        "population_path": str(missing_dir / "population.xml.gz"),
+        "report": {
+            "counts": {"radios": 1, "buildings_apt": 1, "households": 1,
+                       "persons": 1, "plans": 1, "od_rows": 0},
+            "allocation": {"buildings_not_apt": 0,
+                           "buildings_discarded": 0},
+            "warnings": ["un aviso"],
+        },
+    }
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    dialog._show_done(result)
+    box = _FakeMessageBox.last
+    assert "Avisos: 1" in box.text
+    assert "ver population_report.txt" not in box.text
+    assert not (missing_dir / "population_report.txt").exists()
+    dialog.hide()
+
+
+def test_extract_buildings_source_field_controls_overture_attribution(
+        qgis_app, tmp_path, monkeypatch):
+    """Sólo `source="overture"` en la capa habilita la atribución ODbL."""
+    QgsProject.instance().setCrs(
+        QgsCoordinateReferenceSystem("EPSG:32719"))
+    bld_overture = _layer_with_fields("bld_overture", [
+        ("source", QVariant.String)])
+    _add_poly(bld_overture, 10.0, 10.0, ["overture"], width=12, height=12)
+    bld_other = _layer_with_fields("bld_other", [
+        ("source", QVariant.String)])
+    _add_poly(bld_other, 10.0, 10.0, ["osm"], width=12, height=12)
+    bld_none = _layer_with_fields("bld_none", [
+        ("altura", QVariant.Double)])
+    _add_poly(bld_none, 10.0, 10.0, [9.0], width=12, height=12)
+
+    rows_over, _ = pa.extract_buildings(
+        bld_overture, height_field="", floors_field="")
+    rows_other, _ = pa.extract_buildings(
+        bld_other, height_field="", floors_field="")
+    rows_none, _ = pa.extract_buildings(
+        bld_none, height_field="", floors_field="")
+    assert rows_over[0]["source"] == "overture"
+    assert rows_other[0]["source"] == "user"
+    assert rows_none[0]["source"] == "user"
+
+    radio = {
+        "zone_id": "R1", "population": 10,
+        "wkt": "POLYGON((0 0, 500 0, 500 500, 0 500, 0 0))",
+    }
+
+    def run_with(rows, out):
+        inputs = pl.PopulationInputs(
+            radios=(radio,), buildings=tuple(rows), crs="EPSG:32719",
+            out_dir=str(out), crs_confirmed=True)
+        return pl.run_pipeline(inputs, rng_seed=None)
+
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    out_over = tmp_path / "out_over"
+    out_over.mkdir()
+    dialog._show_done(run_with(rows_over, out_over))
+    text_over = (out_over / "population_report.txt").read_text(
+        encoding="utf-8")
+    assert "Overture (ODbL)" in text_over
+
+    out_none = tmp_path / "out_none"
+    out_none.mkdir()
+    result_none = run_with(rows_none, out_none)
+    result_none["report"]["heights"] = {"globfp": 1}
+    dialog._show_done(result_none)
+    text_none = (out_none / "population_report.txt").read_text(
+        encoding="utf-8")
+    assert "Overture (ODbL)" not in text_none
+    assert "CC BY 4.0 (3D-GloBFP)" in text_none
+    dialog.hide()
+
+
+def test_qt_compat_standard_helpers_are_public_single_source(qgis_app):
+    from qgis2matsim import eqasim_actions as ea
+    from qgis2matsim import qt_compat
+
+    assert qt_compat._standard_icon is qt_compat.standard_icon
+    assert qt_compat._standard_button is qt_compat.standard_button
+    assert pa.standard_icon is qt_compat.standard_icon
+    assert pa.standard_button is qt_compat.standard_button
+    assert ea.standard_button is qt_compat.standard_button
+    assert ea._standard_button is qt_compat.standard_button
+    assert qt_compat.standard_icon("Information")
+    assert qt_compat.standard_button("Yes") != qt_compat.standard_button("No")
+
+
+def test_attractors_layer_change_guard_ignores_duplicate_signal(qgis_app):
+    layer = _layer_with_fields("atr_guard", [
+        ("cat", QVariant.String), ("cap", QVariant.Double)])
+    QgsProject.instance().addMapLayer(layer)
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    try:
+        idx = dialog.attractorsCombo.findText(layer.name())
+        assert idx >= 0
+        dialog.attractorsCombo.setCurrentIndex(idx)
+        assert dialog._last_attractors_layer is layer
+        dialog.attractorCategoryField.setField("cap")
+        # segundo disparo para la MISMA capa: no re-ancla ni pisa el campo
+        dialog._on_attractors_layer_changed(layer)
+        assert dialog.attractorCategoryField.currentField() == "cap"
+    finally:
+        dialog.hide()
+        QgsProject.instance().removeMapLayer(layer.id())
+
+
+def test_globfp_dialog_headless_submit_runs_callbacks(
+        qgis_app, tmp_path, monkeypatch):
+    class _FakeTask:
+        fallo = False
+
+        def __init__(self, *args, **kwargs):
+            self.shp_paths = [str(tmp_path / "tile.shp")]
+            self.finished_with = None
+
+        def run(self):
+            return not type(self).fallo
+
+        def finished(self, result):
+            self.finished_with = result
+
+    monkeypatch.setattr(pa, "GlobfpDownloadTask", _FakeTask)
+    dialog = pa.GlobfpDialog(None, None, settings=_FakeSettings())
+    calls = []
+    dialog._on_done = lambda: calls.append("done")
+    dialog._on_fail = lambda: calls.append("fail")
+    dialog.dirWidget.setFilePath(str(tmp_path))
+    dialog._submit((-60.5, -33.7, -60.1, -33.0))
+    assert calls == ["done"]
+    dialog.task = None
+    _FakeTask.fallo = True
+    dialog._submit((-60.5, -33.7, -60.1, -33.0))
+    assert calls == ["done", "fail"]
+    dialog.hide()
+
+
+def test_globfp_dialog_done_message_points_to_dialog_field(
+        qgis_app, tmp_path, monkeypatch):
+    dialog = pa.GlobfpDialog(None, None, settings=_FakeSettings())
+
+    class _FakeTask:
+        shp_paths = [str(tmp_path / "tile.shp")]
+
+    dialog.task = _FakeTask()
+    shown = []
+    monkeypatch.setattr(
+        pa.QMessageBox, "information",
+        staticmethod(lambda parent, title, text: shown.append(text)))
+    dialog._on_done()
+    assert shown
+    assert "Alturas 3D-GloBFP (.shp, opcional)" in shown[0]
+    dialog.hide()
+
+
+def test_population_dialog_button_text_and_fast_field_validation(
+        qgis_app, tmp_path, monkeypatch):
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    radios = _layer_with_fields("radios_fast", [
+        ("id", QVariant.String), ("pob", QVariant.Int)])
+    _add_poly(radios, 0.0, 0.0, ["R1", 10])
+    buildings = _layer_with_fields("buildings_fast", [
+        ("bid", QVariant.String)])
+    _add_poly(buildings, 10.0, 10.0, ["B1"])
+    QgsProject.instance().addMapLayer(radios)
+    QgsProject.instance().addMapLayer(buildings)
+    called = []
+
+    def fake_extract_radios(*args, **kwargs):
+        called.append(True)
+        return [], {}, []
+
+    monkeypatch.setattr(pa, "extract_radios", fake_extract_radios)
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    try:
+        assert dialog.okButton.text() == "Generar población"
+        dialog.radiosCombo.setLayer(radios)
+        dialog.buildingsCombo.setLayer(buildings)
+        dialog.crsConfirm.setChecked(True)
+        dialog.outWidget.setFilePath(str(tmp_path))
+        dialog.zoneField.setField("")
+        dialog.populationField.setField("pob")
+        with pytest.raises(pl.PopulationError, match="zone id"):
+            dialog._build_inputs()
+        assert called == []
+        dialog.zoneField.setField("id")
+        dialog.populationField.setField("")
+        with pytest.raises(pl.PopulationError, match="población"):
+            dialog._build_inputs()
+        assert called == []
+        dialog.hide()
+    finally:
+        QgsProject.instance().removeMapLayer(radios.id())
+        QgsProject.instance().removeMapLayer(buildings.id())
+
+
+def test_callback_task_detach_skips_callbacks(qgis_app):
+    from qgis2matsim.plugin_tasks import _CallbackTask
+
+    done, failed = [], []
+    task = _CallbackTask("prueba", lambda: 42,
+                         done.append, failed.append)
+    task.detach()
+    assert task.run() is True
+    task.finished(True)
+    assert done == [] and failed == []
+
+
+def test_population_dialog_shutdown_uses_public_detach_and_cancel(qgis_app):
+    class _FakeTask:
+        detach_called = False
+        cancel_called = False
+
+        def detach(self):
+            self.detach_called = True
+
+        def cancel(self):
+            self.cancel_called = True
+
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    fake = _FakeTask()
+    dialog.task = fake
+    dialog.shutdown()
+    assert fake.detach_called and fake.cancel_called
+    assert dialog.task is None
+    dialog.hide()
+
+
+def test_globfp_run_logs_outside_worker(qgis_app, tmp_path, monkeypatch):
+    logs = []
+    monkeypatch.setattr(
+        pa.QgsMessageLog, "logMessage",
+        staticmethod(lambda *args, **kwargs: logs.append(args)))
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("red caída")
+
+    monkeypatch.setattr(pa, "cached_globfp_index", boom)
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    assert task.run() is False
+    assert logs == []  # worker sin QgsMessageLog
+    assert "red caída" in task.error_msg
+    task.finished(False)
+    assert logs and "falló" in logs[0][0]
+
+
+def test_globfp_rejects_bad_url_before_network_and_cached_local(
+        qgis_app, tmp_path, monkeypatch):
+    import json
+    import urllib.request
+
+    opened = []
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda *args, **kwargs: opened.append(args) or (_ for _ in ()).throw(
+            AssertionError("no debió abrir la URL")))
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    with pytest.raises(pl.PopulationError, match="URL de descarga"):
+        task._download(
+            "http://ndownloader.figshare.com/files/1",
+            str(tmp_path / "tile.zip"))
+    assert opened == []
+    # caché local manipulada: se valida antes de consultar la red
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    (cache_dir / "globfp_index.json").write_text(json.dumps([{
+        "name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+        "download_url": "https://evil.example/files/1", "size": 1,
+    }]), encoding="utf-8")
+
+    def must_not_fetch(*_args, **_kwargs):
+        raise AssertionError("no debió consultar la red")
+
+    monkeypatch.setattr(pl, "fetch_globfp_index", must_not_fetch)
+    task2 = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path / "out"),
+        cache_dir=str(cache_dir))
+    assert task2.run() is False
+    assert "host no permitido" in task2.error_msg or \
+        "URL de descarga" in task2.error_msg
+    assert opened == []
+
+
+def test_globfp_download_validates_size_with_tolerance(
+        qgis_app, tmp_path, monkeypatch):
+    import io
+    import urllib.request
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("tile_373.shp", b"shp")
+    payload = buffer.getvalue()
+    listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
+                "download_url": "https://ndownloader.figshare.com/files/1",
+                "size": len(payload) + 50_000}]
+    monkeypatch.setattr(pl, "fetch_globfp_index",
+                        lambda ids=None, timeout=60.0: listing)
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda request, timeout=60: _FakeResponse(payload, []))
+    target = tmp_path / "download"
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(target),
+        cache_dir=str(tmp_path / "cache1"))
+    assert task.run() is False
+    assert "tamaño" in task.error_msg and "bytes" in task.error_msg
+    assert not (target / "globfp_373.zip").exists()
+
+    listing[0]["size"] = len(payload) + 500  # dentro de la tolerancia (1 KiB)
+    target2 = tmp_path / "download2"
+    task2 = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(target2),
+        cache_dir=str(tmp_path / "cache2"))
+    ok = task2.run()
+    assert ok, task2.error_msg
+    assert task2.shp_paths
+
+
+def test_globfp_unzip_limits_and_extension_filter(
+        qgis_app, tmp_path, monkeypatch):
+    zip_path = _small_zip(tmp_path / "tile.zip",
+                          ("a.shp", "a.dbf", "a.shx", "a.prj", "a.cpg",
+                           "README.txt", "payload.exe"))
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    target = tmp_path / "tile_373"
+    result = task._unzip(zip_path, str(target))
+    assert [os.path.basename(p) for p in result] == ["a.shp"]
+    assert sorted(p.name for p in target.iterdir()) == [
+        "a.cpg", "a.dbf", "a.prj", "a.shp", "a.shx"]
+    assert not (target / "README.txt").exists()
+    assert not (target / "payload.exe").exists()
+
+    # demasiados miembros → error de zip bomb
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_FILES", 2)
+    with pytest.raises(pl.PopulationError, match="miembros"):
+        task._unzip(zip_path, str(tmp_path / "tile_otro"))
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_FILES", 500)
+    # tamaño descomprimido excesivo → error de zip bomb
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES", 3)
+    with pytest.raises(pl.PopulationError, match="descomprimido"):
+        task._unzip(zip_path, str(tmp_path / "tile_otro2"))
+    monkeypatch.setattr(
+        pa, "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES",
+        2 * 1024 * 1024 * 1024)
+    # sin .shp (solo extensiones ignoradas) → error accionable existente
+    no_shp = _small_zip(tmp_path / "nosshp.zip",
+                        ("README.txt", "payload.exe"))
+    with pytest.raises(pl.PopulationError, match="no contiene un .shp"):
+        task._unzip(no_shp, str(tmp_path / "tile_sin_shp"))

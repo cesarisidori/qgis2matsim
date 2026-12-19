@@ -599,8 +599,10 @@ def allocate_households(
     proporcional al peso** (conserva el total de la zona EXACTO; los conteos
     por edificio quedan a ±1 del ideal). Con `rng`, el arranque u del muestreo
     y la dirección del jitter salen del rng (reproducibles); con rng=None todo
-    es determinista y sin jitter. Los ids de zona sin placements en `alloc`
-    levantan ValueError accionable.
+    es determinista y sin jitter. Si la suma de pesos de la zona es ≤ 0, los
+    hogares se reparten UNIFORMEMENTE entre sus edificios (nunca todos al
+    último). Los ids de zona sin placements en `alloc` levantan ValueError
+    accionable.
     """
     by_zone: dict[str, list[BuildingPlacement]] = {}
     for p in alloc.placements:
@@ -621,6 +623,12 @@ def allocate_households(
             acc += p.weight
             cum.append(acc)
         wsum = acc
+        if wsum <= 0.0:
+            # Sin pesos positivos (p. ej. placements de peso 0): reparto
+            # UNIFORME entre los edificios de la zona; con cum=[0,...] el
+            # muestreo sistemático caía siempre en el último edificio.
+            cum = [float(i) for i in range(1, len(bps) + 1)]
+            wsum = float(len(bps))
         u = rng.random() if rng is not None else 0.0
         n = len(hh_ids)
         for j, hh in enumerate(hh_ids):

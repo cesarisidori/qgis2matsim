@@ -404,6 +404,13 @@ def load_households_csv(hh_csv: str, persons_csv: str, *,
     norm_header = [_normalize_header(c) for c in header]
     age_idx = norm_header.index("age") if "age" in norm_header else None
     sex_idx = norm_header.index("sex") if "sex" in norm_header else None
+    # Columnas canónicas booleanas: búsqueda case-insensitive (misma
+    # normalización que age/sex), conservando en `draft_attributes` los
+    # nombres crudos del encabezado.
+    employed_idx = (
+        norm_header.index("employed") if "employed" in norm_header else None)
+    student_idx = (
+        norm_header.index("isstudent") if "isstudent" in norm_header else None)
     fixed = {p_id, p_hh}
     if age_idx is not None:
         fixed.add(age_idx)
@@ -436,10 +443,16 @@ def load_households_csv(hh_csv: str, persons_csv: str, *,
         sex = row[sex_idx].strip() or None if sex_idx is not None else None
         draft_attributes = {
             header[i]: row[i].strip() if i < len(row) else "" for i, _ in extra}
+        employed_raw = (
+            row[employed_idx]
+            if employed_idx is not None and employed_idx < len(row) else "")
+        student_raw = (
+            row[student_idx]
+            if student_idx is not None and student_idx < len(row) else "")
         households[hh_ref].append(PersonDraft(
             pid=pid, age=age, sex=sex,
-            employed=_parse_flag(draft_attributes.get("employed", "")),
-            is_student=_parse_flag(draft_attributes.get("is_student", "")),
+            employed=_parse_flag(employed_raw),
+            is_student=_parse_flag(student_raw),
             draft_attributes=draft_attributes))
     return households
 
@@ -468,7 +481,10 @@ def _gravity_zones(origin: str, purpose: str, *,
 
     `attractors` es `{zona: atractor}` (población por defecto): una zona sin
     entrada pesa 0. Si TODOS los atractores son ≤ 0 → pesos uniformes. Zonas
-    sin punto en `zone_points` se excluyen (no hay distancia).
+    sin punto en `zone_points` se excluyen (no hay distancia). Un atractor
+    no finito (NaN/Inf) es error accionable: se valida aquí, ANTES de
+    consumir RNG, para que el camino cacheado y el de referencia fallen
+    igual con pesos inválidos.
     """
     candidates = [z for z in zones if z != origin and z in zone_points]
     if not candidates:
@@ -476,7 +492,14 @@ def _gravity_zones(origin: str, purpose: str, *,
     if attractors is None:
         weights = [1.0] * len(candidates)
         return list(zip(candidates, weights))
-    attractions = [float(attractors.get(z, 0.0) or 0.0) for z in candidates]
+    attractions = []
+    for z in candidates:
+        a = float(attractors.get(z, 0.0) or 0.0)
+        if not math.isfinite(a):
+            raise ActivityAssignmentError(
+                f"atractor no finito ({a!r}) para la zona '{z}': revisá los "
+                "pesos de atractores (deben ser números finitos).")
+        attractions.append(a)
     if all(a <= 0.0 for a in attractions):
         weights = [1.0] * len(candidates)
     else:
@@ -665,7 +688,16 @@ def _parse_clock(text: str) -> int:
 
 
 def _fmt_clock(seconds: int) -> str:
-    seconds %= 24 * 3600
+    """Segundos desde medianoche → ``HH:MM:SS`` SIN envolver módulo 24.
+
+    Decisión documentada: un fin de actividad que cruza medianoche
+    (``departure + duration >= 24:00:00``) se emite tal cual (p. ej.
+    ``24:00:00`` o ``27:30:00``) porque MATSim admite horas ≥ 24 en los
+    ``end_time``; envolverlo a ``00:00:00``/``03:30:00`` haría que el plan
+    pareciera terminar antes de salir del hogar. La salida del hogar sigue
+    acotada a la mañana (<= 11:00), así que el orden temporal se conserva.
+    """
+    seconds = int(seconds)
     return f"{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
 
 
@@ -693,6 +725,10 @@ def draw_end_times(purpose: str, typicals: Mapping[str, str] | None = None,
     (NO valores derivados del config.xml); pasar los `typicalDuration`
     reales del config (misma lectura que `population_times._typical_durations`)
     es responsabilidad del caller.
+
+    Horas: el ``end_time`` de la actividad puede llegar a ``24:00:00`` o más
+    si salida + duración cruza medianoche; se emite sin envolver (MATSim lo
+    admite; ver `_fmt_clock`).
     """
     duration = _parse_clock((typicals or DEFAULT_TYPICALS).get(
         purpose, DEFAULT_TYPICALS.get(purpose, "08:00:00")))

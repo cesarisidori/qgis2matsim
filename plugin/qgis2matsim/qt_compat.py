@@ -22,7 +22,7 @@ trabaja con ``int``.
 
 from qgis.core import Qgis
 from qgis.PyQt.QtCore import QProcess, Qt
-from qgis.PyQt.QtWidgets import QDialog, QFrame
+from qgis.PyQt.QtWidgets import QDialog, QFrame, QMessageBox
 
 
 def _enum(owner, group, name):
@@ -61,6 +61,26 @@ ALIGN_VCENTER = _enum(Qt, "AlignmentFlag", "AlignVCenter")
 # -- QFrame -----------------------------------------------------------------
 #: `QFrame.Shape.NoFrame` (PyQt6 exige la forma scoped).
 FRAME_NOFRAME = _enum(QFrame, "Shape", "NoFrame")
+
+# -- QMessageBox -------------------------------------------------------------
+def _standard_icon(kind):
+    """Enum/valor de `QMessageBox.Icon` como plano (PyQt5) o scoped (PyQt6)."""
+    holder = getattr(QMessageBox, "Icon", None)
+    return getattr(holder, kind) if holder is not None else getattr(
+        QMessageBox, kind)
+
+
+def _standard_button(name):
+    """Botón de `QMessageBox` como enum plano (PyQt5) o scoped (PyQt6)."""
+    holder = getattr(QMessageBox, "StandardButton", None)
+    return getattr(holder, name) if holder is not None else getattr(
+        QMessageBox, name)
+
+
+#: Alias públicos de los helpers (misma fuente única Qt5/Qt6).
+standard_icon = _standard_icon
+standard_button = _standard_button
+
 
 # -- Tamaño de diálogos ------------------------------------------------------
 #: Altura máxima común de los diálogos con contenido desplazable (OSM y

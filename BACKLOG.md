@@ -130,3 +130,36 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   el de OSGeo4W.
 - **DTD antiguos**: population v4/v5 (elemento `<act>`) sin soporte declarado
   en lectura.
+
+## Ciclo 0.11.6 → 0.11.7 (remediación post-auditoría)
+
+Hallazgos de prioridad **baja** del informe de auditoría externa, diferidos al
+siguiente ciclo (decisión del propietario, 2026-12-19; la numeración es la del
+informe completo — el plan de remediación incluyó solo los de prioridad
+alta/media):
+
+| ID | Prioridad | Estado |
+|---|---|---|
+| 1.8 | baja | diferido |
+| 2.5 | baja | diferido |
+| 3.4 | baja | diferido |
+| 3.5 | baja | diferido |
+| 3.6 | baja | diferido |
+| 4.1 | baja | diferido |
+| 4.2 | baja | diferido |
+| 4.3 | baja | diferido |
+| 5.2 | baja | diferido |
+| 6.1 | baja | diferido |
+| 6.2 | baja | diferido |
+
+Otros tickets conocidos fuera del ciclo:
+- Partir `plugin/qgis2matsim/population_logic.py` en módulos temáticos (el plan
+  de remediación lo dejó como ticket separado para mantener el diff revisable).
+- 2 tests preexistentes de `plugin_tests/test_project_open.py` fallan bajo
+  QGIS 4.0 (`TypeError: int(Option)` de PyQt6, reproducidos en HEAD limpio);
+  documentados, fuera de alcance del ciclo.
+- 1 test preexistente de `plugin_tests/test_project_actions.py` falla bajo
+  QGIS 3.40 (bloqueo de GPKG en Windows; reproducido en HEAD limpio).
+- Import de `population.xml` con atributo `coordinateReferenceSystem` requiere
+  un jar de MATSim con la base EPSG de geotools (caveat del jar shaded del
+  ejemplo; documentado en la skill).

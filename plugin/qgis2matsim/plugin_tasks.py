@@ -51,11 +51,25 @@ class _CallbackTask(QgsTask):
             self.error = exc
             return False
 
+    def detach(self):
+        """Desengancha los callbacks ``done``/``fail`` de una tarea en vuelo.
+
+        La tarea sigue corriendo en el worker (no se mata el hilo) pero al
+        terminar `finished()` no invoca ningún callback: así un diálogo puede
+        cerrarse/liberarse con `deleteLater()` sin que su C++ ya borrado sea
+        tocado. Idempotente y pensada para llamarse solo desde el hilo GUI.
+        """
+        self._done = None
+        self._fail = None
+
     def finished(self, result):
         try:
+            if self._done is None and self._fail is None:
+                return  # detached: la tarea termina en silencio
             if result and self.error is None:
-                self._done(self.result)
-            else:
+                if self._done is not None:
+                    self._done(self.result)
+            elif self._fail is not None:
                 self._fail(self.error)
         except Exception as exc:  # noqa: BLE001 - un callback roto no tumba QGIS
             QgsMessageLog.logMessage(

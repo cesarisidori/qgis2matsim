@@ -39,7 +39,8 @@ from qgis.gui import QgsFileWidget
 
 from .osm_actions import (LOG_MAX_LINES, LOG_TAG, POSIX_KILL_NOTE,
                           preload_import_settings)
-from .qt_compat import MERGED_CHANNELS, NORMAL_EXIT, NOT_RUNNING
+from .qt_compat import (MERGED_CHANNELS, NORMAL_EXIT, NOT_RUNNING,
+                        standard_button)
 from .run_logic import format_command, kill_process_tree
 from .runner import KEY_JAR, KEY_MAIN_CLASS
 from .toolchain_logic import (DEFAULT_EQASIM_COMMAND,
@@ -65,12 +66,9 @@ DIALOG_ATTRS = ("eqasim_dialog",)
 ERROR_COLOR = "#8a4b00"
 OK_COLOR = "#1b5e20"
 
-
-def _standard_button(name):
-    """Botón de `QMessageBox` como enum plano (PyQt5) o scoped (PyQt6)."""
-    holder = getattr(QMessageBox, "StandardButton", None)
-    return getattr(holder, name) if holder is not None else getattr(QMessageBox,
-                                                                   name)
+#: Re-export histórico: callers/tests externos importaban `_standard_button`
+#: de este módulo; la fuente única es `qt_compat.standard_button`.
+_standard_button = standard_button
 
 
 class EqasimRunTask(QgsTask):
@@ -745,7 +743,7 @@ class EqasimDialog(QDialog):
             self, "Cancelar la ejecución de Eqasim",
             "La ejecución de Eqasim está en curso y puede tardar horas.\n\n"
             "¿Cancelar la ejecución y cerrar el diálogo?")
-        return answer == _standard_button("Yes")
+        return answer == standard_button("Yes")
 
     def reject(self):
         """Cancelar/cerrar durante la ejecución confirma y pide el kill."""

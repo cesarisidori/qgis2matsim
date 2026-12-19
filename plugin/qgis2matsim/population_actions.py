@@ -31,10 +31,12 @@ sus callbacks y libera la referencia, de modo que `unload()` pueda
 
 from __future__ import annotations
 
+import gzip
 import math
 import os
 import shutil
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 
 from qgis.core import (Qgis, QgsCoordinateReferenceSystem,
@@ -48,7 +50,7 @@ from qgis.PyQt.QtWidgets import (QCheckBox, QComboBox, QDialog,
 from qgis.gui import (QgsFieldComboBox, QgsFileWidget, QgsMapLayerComboBox)
 
 from .plugin_tasks import _CallbackTask
-from .qt_compat import GEOMETRY_POLYGON
+from .qt_compat import GEOMETRY_POLYGON, standard_button, standard_icon
 from .population_logic import (
     INDEC_VARIABLE_PREFIXES,
     PopulationError,
@@ -68,6 +70,7 @@ from .population_logic import (
     stored_population_settings,
     suggest_zone_fields,
     validate_bbox,
+    validate_globfp_download_url,
     validate_population_inputs,
 )
 
@@ -95,6 +98,24 @@ OD_FILTER = "CSV (*.csv);;Todos los archivos (*)"
 #: Filtro del selector del tile 3D-GloBFP.
 GLOBFP_SHP_FILTER = "Shapefile (*.shp);;Todos los archivos (*)"
 
+#: Límites de seguridad para descomprimir el ZIP de un tile 3D-GloBFP
+#: (protección contra zip bombs). Un tile real ronda los ~100 MB comprimidos
+#: y sus 5 miembros de shapefile descomprimidos quedan muy por debajo de
+#: estos topes; 2 GiB y 500 archivos son holgados para el formato legítimo.
+GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
+GLOBFP_ZIP_MAX_FILES = 500
+
+#: Extensiones de shapefile que se extraen del ZIP; el resto de miembros se
+#: ignora (nunca se escriben a disco).
+GLOBFP_ZIP_SHAPEFILE_EXTENSIONS = (".shp", ".dbf", ".shx", ".prj", ".cpg")
+
+#: Tolerancia al comparar el tamaño descargado con ``info["size"]`` del
+#: índice 3D-GloBFP: 1 % del tamaño esperado con un mínimo de 1 KiB (margen
+#: razonable por diferencias de metadatos/red en tiles chicos; un desvío
+#: mayor indica descarga truncada o URL equivocada).
+GLOBFP_SIZE_TOLERANCE_RATIO = 0.01
+GLOBFP_SIZE_TOLERANCE_MIN_BYTES = 1024
+
 
 def default_globfp_shp(settings) -> str:
     """Ruta default del tile 3D-GloBFP para el diálogo de población.
@@ -113,18 +134,36 @@ def default_globfp_shp(settings) -> str:
         return ""
 
 
-def _standard_icon(kind):
-    """Enum de `QMessageBox.Icon` como plano (PyQt5) o scoped (PyQt6)."""
-    holder = getattr(QMessageBox, "Icon", None)
-    return getattr(holder, kind) if holder is not None else getattr(
-        QMessageBox, kind)
+def _plan_mode_counts(population_path):
+    """Cuenta planes, actividades y modos leyendo el XML (fallback GUI).
 
-
-def _standard_button(name):
-    """Botón de `QMessageBox` como enum plano (PyQt5) o scoped (PyQt6)."""
-    holder = getattr(QMessageBox, "StandardButton", None)
-    return getattr(holder, name) if holder is not None else getattr(
-        QMessageBox, name)
+    Usado por `_show_done` cuando el reporte de `run_pipeline` no trae
+    `plan_summary` (p. ej. un resultado mínimo en tests). Devuelve
+    ``{"plans", "activities", "modes"}`` o ``None`` si no se pudo leer.
+    """
+    path = str(population_path or "")
+    if not path or not os.path.isfile(path):
+        return None
+    activities: dict[str, int] = {}
+    modes: dict[str, int] = {}
+    plans = 0
+    try:
+        opener = gzip.open if path.lower().endswith(".gz") else open
+        with opener(path, "rb") as fh:
+            for _event, elem in ET.iterparse(fh, events=("end",)):
+                tag = elem.tag.rsplit("}", 1)[-1]
+                if tag == "plan":
+                    plans += 1
+                elif tag == "activity":
+                    kind = elem.get("type") or ""
+                    activities[kind] = activities.get(kind, 0) + 1
+                elif tag == "leg":
+                    mode = elem.get("mode") or ""
+                    modes[mode] = modes.get(mode, 0) + 1
+                elem.clear()
+    except (OSError, EOFError, ET.ParseError):
+        return None
+    return {"plans": plans, "activities": activities, "modes": modes}
 
 
 def _file_widget(directory=False, filter_text=""):
@@ -398,21 +437,33 @@ def extract_radios(layer, *, zone_field, population_field,
 
 def extract_buildings(layer, *, height_field="", floors_field=""):
     """Edificios → dicts planos (GUI): bid (feature id), height_m, floors y
-    WKT. Un feature sin geometría queda contado en ``warnings``."""
+    WKT. Un feature sin geometría queda contado en ``warnings``.
+
+    ``source``: si la capa trae un campo ``source`` se copia limitado a
+    valores conocidos (``overture`` → ``"overture"``; cualquier otro valor
+    o vacío → ``"user"``); sin campo ``source`` → ``"user"``. Así el reporte
+    de atribución ODbL refleja la fuente real de los edificios.
+    """
     rows, warnings = [], []
     transform = _transform_for(layer)
+    has_source = "source" in set(layer.fields().names())
     dropped = 0
     for feature in layer.getFeatures():
         wkt = _wkt_of_geometry(feature, transform)
         if wkt is None:
             dropped += 1
             continue
+        source = "user"
+        if has_source:
+            raw_source = _field_value(feature, "source", str)
+            if str(raw_source or "").strip().lower() == "overture":
+                source = "overture"
         rows.append({
             "bid": f"F{feature.id()}",
             "wkt": wkt,
             "height_m": _field_value(feature, height_field, float),
             "floors": _field_value(feature, floors_field, int),
-            "source": "user",
+            "source": source,
         })
     if dropped:
         warnings.append(
@@ -549,6 +600,7 @@ class PopulationDialog(QDialog):
         self._updating_fields = False
         self._manual_fields = set()
         self._last_radios_layer = None
+        self._last_attractors_layer = None
         self.setWindowTitle(ACTION_TITLE)
         self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
@@ -681,6 +733,7 @@ class PopulationDialog(QDialog):
             | QDialogButtonBox.StandardButton.Cancel)
         self.okButton = buttons.button(
             QDialogButtonBox.StandardButton.Ok)
+        self.okButton.setText("Generar población")
         buttons.accepted.connect(self._start)
         buttons.rejected.connect(self.reject)
         self._buttons = buttons
@@ -738,10 +791,19 @@ class PopulationDialog(QDialog):
         self._apply_zone_field_suggestions()
 
     def _on_attractors_layer_changed(self, layer=None):
-        """Re-ancla los combos de campos de atractores a la capa actual."""
-        current = self.attractorsCombo.currentLayer()
-        self.attractorCategoryField.setLayer(current)
-        self.attractorCapacityField.setLayer(current)
+        """Re-ancla los combos de campos de atractores a la capa actual.
+
+        Guarda ``_last_attractors_layer`` para ignorar el doble disparo
+        ``layerChanged + currentIndexChanged`` (espejo de radios): re-anclar
+        la misma capa resetea el campo elegido por el usuario.
+        """
+        if layer is None:
+            layer = self.attractorsCombo.currentLayer()
+        if layer is self._last_attractors_layer:
+            return
+        self._last_attractors_layer = layer
+        self.attractorCategoryField.setLayer(layer)
+        self.attractorCapacityField.setLayer(layer)
 
     def _on_radios_layer_changed(self, layer=None):
         """Re-ancla los combos de campos y autocompleta sugerencias."""
@@ -849,13 +911,13 @@ class PopulationDialog(QDialog):
             values.get("population_mode") or POPULATION_MODE_POPULATION)
         self.outWidget.setFilePath(values.get("output_dir") or "")
         self.odWidget.setFilePath(values.get("od_csv") or "")
-        # alturas 3D-GloBFP: default = .shp concreto del último tile
-        # descargado (`last_shp`); si falta o no existe, el comportamiento
-        # previo (ruta guardada → carpeta `last_dir`).
+        # alturas 3D-GloBFP: prioridad = selección MANUAL guardada
+        # (`globfp_shp`) → .shp concreto del último tile descargado
+        # (`last_shp`) → default resuelto desde la carpeta `last_dir`.
         last_shp = str(self._settings.value(KEY_GLOBFP_LAST_SHP, "") or "")
         if not (last_shp and os.path.isfile(last_shp)):
             last_shp = ""
-        default_shp = (last_shp or values.get("globfp_shp")
+        default_shp = (values.get("globfp_shp") or last_shp
                        or default_globfp_shp(self._settings))
         self.globfpWidget.setFilePath(default_shp)
         stored_use = self._settings.value(KEY_USE_GLOBFP, None, type=str)
@@ -969,6 +1031,27 @@ class PopulationDialog(QDialog):
 
     def _build_inputs(self):
         radios_layer = self._selected_layer(self.radiosCombo, "radios")
+        # Fail fast ANTES de tocar/extraer las capas grandes: campos
+        # obligatorios de la capa de radios presentes y elegidos.
+        zone_field = self.zoneField.currentField()
+        population_field = self.populationField.currentField()
+        radio_fields = set(radios_layer.fields().names())
+        if not zone_field:
+            raise PopulationError(
+                "Elegí el campo zone id de la capa de radios antes de "
+                "generar (el censo es obligatorio).")
+        if zone_field not in radio_fields:
+            raise PopulationError(
+                f"El campo zone id '{zone_field}' no existe en la capa de "
+                f"radios '{radios_layer.name()}': elegí otro campo.")
+        if not population_field:
+            raise PopulationError(
+                "Elegí el campo de población/densidad de la capa de radios "
+                "antes de generar (el censo es obligatorio).")
+        if population_field not in radio_fields:
+            raise PopulationError(
+                f"El campo de población '{population_field}' no existe en la "
+                f"capa de radios '{radios_layer.name()}': elegí otro campo.")
         buildings_layer = self._selected_layer(self.buildingsCombo,
                                                "edificios")
         if not self.crsConfirm.isChecked():
@@ -1005,8 +1088,8 @@ class PopulationDialog(QDialog):
         }
         radios_rows, attractors, warn = extract_radios(
             radios_layer,
-            zone_field=self.zoneField.currentField(),
-            population_field=self.populationField.currentField(),
+            zone_field=zone_field,
+            population_field=population_field,
             households_field=self.householdsField.currentField() or "",
             attractor_field=self.attractorField.currentField() or "",
             variables_fields=_default_variable_fields(radios_layer),
@@ -1099,35 +1182,95 @@ class PopulationDialog(QDialog):
 
     def _show_done(self, result):
         report = result.get("report", {}) if isinstance(result, dict) else {}
-        counts = report.get("counts", {})
+        counts = report.get("counts", {}) or {}
+        allocation = report.get("allocation", {}) or {}
+        heights = report.get("heights", {}) or {}
+        attractors = report.get("attractors")
         warnings = list(report.get("warnings") or [])
+        population_path = str(result.get("population_path", ""))
+        plan_summary = report.get("plan_summary")
+        if not isinstance(plan_summary, dict) \
+                or "activities" not in plan_summary:
+            plan_summary = _plan_mode_counts(population_path)
+        plan_summary = plan_summary or {}
+        activities = plan_summary.get("activities", {}) or {}
+        modes = plan_summary.get("modes", {}) or {}
+        plans_count = plan_summary.get("plans", counts.get("plans", 0))
         lines = [
             "population.xml.gz generado:",
-            str(result.get("population_path", "")),
+            population_path,
             "",
             f"Radios: {counts.get('radios', 0)} — edificios aptos: "
             f"{counts.get('buildings_apt', 0)}",
             f"Hogares: {counts.get('households', 0)} — personas: "
             f"{counts.get('persons', 0)}",
+            "",
+            "Edificios:",
+            f"- no aptos: {allocation.get('buildings_not_apt', 0)}",
+            "- descartados fuera de radios: "
+            f"{allocation.get('buildings_discarded', 0)}",
+            "",
+            "Alturas:",
         ]
+        if heights:
+            lines.extend(f"- {key}: {value}"
+                         for key, value in sorted(heights.items()))
+        else:
+            lines.append("- ninguna")
+        lines.extend(["", "Atractores:"])
+        if isinstance(attractors, dict):
+            lines.extend(f"- {key}: {value}"
+                         for key, value in sorted(attractors.items()))
+        else:
+            lines.append("- (sin capa de atractores)")
+        lines.extend([
+            "",
+            "Planes y modos:",
+            f"- planes: {plans_count}",
+            "- actividades: "
+            f"home={activities.get('home', 0)}, "
+            f"work={activities.get('work', 0)}, "
+            f"education={activities.get('education', 0)}",
+            "- modos de legs: "
+            f"walk={modes.get('walk', 0)}, car={modes.get('car', 0)}",
+            "",
+            f"Filas OD: {counts.get('od_rows', 0)}",
+            "",
+            "Atribución:",
+        ])
+        if int(heights.get("globfp", 0) or 0) > 0:
+            lines.append(
+                "- Alturas 3D-GloBFP — CC BY 4.0 (3D-GloBFP): Global 3D "
+                "Building Footprints, https://zenodo.org/records/15487037")
+        building_sources = report.get("building_sources") or {}
+        has_overture = int(building_sources.get("overture", 0) or 0) > 0
+        if has_overture:
+            lines.append(
+                "- Edificios Overture — Overture (ODbL): datos de huellas de "
+                "edificios de Overture Maps, https://overturemaps.org")
+        if not int(heights.get("globfp", 0) or 0) > 0 and not has_overture:
+            lines.append("- sin atribuciones adicionales")
+        lines.extend(["", f"Avisos: {len(warnings)}"])
         if warnings:
-            lines.append("")
-            lines.append("Avisos:")
             lines.extend(f"- {w}" for w in warnings)
         self.result_summary = result
-        out_dir = os.path.dirname(str(result.get("population_path") or ""))
+        report_written = False
+        out_dir = os.path.dirname(population_path)
         if out_dir:
             try:
                 with open(os.path.join(out_dir, "population_report.txt"),
                           "w", encoding="utf-8") as fh:
                     fh.write("\n".join(lines) + "\n")
+                report_written = True
             except OSError:
                 pass
         box = QMessageBox(self)
-        box.setIcon(_standard_icon("Information"))
+        box.setIcon(standard_icon("Information"))
         box.setWindowTitle(ACTION_TITLE)
-        box.setText("\n".join(lines[:3] + (["… (ver population_report.txt)"]
-                                           if len(lines) > 3 else [])))
+        main_lines = [lines[0], lines[1], "", f"Avisos: {len(warnings)}"]
+        if report_written:
+            main_lines.append("… (ver population_report.txt)")
+        box.setText("\n".join(main_lines))
         box.setDetailedText("\n".join(lines))
         box.exec()
 
@@ -1165,11 +1308,12 @@ class PopulationDialog(QDialog):
         task = self.task
         self.task = None
         if task is not None:
-            try:
-                task._done = None  # noqa: SLF001 - detach deliberado
-                task._fail = None  # noqa: SLF001
-            except Exception:  # noqa: BLE001 - tarea ya terminada
-                pass
+            detach = getattr(task, "detach", None)
+            if callable(detach):
+                try:
+                    detach()  # API pública de `_CallbackTask`
+                except Exception:  # noqa: BLE001 - tarea ya terminada
+                    pass
             try:
                 task.cancel()
             except RuntimeError:
@@ -1181,7 +1325,7 @@ class PopulationDialog(QDialog):
                 self, ACTION_TITLE,
                 "¿Cerrar mientras se genera la población? La tarea se "
                 "cancela; si ya terminó, su resultado queda en el log.")
-            if answer != _standard_button("Yes"):
+            if answer != standard_button("Yes"):
                 return
             self.shutdown()
         self._closed = True
@@ -1250,11 +1394,16 @@ class GlobfpDownloadTask(QgsTask):
             grid_id, url = globfp_tile_for_bbox(bbox, index)
             self.grid_id = grid_id
             self.tile_name = f"tile {grid_id}"
+            expected_size = int(next(
+                (info.get("size") or 0 for info in index.values()
+                 if info.get("url") == url), 0) or 0)
             self.setProgress(15)
             zip_path = os.path.join(self.target_dir, f"globfp_{grid_id}.zip")
             extract_dir = os.path.join(self.target_dir, f"tile_{grid_id}")
             self._extract_dir = extract_dir
-            if not self._download(url, zip_path) or self.isCanceled():
+            if not self._download(
+                    url, zip_path, expected_size=expected_size) \
+                    or self.isCanceled():
                 return self._cancelled(zip_path)
             self.setProgress(92)
             self.shp_paths = self._unzip(zip_path, extract_dir)
@@ -1270,11 +1419,10 @@ class GlobfpDownloadTask(QgsTask):
             return True
         except Exception as exc:  # noqa: BLE001 - QgsTask.run nunca propaga
             self.error_msg = f"{type(exc).__name__}: {exc}"
-            QgsMessageLog.logMessage(
-                f"Descarga 3D-GloBFP falló: {exc}", LOG_TAG, Qgis.Critical)
-            # limpieza de restos parciales del fallo: solo artefactos
-            # propios (ZIP); el staging y el rollback de extract_dir los
-            # gestiona `_unzip` sin destruir un tile preexistente.
+            # Sin QgsMessageLog en el worker: el log se emite en `finished()`
+            # (hilo GUI). Limpieza de restos parciales del fallo: solo
+            # artefactos propios (ZIP); el staging y el rollback de
+            # extract_dir los gestiona `_unzip` sin destruir un tile previo.
             if zip_path and os.path.exists(zip_path):
                 try:
                     os.remove(zip_path)
@@ -1300,21 +1448,40 @@ class GlobfpDownloadTask(QgsTask):
         return shps[0] if len(shps) == 1 else ""
 
     def finished(self, result):
-        """Hilo GUI: si la descarga terminó OK, persiste el `.shp` concreto.
+        """Hilo GUI: persiste el `.shp` concreto y registra el fallo.
 
         `last_dir` guarda la carpeta y es ambiguo si hay >1 tile; `last_shp`
-        fija el último tile descargado para el default del diálogo.
+        fija el último tile descargado para el default del diálogo. El log
+        (`QgsMessageLog`) vive aquí, en el hilo GUI, nunca en `run()`.
         """
-        if result and self._settings is not None:
-            shp = self._last_shp_path()
-            if shp:
-                self._settings.setValue(KEY_GLOBFP_LAST_SHP, shp)
+        if result:
+            if self._settings is not None:
+                shp = self._last_shp_path()
+                if shp:
+                    self._settings.setValue(KEY_GLOBFP_LAST_SHP, shp)
+            return
+        cancelled = self.error_msg == "Descarga cancelada."
+        QgsMessageLog.logMessage(
+            "Descarga 3D-GloBFP cancelada."
+            if cancelled else
+            f"Descarga 3D-GloBFP falló: {self.error_msg or 'error desconocido'}",
+            LOG_TAG, Qgis.Warning if cancelled else Qgis.Critical)
 
-    def _download(self, url, zip_path):
-        """Baja el ZIP; ``False`` si se canceló (el parcial se borra arriba)."""
+    def _download(self, url, zip_path, expected_size=0):
+        """Baja el ZIP; ``False`` si se canceló (el parcial se borra arriba).
+
+        La URL se valida ANTES de abrir la conexión (https + host permitido;
+        defensa en profundidad aunque `parse_globfp_index` ya la validó). Si
+        ``expected_size > 0`` (``info["size"]`` del índice), el tamaño
+        descargado debe coincidir dentro de la tolerancia documentada
+        (`GLOBFP_SIZE_TOLERANCE_RATIO` / `GLOBFP_SIZE_TOLERANCE_MIN_BYTES`):
+        un desvío mayor es error accionable (descarga truncada o URL errónea).
+        """
         import urllib.request
 
+        validate_globfp_download_url(url)
         chunk = 1024 * 256
+        downloaded = 0
         request = urllib.request.Request(
             url, headers={"User-Agent": "qgis2matsim-plugin/1.0"})
         with urllib.request.urlopen(request, timeout=60) as response, \
@@ -1326,7 +1493,19 @@ class GlobfpDownloadTask(QgsTask):
                 if not data:
                     break
                 handle.write(data)
+                downloaded += len(data)
                 self.setProgress(min(90, self.progress() + 2))
+        if expected_size > 0:
+            tolerance = max(
+                GLOBFP_SIZE_TOLERANCE_MIN_BYTES,
+                expected_size * GLOBFP_SIZE_TOLERANCE_RATIO)
+            if abs(downloaded - expected_size) > tolerance:
+                raise PopulationError(
+                    "El ZIP del tile 3D-GloBFP descargado no coincide con el "
+                    f"tamaño del índice: se esperaban {expected_size} bytes y "
+                    f"llegaron {downloaded} (tolerancia ±{int(tolerance)} "
+                    "bytes). La descarga quedó truncada o la URL del índice "
+                    "cambió; reintentá o actualizá el índice.")
         return True
 
     def _unzip(self, zip_path, extract_dir):
@@ -1359,7 +1538,29 @@ class GlobfpDownloadTask(QgsTask):
             dir=parent)
         try:
             with zipfile.ZipFile(zip_path) as archive:
-                for member in archive.infolist():
+                members = archive.infolist()
+                if len(members) > GLOBFP_ZIP_MAX_FILES:
+                    raise PopulationError(
+                        "El ZIP del tile 3D-GloBFP tiene "
+                        f"{len(members)} miembros (máximo "
+                        f"{GLOBFP_ZIP_MAX_FILES}): se rechaza por protección "
+                        "contra zip bomb.")
+                total_uncompressed = sum(
+                    max(0, int(member.file_size or 0))
+                    for member in members)
+                if total_uncompressed > \
+                        GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise PopulationError(
+                        "El ZIP del tile 3D-GloBFP descomprimido ocupa "
+                        f"{total_uncompressed} bytes (máximo "
+                        f"{GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES}): se "
+                        "rechaza por protección contra zip bomb.")
+                selected = [
+                    member for member in members
+                    if not member.is_dir()
+                    and os.path.splitext(member.filename)[1].lower()
+                    in GLOBFP_ZIP_SHAPEFILE_EXTENSIONS]
+                for member in selected:
                     if self.isCanceled():
                         self._cancelled(extract_dir=staging)
                         return []
@@ -1534,6 +1735,10 @@ class GlobfpDialog(QDialog):
             return
         ok = task.run()
         task.finished(bool(ok))
+        if ok:
+            self._on_done()
+        else:
+            self._on_fail()
 
     def _on_done(self):
         task = self.task
@@ -1547,8 +1752,9 @@ class GlobfpDialog(QDialog):
             QMessageBox.information(
                 self, GLOBFP_TITLE,
                 "Tile 3D-GloBFP descargado:\n" + "\n".join(task.shp_paths)
-                + "\n\nUsá el SHP del tile como fuente de alturas de "
-                "edificios (join por campo height: H2b, decisión D-2).")
+                + "\n\nEl tile queda disponible en «Alturas 3D-GloBFP "
+                "(.shp, opcional)» del diálogo «Generar población "
+                "MATSim…».")
         except RuntimeError:
             pass
 
@@ -1676,6 +1882,11 @@ __all__ = [
     "ACTION_TITLE",
     "GLOBFP_ACTION",
     "GLOBFP_TITLE",
+    "GLOBFP_SIZE_TOLERANCE_MIN_BYTES",
+    "GLOBFP_SIZE_TOLERANCE_RATIO",
+    "GLOBFP_ZIP_MAX_FILES",
+    "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES",
+    "GLOBFP_ZIP_SHAPEFILE_EXTENSIONS",
     "POPULATION_ACTION",
     "DIALOG_ATTRS",
     "GlobfpDialog",

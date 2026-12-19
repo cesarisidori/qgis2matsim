@@ -992,3 +992,58 @@ def test_scale_10k_households_x2_under_5s():
     elapsed = time.perf_counter() - t0
     assert len(plans) == 20_000
     assert elapsed < 5.0, elapsed
+
+
+# --------------------------------------------------------------------------- #
+# Ola 2: validaciones defensivas y compatibilidad CSV/horarios
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_gravity_non_finite_attractor_rejected_without_rng_consumption(bad):
+    from matsimkit import activity_assignment as aa
+
+    with pytest.raises(ActivityAssignmentError, match="R02"):
+        aa._gravity_zones(
+            "R01", "work", zones=["R01", "R02"],
+            attractors={"R01": 1.0, "R02": bad}, zone_points=ZONES,
+            d0_m=5_000.0)
+    rng = random.Random(17)
+    before = rng.getstate()
+    with pytest.raises(ActivityAssignmentError, match="R02"):
+        assign_destinations(
+            [_place()], _households(), zone_points=ZONES,
+            attractors={"R01": 1.0, "R02": bad, "R03": 1.0}, rng=rng)
+    assert rng.getstate() == before
+
+
+def test_load_households_csv_case_insensitive_boolean_columns(tmp_path):
+    hh = tmp_path / "hh.csv"
+    hh.write_text(
+        "Household_ID;Zone_ID;Size\nhh1;R01;2\n", encoding="utf-8")
+    pp = tmp_path / "persons.csv"
+    pp.write_text(
+        "Person_ID;Household_ID;Age;Sex;Employed;IS_STUDENT\n"
+        "p1;hh1;40;f;YES;no\n"
+        "p2;hh1;12;m;0;TRUE\n", encoding="utf-8")
+    households = load_households_csv(str(hh), str(pp))
+    p1, p2 = households["hh1"]
+    assert p1.employed and not p1.is_student
+    assert not p2.employed and p2.is_student
+    assert p1.draft_attributes["Employed"] == "YES"
+    assert p2.draft_attributes["IS_STUDENT"] == "TRUE"
+
+
+def test_fmt_clock_keeps_hours_ge_24_when_activity_crosses_midnight():
+    from matsimkit.activity_assignment import _fmt_clock
+
+    assert _fmt_clock(24 * 3600) == "24:00:00"
+    assert _fmt_clock(25 * 3600 + 30 * 60) == "25:30:00"
+    end, dep = draw_end_times(
+        "work", {"work": "20:00:00", "education": "06:00:00"},
+        dep_time="07:30:00")
+    assert (end, dep) == ("27:30:00", "07:30:00")
+    end_rng, dep_rng = draw_end_times(
+        "work", {"work": "20:00:00", "education": "06:00:00"},
+        random.Random(2))
+    assert int(end_rng.split(":")[0]) >= 24
+    assert dep_rng < end_rng

@@ -480,3 +480,21 @@ def test_load_buildings_height_null_fallback(tmp_path):
     (bs,) = load_buildings_geojson(str(path))
     assert bs.bid == "b1" and bs.height_m == 9.0
     assert floors_of(bs) == 3
+
+
+def test_allocate_households_zero_weights_are_uniform_not_last():
+    from collections import Counter
+
+    from matsimkit.building_localization import (
+        AllocationReport, AllocationResult, BuildingPlacement)
+
+    placements = (
+        BuildingPlacement("b1", "R1", 1, 0.0, 0.0, 0.0),
+        BuildingPlacement("b2", "R1", 1, 10.0, 0.0, 0.0),
+    )
+    alloc = AllocationResult(
+        placements,
+        AllocationReport(persons_assigned=2, buildings_with_population=2))
+    hh = {"R1": [f"h{i}" for i in range(4)]}
+    places = allocate_households(alloc, hh)
+    assert Counter(p.building_id for p in places) == {"b1": 2, "b2": 2}
