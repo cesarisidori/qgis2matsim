@@ -1072,6 +1072,7 @@ def _attractor_equivalence_fixture():
 
 
 def test_attractor_strtree_equals_linear_scan_exact(monkeypatch):
+    pytest.importorskip("shapely")
     from matsimkit import activity_assignment as aa
 
     zones, features = _attractor_equivalence_fixture()
@@ -1088,6 +1089,7 @@ def test_attractor_strtree_equals_linear_scan_exact(monkeypatch):
 
 
 def test_attractor_strtree_scale_benchmark(monkeypatch):
+    pytest.importorskip("shapely")
     import shapely
 
     from matsimkit import activity_assignment as aa

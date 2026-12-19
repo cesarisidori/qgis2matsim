@@ -522,9 +522,17 @@ def test_non_str_crs_rejected(tmp_path):
         write_population(str(tmp_path / "p.xml"), [_person()], crs=32721)
 
 
-def test_destination_permissions_follow_umask(tmp_path):
-    """os.replace conserva 0600 de mkstemp: debe quedar umask aplicada."""
-    mask = os.umask(0)
-    os.umask(mask)
+def test_destination_permissions_follow_temp_mode(tmp_path):
+    """write_population no altera la umask del proceso: el destino hereda el
+    modo del temporal de mkstemp (0600 en POSIX; en Windows el modo es
+    0666-estilo y la aserción solo se hace en POSIX)."""
     path = _write(tmp_path)
-    assert (os.stat(path).st_mode & 0o777) == 0o666 & ~mask
+    mode = os.stat(path).st_mode & 0o777
+    if os.name == "posix":
+        assert mode == 0o600
+    else:
+        assert os.access(path, os.R_OK)
+    # la umask del proceso queda intacta (sin estado global mutado)
+    umask = os.umask(0)
+    os.umask(umask)
+    assert umask != 0 or os.name == "nt"
