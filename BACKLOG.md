@@ -155,12 +155,15 @@ alta/media):
 Otros tickets conocidos fuera del ciclo:
 - Partir `plugin/qgis2matsim/population_logic.py` en módulos temáticos (el plan
   de remediación lo dejó como ticket separado para mantener el diff revisable).
-- 2 tests preexistentes de `plugin_tests/test_project_open.py` fallan bajo
-  QGIS 4.0 (`TypeError: int(Option)` de PyQt6, reproducidos en HEAD limpio);
-  documentados, fuera de alcance del ciclo (pendientes reales: 1.8, 2.5,
-  3.6, 6.2 y estos tickets de GUI).
-- 1 test preexistente de `plugin_tests/test_project_actions.py` falla bajo
-  QGIS 3.40 (bloqueo de GPKG en Windows; reproducido en HEAD limpio).
+- COMPLETADO (0.11.9): los 2 tests de `plugin_tests/test_project_open.py`
+  bajo QGIS 4.0 eran test-side (`int(QFileDialog.Option.*)` crudo sobre enums
+  strict de PyQt6) → corregidos con `qt_compat.as_int` e import perezoso.
+- COMPLETADO (0.11.9): el fallo de `test_project_actions.py` bajo QGIS 3.40
+  reveló un bug real de producción — la conexión sqlite3 temporal de
+  `ensure_columns` en `session_layers.add_gpkg_layers` nunca se cerraba
+  (ciclo conn↔cursor en Py 3.12 → handle sin FILE_SHARE_DELETE → WinError 32
+  intermitente en el «Reemplazar proyecto»); cerrada en try/finally con
+  test de regresión determinista (gc.disable).
 - Import de `population.xml` con atributo `coordinateReferenceSystem` requiere
   un jar de MATSim con la base EPSG de geotools (caveat del jar shaded del
   ejemplo; documentado en la skill).
