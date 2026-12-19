@@ -1836,7 +1836,7 @@ def test_fetch_globfp_index_rejects_insecure_redirect(qgis_app, monkeypatch):
             request, None, 302, "Found", {},
             "http://evil-redirect.example/index.json")
 
-    monkeypatch.setattr(pl, "_open_url", fake_open)
+    monkeypatch.setattr(plsrc, "_open_url", fake_open)
     with pytest.raises(pl.PopulationError, match="no segura"):
         pl.fetch_globfp_index((12345,), timeout=1.0)
 

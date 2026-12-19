@@ -18,6 +18,7 @@ from matsimkit.validation import ValidationCtx, run_rules
 from qgis2matsim import population_logic as pl
 from qgis2matsim import population_globfp_reproject as plrep
 from qgis2matsim import population_globfp_source as plsrc
+from qgis2matsim import population_pipeline as plpipe
 
 try:
     from fixtures_shp import _box_rings, _tile as _write_tile
@@ -206,7 +207,7 @@ def test_run_pipeline_without_attractor_layer_omits_report_key(
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
     assert "attractors" not in result["report"]
     # fallback de población por radio intacto
@@ -223,7 +224,7 @@ def test_run_pipeline_partial_attractor_field_uses_population_fallback(
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(
         tmp_path, attractors={"R1": 10.0}), rng_seed=7)
     assert captured["attractors"] == {"R1": 10.0, "R2": 50.0}
@@ -239,7 +240,7 @@ def test_run_pipeline_attractors_override_field_and_report_counts(
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", spy)
     radios = [_radio("R1", 0.0, 0.0, 100), _radio("R2", 1000.0, 0.0, 50)]
     features = (
         {"category": "hospital", "capacity": 500.0,
@@ -609,7 +610,7 @@ def test_run_pipeline_without_indec_variables_keeps_home_only_plans(
         captured["plans"] = plans
         return iter(plans)
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
     report = result["report"]
     assert report["spec_dims"] == {"hh_size": "households"}
@@ -981,7 +982,7 @@ def test_run_pipeline_cancela_durante_assign_destinations_sin_escritura(
             seen["returned"] = True
             yield plan
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", wrapped)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", wrapped)
     with pytest.raises(pl.PopulationError,
                        match=pl.POPULATION_CANCELLED_MSG):
         pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
@@ -1013,7 +1014,7 @@ def test_run_pipeline_cancela_justo_antes_de_write_population(
         called["write"] = True
         raise AssertionError("write_population no debe llamarse si se cancela")
 
-    monkeypatch.setattr(pl, "write_population", fake_write)
+    monkeypatch.setattr(plpipe, "write_population", fake_write)
     with pytest.raises(pl.PopulationError,
                        match=pl.POPULATION_CANCELLED_MSG):
         pl.run_pipeline(_InputsProxy(base, task), rng_seed=7, task=task)
@@ -1570,7 +1571,7 @@ def test_run_pipeline_streaming_matches_list_assign_path(
         kwargs.pop("progress", None)
         return iter(aa.assign_destinations(*args, **kwargs))
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", list_path)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", list_path)
     b = pl.run_pipeline(_inputs(tmp_path / "b"), rng_seed=11)
     with gzip.open(a["population_path"], "rb") as fa:
         ta = fa.read()
@@ -1791,7 +1792,7 @@ def test_run_pipeline_crossing_border_equivalent_to_bbox_none(
             out_dir=str(out_dir), crs_confirmed=True, globfp_shp=shp)
 
     a = pl.run_pipeline(make_inputs(tmp_path / "a"), rng_seed=7)
-    monkeypatch.setattr(pl, "_scenario_bbox_wgs84",
+    monkeypatch.setattr(plpipe, "_scenario_bbox_wgs84",
                         lambda *args, **kwargs: None)
     b = pl.run_pipeline(make_inputs(tmp_path / "b"), rng_seed=7)
     with gzip.open(a["population_path"], "rb") as fa:
@@ -1814,7 +1815,7 @@ def test_run_pipeline_cancela_entre_ultimo_yield_y_replace(
             yield plan
         task.cancelled = True
 
-    monkeypatch.setattr(pl, "iter_assign_destinations", wrapped)
+    monkeypatch.setattr(plpipe, "iter_assign_destinations", wrapped)
     with pytest.raises(pl.PopulationError,
                        match=pl.POPULATION_CANCELLED_MSG):
         pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
