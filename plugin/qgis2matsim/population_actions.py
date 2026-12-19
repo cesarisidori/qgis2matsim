@@ -38,6 +38,7 @@ import math
 import os
 import shutil
 import tempfile
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -66,6 +67,8 @@ from .population_logic import (
     POPULATION_MODE_DENSITY_KM2,
     POPULATION_MODE_POPULATION,
     POPULATION_MODES,
+    GLOBFP_ALLOWED_HOSTS,
+    _open_url,
     parse_setting_bool,
     resolve_globfp_shp,
     save_population_settings,
@@ -110,6 +113,10 @@ GLOBFP_ZIP_MAX_FILES = 500
 #: Extensiones de shapefile que se extraen del ZIP; el resto de miembros se
 #: ignora (nunca se escriben a disco).
 GLOBFP_ZIP_SHAPEFILE_EXTENSIONS = (".shp", ".dbf", ".shx", ".prj", ".cpg")
+
+#: Tamaño de lectura del stream de cada miembro en `_unzip` (1 MiB).
+#: Constante de módulo para poder achicarla en tests del tope streaming.
+GLOBFP_UNZIP_CHUNK_BYTES = 1024 * 1024
 
 #: Tolerancia al comparar el tamaño descargado con ``info["size"]`` del
 #: índice 3D-GloBFP: 1 % del tamaño esperado con un mínimo de 1 KiB (margen
@@ -437,18 +444,35 @@ def extract_radios(layer, *, zone_field, population_field,
     return rows, attractors, warnings
 
 
+def _counts_summary(counts, *fixed_keys) -> str:
+    """Línea ``clave=valor`` de un dict de conteos: primero las claves fijas
+    (home/work/education, walk/car) y después CUALQUIER otra clave con
+    conteo > 0 (actividades o modos nuevos del writer, sin editar la UI)."""
+    parts = [f"{key}={int((counts or {}).get(key, 0) or 0)}"
+             for key in fixed_keys]
+    extras = sorted(
+        (key, value) for key, value in (counts or {}).items()
+        if key not in fixed_keys and int(value or 0) > 0)
+    parts.extend(f"{key}={int(value or 0)}" for key, value in extras)
+    return ", ".join(parts)
+
+
 def extract_buildings(layer, *, height_field="", floors_field=""):
     """Edificios → dicts planos (GUI): bid (feature id), height_m, floors y
     WKT. Un feature sin geometría queda contado en ``warnings``.
 
-    ``source``: si la capa trae un campo ``source`` se copia limitado a
+    ``source``: si la capa trae un campo ``source`` (búsqueda
+    CASE-INSENSITIVE: ``source``/``SOURCE``/``Source``) se copia limitado a
     valores conocidos (``overture`` → ``"overture"``; cualquier otro valor
     o vacío → ``"user"``); sin campo ``source`` → ``"user"``. Así el reporte
     de atribución ODbL refleja la fuente real de los edificios.
     """
     rows, warnings = [], []
     transform = _transform_for(layer)
-    has_source = "source" in set(layer.fields().names())
+    field_names = {name.lower(): name
+                   for name in layer.fields().names()}
+    source_field = field_names.get("source")
+    has_source = source_field is not None
     dropped = 0
     for feature in layer.getFeatures():
         wkt = _wkt_of_geometry(feature, transform)
@@ -457,7 +481,7 @@ def extract_buildings(layer, *, height_field="", floors_field=""):
             continue
         source = "user"
         if has_source:
-            raw_source = _field_value(feature, "source", str)
+            raw_source = _field_value(feature, source_field, str)
             if str(raw_source or "").strip().lower() == "overture":
                 source = "overture"
         rows.append({
@@ -1230,12 +1254,9 @@ class PopulationDialog(QDialog):
             "",
             "Planes y modos:",
             f"- planes: {plans_count}",
-            "- actividades: "
-            f"home={activities.get('home', 0)}, "
-            f"work={activities.get('work', 0)}, "
-            f"education={activities.get('education', 0)}",
-            "- modos de legs: "
-            f"walk={modes.get('walk', 0)}, car={modes.get('car', 0)}",
+            f"- actividades: {_counts_summary(activities, 'home', 'work',
+                                             'education')}",
+            f"- modos de legs: {_counts_summary(modes, 'walk', 'car')}",
             "",
             f"Filas OD: {counts.get('od_rows', 0)}",
             "",
@@ -1474,20 +1495,20 @@ class GlobfpDownloadTask(QgsTask):
         """Baja el ZIP; ``False`` si se canceló (el parcial se borra arriba).
 
         La URL se valida ANTES de abrir la conexión (https + host permitido;
-        defensa en profundidad aunque `parse_globfp_index` ya la validó). Si
+        defensa en profundidad aunque `parse_globfp_index` ya la validó) y
+        CADA redirección se valida con `_GlobfpRedirectHandler` (https +
+        host permitido en cada salto; ver `_open_url`). Si
         ``expected_size > 0`` (``info["size"]`` del índice), el tamaño
         descargado debe coincidir dentro de la tolerancia documentada
         (`GLOBFP_SIZE_TOLERANCE_RATIO` / `GLOBFP_SIZE_TOLERANCE_MIN_BYTES`):
         un desvío mayor es error accionable (descarga truncada o URL errónea).
         """
-        import urllib.request
-
         validate_globfp_download_url(url)
         chunk = 1024 * 256
         downloaded = 0
         request = urllib.request.Request(
             url, headers={"User-Agent": "qgis2matsim-plugin/1.0"})
-        with urllib.request.urlopen(request, timeout=60) as response, \
+        with _open_url(request, 60) as response, \
                 open(zip_path, "wb") as handle:
             while True:
                 if self.isCanceled():
@@ -1519,9 +1540,19 @@ class GlobfpDownloadTask(QgsTask):
         cancelación hasta ese punto limpia el temporal (patrón
         `_cancelled(extract_dir=...)`) y deja `extract_dir` intacto (devuelve
         ``[]``; `run` lo traduce a `_cancelled()`). Los miembros se extraen
-        con `ZipFile.extract` (stdlib), que neutraliza rutas absolutas y
-        componentes ``..``; el temporal vive en el mismo directorio padre
-        para que el swap final sea un rename.
+        por COPIA EN STREAMING (`archive.open(member)`) aplanado a la raíz
+        del staging: el destino es ``staging/<basename>`` (los sidecars
+        .dbf/.shx/.prj/.cpg conservan el nombre, tiles empaquetados como
+        ``tile_373/*.shp`` aterrizan en la raíz) y se VALIDA con
+        `os.path.commonpath` que el destino resuelto quede dentro del
+        staging. El tope de bytes descomprimidos se aplica sobre los bytes
+        REALES escritos (acumulados del stream), NO sobre el
+        ``member.file_size`` del header (que un ZIP malicioso puede
+        falsificar); el chequeo por metadatos del header se conserva como
+        filtro barato previo. Un miembro duplicado tras aplanar (dos
+        carpetas con el mismo basename) se rechaza por ambigüedad. El
+        temporal vive en el mismo directorio padre para que el swap final
+        sea un rename.
 
         Rollback: si el destino existía se mueve a un backup; si el swap
         falla se intenta restaurar el backup y, si el rename de restauración
@@ -1563,11 +1594,58 @@ class GlobfpDownloadTask(QgsTask):
                     if not member.is_dir()
                     and os.path.splitext(member.filename)[1].lower()
                     in GLOBFP_ZIP_SHAPEFILE_EXTENSIONS]
+                staging_real = os.path.realpath(staging)
+                chunk_size = GLOBFP_UNZIP_CHUNK_BYTES
+                total_written = 0
+                seen_names: set[str] = set()
                 for member in selected:
                     if self.isCanceled():
                         self._cancelled(extract_dir=staging)
                         return []
-                    archive.extract(member, staging)
+                    name = os.path.basename(
+                        member.filename.replace("\\", "/"))
+                    if not name or name in (".", ".."):
+                        continue
+                    if name in seen_names:
+                        raise PopulationError(
+                            "El ZIP del tile 3D-GloBFP contiene miembros "
+                            f"duplicados con el mismo nombre ({name!r}); "
+                            "se rechaza por ambigüedad al aplanar.")
+                    seen_names.add(name)
+                    dest = os.path.join(staging, name)
+                    if os.path.commonpath(
+                            [staging_real, os.path.realpath(dest)]) \
+                            != staging_real:
+                        raise PopulationError(
+                            f"El miembro {member.filename!r} del ZIP del "
+                            "tile 3D-GloBFP resolvería fuera del staging; "
+                            "se rechaza.")
+                    try:
+                        with archive.open(member) as src, \
+                                open(dest, "wb") as out:
+                            while True:
+                                data = src.read(chunk_size)
+                                if not data:
+                                    break
+                                total_written += len(data)
+                                if total_written > \
+                                        GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES:
+                                    raise PopulationError(
+                                        "El ZIP del tile 3D-GloBFP "
+                                        "descomprimido supera el tope real "
+                                        f"({total_written} > "
+                                        f"{GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES}"
+                                        " bytes): se rechaza por protección "
+                                        "contra zip bomb (los bytes REALES "
+                                        "escritos superan el límite, más "
+                                        "allá del header del ZIP).")
+                                out.write(data)
+                    except Exception:
+                        try:
+                            os.remove(dest)
+                        except OSError:
+                            pass
+                        raise
             if self.isCanceled():
                 self._cancelled(extract_dir=staging)
                 return []

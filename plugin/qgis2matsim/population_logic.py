@@ -37,7 +37,8 @@ descargar el índice (GUI/worker con `urllib`, 10 artículos de figshare),
 parsearlo y elegir por intersección; la descarga del ZIP vive en
 `population_actions.py`. El cable H2b está implementado: `run_pipeline`
 ejecuta `prepare_globfp_records` (lectura SHP/DBF + reproyección al CRS del
-escenario, con bbox de radios para descartar polígonos fuera del escenario)
+escenario, con bbox de radios ∪ edificios para descartar polígonos fuera del
+escenario)
 y `apply_heights` ANTES de `classify_buildings`, de modo que las alturas
 reales del tile entran a la aptitud y a la exclusión por POIs.
 
@@ -114,7 +115,7 @@ from matsimkit.activity_assignment import (
     load_households_csv,
     load_od_matrix,
 )
-from matsimkit.osm_import import is_geographic_crs
+from matsimkit.crs import is_geographic_crs
 from matsimkit.textnorm import normalize_key
 from matsimkit.population_synth import (
     ControlZone,
@@ -134,6 +135,8 @@ __all__ = [
     "GLOBFP_ARTICLE_IDS",
     "GLOBFP_ALLOWED_HOSTS",
     "GLOBFP_README_URL",
+    "GLOBFP_REDIRECT_HOST_SUFFIXES",
+    "validate_globfp_redirect_url",
     "PopulationError",
     "KEY_GLOBFP_SHP",
     "KEY_GLOBFP_LAST_DIR",
@@ -987,8 +990,74 @@ GLOBFP_README_URL = "https://zenodo.org/records/15487037"
 #: ``figshare.com`` (y su alias www) pero ningún otro host.
 GLOBFP_ALLOWED_HOSTS = ("figshare.com", "www.figshare.com",
                         "ndownloader.figshare.com")
+#: Sufijos de host a los que la descarga puede ser redirigida. Verificado
+#: en vivo (2026-12-19): ``ndownloader.figshare.com`` responde 302 a un S3
+#: de figshare, ``s3-eu-west-1.amazonaws.com`` (el subdominio exacto varía
+#: por bucket/región; el dominio ``amazonaws.com`` no). Cualquier otro
+#: destino se rechaza (también ``http://`` y hosts loopback/privados: no
+#: están en la allowlist).
+GLOBFP_REDIRECT_HOST_SUFFIXES = (".amazonaws.com",)
 FIGSHARE_API = "https://api.figshare.com/v2/articles/{aid}/files?limit=1000"
 GLOBFP_USER_AGENT = "qgis2matsim-plugin/1.0"
+
+
+def validate_globfp_redirect_url(new_url) -> str:
+    """Valida el destino de UN salto de redirección de la descarga GloBFP.
+
+    ``ndownloader.figshare.com`` responde 302 hacia su S3
+    (``*.amazonaws.com``): se exige ``https://`` en cada salto (sin
+    degradar a ``http://``) y un host de la allowlist (figshare o su S3);
+    loopback/privados u otro host ⇒ `PopulationError` accionable, nunca se
+    sigue el salto. Devuelve la URL original si es válida.
+    """
+    raw = str(new_url or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError as exc:
+        raise PopulationError(
+            f"Redirección de descarga 3D-GloBFP inválida ({raw!r}): "
+            f"{exc}.") from exc
+    if parsed.scheme.lower() != "https":
+        raise PopulationError(
+            f"Redirección de descarga 3D-GloBFP no segura ({raw!r}): se "
+            "exige https:// en cada salto.")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise PopulationError(
+            f"Redirección de descarga 3D-GloBFP sin host ({raw!r}).")
+    if host in GLOBFP_ALLOWED_HOSTS or \
+            host.endswith(GLOBFP_REDIRECT_HOST_SUFFIXES):
+        return raw
+    raise PopulationError(
+        f"Redirección de descarga 3D-GloBFP a host no permitido ({host}): "
+        f"solo se admite {', '.join(GLOBFP_ALLOWED_HOSTS)} y el S3 de "
+        "figshare (*amazonaws.com), siempre por https://.")
+
+
+class _GlobfpRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """`HTTPRedirectHandler` que valida CADA salto antes de seguirlo.
+
+    Sin esto, `urllib` seguiría sin examen una cadena que degrade a
+    ``http://`` o salte a un host arbitrario: la URL inicial se valida
+    (`validate_globfp_download_url`) pero los saltos intermedios no.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_globfp_redirect_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(request, timeout):
+    """Abre una descarga GloBFP con redirecciones endurecidas.
+
+    `build_opener` reemplaza el `HTTPRedirectHandler` default por el
+    nuestro (es su subclase); el resto de handlers default queda intacto.
+    La usan `fetch_globfp_index` (índice) y `_download` del ZIP
+    (`population_actions` importa este opener: única fuente de la política
+    de redirecciones).
+    """
+    opener = urllib.request.build_opener(_GlobfpRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 
 #: TTL del caché del índice en disco (24 h): evita 10 pedidos a figshare en
@@ -1085,13 +1154,15 @@ def fetch_globfp_index(article_ids=GLOBFP_ARTICLE_IDS, *, timeout=60.0):
     Devuelve la lista JSON cruda concatenada de ``{name, download_url,
     size}``; la interpretación pura vive en `parse_globfp_index`. Levanta
     ``OSError``/``urllib.error`` con mensaje accionable si la red falla.
+    CADA redirección del pedido se valida (`_GlobfpRedirectHandler`: https
+    + host permitido; ver `_open_url`).
     """
     index = []
     for aid in article_ids:
         url = FIGSHARE_API.format(aid=aid)
         request = urllib.request.Request(
             url, headers={"User-Agent": GLOBFP_USER_AGENT})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_url(request, timeout) as response:
             data = json.loads(response.read(64 * 1024 * 1024).decode("utf-8"))
         if isinstance(data, list):
             index.extend(data)
@@ -1458,52 +1529,16 @@ def _xform_ring(ring, backend, src, dst):
     return coords
 
 
-def _xform_rings_bulk(rings, backend, src, dst, bulk):
-    """Anillos reproyectados con UN lote de ``backend.transform_points``.
+def _xform_rings(rings, backend, src, dst):
+    """Anillos reproyectados por vértice con `_xform_ring`.
 
     `rings` = anillos (``exterior``/``interiors``) en el orden de construcción
-    del registro; `bulk` = callable ``(src, dst, puntos)`` o ``None`` (camino
-    por vértice de `_xform_ring`). El lote incluye exactamente los mismos
-    vértices (en el mismo orden, incluido el cierre repetido) y se trocea por
-    anillo, así los WKT resultantes son idénticos a los del camino lento.
+    del registro. Solo la usa el camino SIN backend bulk: el reproyección
+    masiva va por `_xform_flat_chunks` (chunks de ~50k vértices con
+    ``transform_points``); la rama bulk por-registro de esta función quedó
+    muerta tras la Ola 3 y se eliminó.
     """
-    if not rings:
-        return []
-    if bulk is None:
-        return [_xform_ring(ring, backend, src, dst) for ring in rings]
-    flat: list[tuple[float, float]] = []
-    spans: list[tuple[int, int]] = []
-    for ring in rings:
-        start = len(flat)
-        flat.extend((float(x), float(y)) for x, y in ring.coords)
-        spans.append((start, len(flat)))
-    transformed = bulk(src, dst, flat)
-    if transformed is None:          # backend que muta ``flat`` in-place
-        transformed = flat
-    transformed = list(transformed)
-    if len(transformed) != len(flat):
-        raise PopulationError(
-            f"3D-GloBFP: el backend de CRS devolvió {len(transformed)} "
-            f"coordenadas transformadas para {len(flat)} vértices "
-            f"(de {src} a {dst}): se esperaban {len(flat)}; revisá la "
-            "transformación.")
-    out = []
-    for start, end in spans:
-        coords = []
-        for (x, y), point in zip(flat[start:end], transformed[start:end]):
-            tx, ty = float(point[0]), float(point[1])
-            if not (math.isfinite(tx) and math.isfinite(ty)):
-                raise PopulationError(
-                    f"3D-GloBFP: la reproyección de {src} a {dst} produjo una "
-                    f"coordenada no finita en ({x!r}, {y!r}): el vértice queda "
-                    "fuera del área válida del CRS destino. Revisá el CRS del "
-                    "escenario o la extensión del tile.")
-            coords.append((tx, ty))
-        # el anillo cerrado se mantiene cerrado
-        if coords and coords[0] != coords[-1]:
-            coords.append(coords[0])
-        out.append(coords)
-    return out
+    return [_xform_ring(ring, backend, src, dst) for ring in rings]
 
 
 #: Vértices por llamada `backend.transform_points` (reproyección en chunks).
@@ -1674,8 +1709,7 @@ def reproject_globfp_records(records, src_crs, dst_crs,
                 rings.extend(sub.interiors)
             sub_interior_counts = [len(sub.interiors) for sub in subs]
             if bulk is None:
-                xformed = _xform_rings_bulk(
-                    rings, backend, src, dst, None)
+                xformed = _xform_rings(rings, backend, src, dst)
                 out.append(_assemble_reprojected_record(
                     rec.bid, rec.height_m, single, sub_interior_counts,
                     xformed, sp))
@@ -1793,15 +1827,18 @@ def _emit_progress(progress, pct: int) -> None:
 def _scenario_bbox_wgs84(radios, crs, buildings=None):
     """Bbox ``(xmin, ymin, xmax, ymax)`` en WGS84 del escenario completo.
 
-    El escenario es la UNIÓN radios ∪ edificios: se transforman los vértices
-    de los radios y los 4 corners de ``sp.bounds`` de cada edificio (shapely)
-    con el backend de CRS. Los puntos se acumulan y transforman en el MISMO
-    bulk por chunks (`_REPROJECT_CHUNK_VERTICES`) si el backend expone
-    ``transform_points``; si no, por vértice. Devuelve ``None`` si no hay
-    geometrías. Se usa para descartar en `read_globfp_shapefile` los
-    polígonos del tile GloBFP totalmente fuera del escenario ANTES de
-    construir sus geometrías shapely. Mismo manejo de ``PopulationError``
-    que `reproject_globfp_records`.
+    El escenario es la UNIÓN radios ∪ edificios. Coste O(#geometrías): la
+    unión de los bbox se calcula en el CRS PROYECTADO (una llamada a
+    ``sp.bounds`` por geometría; NUNCA se transforman los ~1.7M vértices de
+    un escenario real) y luego se transforman a WGS84 SOLO 20 puntos
+    muestreados del perímetro de ese rectángulo (esquinas + puntos a 0/25/
+    50/75/100 % de cada lado), con un margen del 1 % del lado mayor
+    (mínimo 1 m) para cubrir la curvatura de la proyección dentro del
+    rectángulo. Devuelve ``None`` si no hay geometrías. Se usa para
+    descartar en `read_globfp_shapefile` los polígonos del tile GloBFP
+    totalmente fuera del escenario ANTES de construir sus geometrías
+    shapely. Mismo manejo de ``PopulationError`` que
+    `reproject_globfp_records`.
     """
     sp = _shapely_or_raise()
     source = str(crs or "").strip()
@@ -1861,18 +1898,47 @@ def _scenario_bbox_wgs84(radios, crs, buildings=None):
         if len(pending) >= _REPROJECT_CHUNK_VERTICES:
             _flush()
 
+    def _accumulate_bounds(xmin, ymin, xmax, ymax):
+        nonlocal min_x, min_y, max_x, max_y, seen
+        seen += 1
+        if xmin < min_x:
+            min_x = xmin
+        if ymin < min_y:
+            min_y = ymin
+        if xmax > max_x:
+            max_x = xmax
+        if ymax > max_y:
+            max_y = ymax
+
+    min_x = min_y = math.inf
+    max_x = max_y = -math.inf
     try:
         for r in radios or ():
-            for x, y in sp.get_coordinates(r.polygon):
-                _add(x, y)
+            poly = r.polygon
+            if poly is None or poly.is_empty:
+                continue
+            _accumulate_bounds(*sp.bounds(poly))
         for b in buildings or ():
             poly = b.polygon
             if poly is None or poly.is_empty:
                 continue
-            xmin, ymin, xmax, ymax = sp.bounds(poly)
-            for x, y in ((xmin, ymin), (xmax, ymin),
-                         (xmax, ymax), (xmin, ymax)):
-                _add(x, y)
+            _accumulate_bounds(*sp.bounds(poly))
+        if seen == 0:
+            return None
+        # margen del 1 % del lado mayor (mínimo 1 m): la distorsión de la
+        # proyección puede curvar los bordes del rectángulo en WGS84
+        margen = max(0.01 * max(max_x - min_x, max_y - min_y), 1.0)
+        min_x -= margen
+        min_y -= margen
+        max_x += margen
+        max_y += margen
+        ancho = max_x - min_x
+        alto = max_y - min_y
+        for f in (0.0, 0.25, 0.5, 0.75, 1.0):
+            _add(min_x + f * ancho, min_y)
+            _add(min_x + f * ancho, max_y)
+            _add(min_x, min_y + f * alto)
+            _add(max_x, min_y + f * alto)
         _flush()
     except PopulationError:
         raise
@@ -2041,11 +2107,15 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     _check_cancelled(task)
 
     progress(5, "clasificando edificios")
-    apt = classify_buildings(enriched, pois)
+    # caché de métricas compartido entre etapas (dict LOCAL a esta corrida:
+    # sin estado global de módulo); una sola llamada a sp.area por edificio
+    metrics_cache: dict = {}
+    apt = classify_buildings(enriched, pois, metrics_cache=metrics_cache)
     _check_cancelled(task)
 
     progress(15, "repartiendo población por edificio")
-    result: AllocationResult = allocate_population(radios, apt, rng=rng)
+    result: AllocationResult = allocate_population(
+        radios, apt, rng=rng, metrics_cache=metrics_cache)
     _check_cancelled(task)
     alloc_report = {
         f.name: getattr(result.report, f.name)

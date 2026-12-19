@@ -946,7 +946,6 @@ def _tile_zip_bytes():
 
 def test_globfp_download_task_end_to_end(qgis_app, tmp_path, monkeypatch):
     """Índice (mock) + ZIP (mock) → SHP en subcarpeta, zip borrado, sin fuga."""
-    import urllib.request
 
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
@@ -959,7 +958,7 @@ def test_globfp_download_task_end_to_end(qgis_app, tmp_path, monkeypatch):
     def fake_urlopen(request, timeout=60):
         return _FakeResponse(_tile_zip_bytes(), calls)
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(pa, "_open_url", fake_urlopen)
     task = pa.GlobfpDownloadTask(
         (-60.5, -33.7, -60.1, -33.0), str(tmp_path),
         cache_dir=str(tmp_path / "cache"))
@@ -981,7 +980,6 @@ def test_globfp_download_task_end_to_end(qgis_app, tmp_path, monkeypatch):
 
 def test_globfp_download_task_cancellation(qgis_app, tmp_path, monkeypatch):
     """Cancelación → _cancelled(): sin error crítico, ZIP parcial borrado."""
-    import urllib.request
 
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
@@ -1003,7 +1001,7 @@ def test_globfp_download_task_cancellation(qgis_app, tmp_path, monkeypatch):
     def fake_urlopen(request, timeout=60):
         return CancelledResponse()
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(pa, "_open_url", fake_urlopen)
     task = pa.GlobfpDownloadTask(
         (-60.5, -33.7, -60.1, -33.0), str(tmp_path),
         cache_dir=str(tmp_path / "cache"))
@@ -1067,7 +1065,6 @@ def test_globfp_run_fallo_unzip_conserva_tile_preexistente(
         qgis_app, tmp_path, monkeypatch):
     """Un fallo de `_unzip` no borra el `tile_<id>` que ya existía."""
     import io
-    import urllib.request
     import zipfile as zf
 
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
@@ -1079,7 +1076,7 @@ def test_globfp_run_fallo_unzip_conserva_tile_preexistente(
     with zf.ZipFile(buffer, "w") as archive:
         archive.writestr("solo.dbf", b"dbf")  # sin .shp ⇒ _unzip falla
     monkeypatch.setattr(
-        urllib.request, "urlopen",
+        pa, "_open_url",
         lambda request, timeout=60: _FakeResponse(buffer.getvalue(), []))
 
     target = tmp_path / "tile_373"
@@ -1166,7 +1163,6 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
     default "").
     """
     import io
-    import urllib.request
     import zipfile as zf
 
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
@@ -1180,7 +1176,7 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
         archive.writestr("tile_373.dbf", b"dbf")
     payload = buffer.getvalue()
     monkeypatch.setattr(
-        urllib.request, "urlopen",
+        pa, "_open_url",
         lambda request, timeout=60: _FakeResponse(payload, []))
 
     target = tmp_path / "descargas"
@@ -1600,11 +1596,10 @@ def test_globfp_run_logs_outside_worker(qgis_app, tmp_path, monkeypatch):
 def test_globfp_rejects_bad_url_before_network_and_cached_local(
         qgis_app, tmp_path, monkeypatch):
     import json
-    import urllib.request
 
     opened = []
     monkeypatch.setattr(
-        urllib.request, "urlopen",
+        pa, "_open_url",
         lambda *args, **kwargs: opened.append(args) or (_ for _ in ()).throw(
             AssertionError("no debió abrir la URL")))
     task = pa.GlobfpDownloadTask(
@@ -1638,7 +1633,6 @@ def test_globfp_rejects_bad_url_before_network_and_cached_local(
 def test_globfp_download_validates_size_with_tolerance(
         qgis_app, tmp_path, monkeypatch):
     import io
-    import urllib.request
     import zipfile as zf
 
     buffer = io.BytesIO()
@@ -1651,7 +1645,7 @@ def test_globfp_download_validates_size_with_tolerance(
     monkeypatch.setattr(pl, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
     monkeypatch.setattr(
-        urllib.request, "urlopen",
+        pa, "_open_url",
         lambda request, timeout=60: _FakeResponse(payload, []))
     target = tmp_path / "download"
     task = pa.GlobfpDownloadTask(
@@ -1703,3 +1697,248 @@ def test_globfp_unzip_limits_and_extension_filter(
                         ("README.txt", "payload.exe"))
     with pytest.raises(pl.PopulationError, match="no contiene un .shp"):
         task._unzip(no_shp, str(tmp_path / "tile_sin_shp"))
+
+
+def test_globfp_unzip_streaming_rejects_falsified_file_size(
+        qgis_app, tmp_path, monkeypatch):
+    """Un ZIP cuyo header miente sobre ``file_size`` no engaña al tope: el
+    límite se aplica sobre los bytes REALES escritos en streaming.
+
+    Antes del fix el chequeo usaba SOLO los metadatos del header: con el
+    header falsificado (file_size=1) el ZIP de 1000 bytes pasaba la
+    validación y se extraía completo. Ahora `_unzip` aborta con
+    `PopulationError`.
+    """
+    import copy
+    import io
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("tile_373.shp", b"x" * 1000)
+    payload = buffer.getvalue()
+
+    class _LyingZipFile(zf.ZipFile):
+        """Header falsificado: ``infolist`` declara 1 byte por miembro (el
+        chequeo por metadatos pasa), pero ``open`` lee el flujo REAL."""
+
+        def infolist(self):
+            out = []
+            for zi in super().infolist():
+                lying = copy.copy(zi)
+                lying.file_size = 1
+                out.append(lying)
+            return out
+
+        def open(self, name, mode="r", pwd=None, force_zip64=False):
+            if isinstance(name, zf.ZipInfo):
+                # resuelve el info HONESTO (CRC y largo reales) para leer
+                name = self.getinfo(name.filename)
+            return super().open(name, mode, pwd=pwd, force_zip64=force_zip64)
+
+    monkeypatch.setattr(pa.zipfile, "ZipFile", _LyingZipFile)
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES", 10)
+    zip_path = tmp_path / "lying.zip"
+    zip_path.write_bytes(payload)
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    with pytest.raises(pl.PopulationError, match="REALES"):
+        task._unzip(str(zip_path), str(tmp_path / "tile_373"))
+    # sin staging residual ni archivo parcial
+    assert not (tmp_path / "tile_373").exists()
+    assert not any(p.name.startswith(".tile_373.")
+                   for p in tmp_path.iterdir())
+
+
+def test_globfp_unzip_streaming_limit_is_linear_not_quadratic(
+        qgis_app, tmp_path, monkeypatch):
+    """El tope streaming acumula bytes REALES una vez por chunk (no el
+    acumulado del miembro en cada chunk: eso abortaba un tile real tras
+    ~64 MiB con tope 2 GiB). Fixture: 3 chunks de 2 bytes (total 6) con
+    tope 7 — post-fix pasa (6 < 7); pre-fix el conteo cuadrático daba
+    2+4+6=12 > 7 y abortaba. FALLO PRE-FIX verificado en el diseño."""
+    import copy
+    import io
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("tile_373.shp", b"x" * 6)
+    zip_path = tmp_path / "tile_lin.zip"
+    zip_path.write_bytes(buffer.getvalue())
+    monkeypatch.setattr(pa, "GLOBFP_UNZIP_CHUNK_BYTES", 2)
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES", 7)
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    result = task._unzip(str(zip_path), str(tmp_path / "tile_373"))
+    assert [os.path.basename(p) for p in result] == ["tile_373.shp"]
+    assert (tmp_path / "tile_373" / "tile_373.shp").read_bytes() == b"x" * 6
+    # el tope sigue aplicando: header falsificado (1 byte) para que el
+    # chequeo por metadatos pase y el corte venga del STREAMING real
+    class _LyingZipFile(zf.ZipFile):
+        def infolist(self):
+            out = []
+            for zi in super().infolist():
+                lying = copy.copy(zi)
+                lying.file_size = 1
+                out.append(lying)
+            return out
+
+        def open(self, name, mode="r", pwd=None, force_zip64=False):
+            if isinstance(name, zf.ZipInfo):
+                name = self.getinfo(name.filename)
+            return super().open(name, mode, pwd=pwd, force_zip64=force_zip64)
+
+    monkeypatch.setattr(pa.zipfile, "ZipFile", _LyingZipFile)
+    monkeypatch.setattr(pa, "GLOBFP_ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES", 5)
+    task2 = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    with pytest.raises(pl.PopulationError, match="REALES"):
+        task2._unzip(str(zip_path), str(tmp_path / "tile_otro"))
+
+
+def test_globfp_unzip_flattens_shp_in_subfolder(
+        qgis_app, tmp_path, monkeypatch):
+    """Un tile empaquetado como ``tile_373/*.shp`` NO rompe la extracción:
+    los miembros se aplanan a la raíz del staging conservando sidecars."""
+    import io
+    import zipfile as zf
+
+    buffer = io.BytesIO()
+    with zf.ZipFile(buffer, "w") as archive:
+        archive.writestr("tile_373/tile.shp", b"shp")
+        archive.writestr("tile_373/tile.dbf", b"dbf")
+        archive.writestr("tile_373/tile.shx", b"shx")
+        archive.writestr("tile_373/tile.prj", b"prj")
+        archive.writestr("tile_373/tile.cpg", b"cpg")
+    zip_path = tmp_path / "tile_sub.zip"
+    zip_path.write_bytes(buffer.getvalue())
+    task = pa.GlobfpDownloadTask(
+        (-60.5, -33.7, -60.1, -33.0), str(tmp_path))
+    target = tmp_path / "tile_373"
+    result = task._unzip(str(zip_path), str(target))
+    assert [os.path.basename(p) for p in result] == ["tile.shp"]
+    assert sorted(p.name for p in target.iterdir()) == [
+        "tile.cpg", "tile.dbf", "tile.prj", "tile.shp", "tile.shx"]
+    assert not (target / "tile_373").is_dir()
+
+
+def test_fetch_globfp_index_rejects_insecure_redirect(qgis_app, monkeypatch):
+    """`fetch_globfp_index` usa el MISMO opener endurecido que el ZIP: un
+    302 a ``http://`` (degradación) o a un host fuera de la allowlist ⇒
+    `PopulationError` (pre-fix usaba `urllib.request.urlopen`, que sigue
+    la cadena sin validar los saltos)."""
+    real_handler = pl._GlobfpRedirectHandler()
+
+    def fake_open(request, timeout=60.0):
+        return real_handler.redirect_request(
+            request, None, 302, "Found", {},
+            "http://evil-redirect.example/index.json")
+
+    monkeypatch.setattr(pl, "_open_url", fake_open)
+    with pytest.raises(pl.PopulationError, match="no segura"):
+        pl.fetch_globfp_index((12345,), timeout=1.0)
+
+
+def test_globfp_redirect_url_validation_allows_figshare_s3_only():
+    """Allowlist de redirecciones verificada en vivo: el 302 de
+    ndownloader.figshare.com apunta a un S3 de figshare
+    (``s3-eu-west-1.amazonaws.com``). https a figshare o ``*.amazonaws.com``
+    pasa; ``http://`` (degradación) y cualquier otro host se rechazan."""
+    ok = pl.validate_globfp_redirect_url(
+        "https://s3-eu-west-1.amazonaws.com/"
+        "figshare-production-eu/49784802/tile.zip"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    assert ok.endswith("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    ok2 = pl.validate_globfp_redirect_url(
+        "https://ndownloader.figshare.com/files/59226989")
+    assert ok2.endswith("files/59226989")
+    with pytest.raises(pl.PopulationError, match="no segura"):
+        pl.validate_globfp_redirect_url(
+            "http://s3-eu-west-1.amazonaws.com/figshare/tile.zip")
+    with pytest.raises(pl.PopulationError, match="host no permitido"):
+        pl.validate_globfp_redirect_url(
+            "https://evil.example/files/1")
+    # loopback/privados: fuera de la allowlist
+    for url in ("http://127.0.0.1/x", "http://localhost/x",
+                "http://10.0.0.1/x", "https://127.0.0.1/x"):
+        with pytest.raises(pl.PopulationError):
+            pl.validate_globfp_redirect_url(url)
+
+
+def test_globfp_redirect_handler_blocks_each_hop(qgis_app):
+    """El handler valida CADA salto: degradación a http:// o host fuera de
+    la allowlist ⇒ `PopulationError` (antes del fix el handler default de
+    `urllib` seguía saltos https→http sin examen)."""
+    import urllib.request as ur
+
+    handler = pl._GlobfpRedirectHandler()
+    req = ur.Request("https://ndownloader.figshare.com/files/1")
+    with pytest.raises(pl.PopulationError, match="no segura"):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "http://127.0.0.1/evil")
+    with pytest.raises(pl.PopulationError, match="host no permitido"):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "https://evil.example/files/1")
+    followed = handler.redirect_request(
+        req, None, 302, "Found", {},
+        "https://s3-eu-west-1.amazonaws.com/figshare/tile.zip")
+    assert followed.full_url == \
+        "https://s3-eu-west-1.amazonaws.com/figshare/tile.zip"
+
+
+def test_extract_buildings_source_field_is_case_insensitive(qgis_app):
+    """El campo de fuente se reconoce en cualquier caso: ``SOURCE`` y
+    ``Source`` habilitan la atribución Overture igual que ``source``."""
+    from qgis.PyQt.QtCore import QVariant
+
+    for name in ("SOURCE", "Source"):
+        layer = _layer_with_fields(f"bld_{name}", [(name, QVariant.String)])
+        _add_poly(layer, 10.0, 10.0, ["overture"], width=12, height=12)
+        rows, _ = pa.extract_buildings(
+            layer, height_field="", floors_field="")
+        assert rows[0]["source"] == "overture", name
+
+
+def test_counts_summary_appends_other_activities_and_modes_with_count():
+    """Además de home/work/education y walk/car, el reporte lista
+    dinámicamente cualquier otra actividad/modo con conteo > 0."""
+    line = pa._counts_summary(
+        {"home": 4, "work": 1, "education": 1, "leisure": 2},
+        "home", "work", "education")
+    assert line == "home=4, work=1, education=1, leisure=2"
+    modes = pa._counts_summary(
+        {"walk": 2, "car": 1, "pt": 3}, "walk", "car")
+    assert modes == "walk=2, car=1, pt=3"
+    # claves con conteo 0 no aparecen como extras
+    assert pa._counts_summary(
+        {"home": 1, "other": 0}, "home") == "home=1"
+
+
+def test_show_done_report_lists_extra_activities_and_modes(
+        qgis_app, tmp_path, monkeypatch):
+    """`_show_done` imprime actividades/modos adicionales (conteo > 0) en
+    el reporte, sin listas fijas hardcodeadas."""
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    out = tmp_path / "out_extra"
+    out.mkdir()
+    result = {
+        "population_path": str(out / "population.xml.gz"),
+        "report": {
+            "counts": {"plans": 3},
+            "allocation": {},
+            "heights": {},
+            "plan_summary": {
+                "plans": 3,
+                "activities": {"home": 4, "work": 1, "leisure": 2},
+                "modes": {"car": 1, "walk": 2, "pt": 3},
+            },
+        },
+    }
+    dialog._show_done(result)
+    text = (out / "population_report.txt").read_text(encoding="utf-8")
+    assert "home=4, work=1, education=0" in text
+    assert "leisure=2" in text
+    assert "walk=2, car=1, pt=3" in text
+    dialog.hide()

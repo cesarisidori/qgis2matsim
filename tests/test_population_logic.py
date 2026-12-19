@@ -1882,3 +1882,85 @@ def test_cached_globfp_index_rejects_invalid_cached_url(
     monkeypatch.setattr(pl, "fetch_globfp_index", must_not_fetch)
     with pytest.raises(pl.PopulationError, match="URL de descarga"):
         pl.cached_globfp_index(str(cache_dir))
+
+
+def test_scenario_bbox_wgs84_projected_union_and_perimeter_sampling():
+    """`_scenario_bbox_wgs84` NO transforma los vértices (1.74M en Rosario):
+    calcula la unión de bbox en el CRS proyectado y transforma SOLO ~20
+    puntos muestreados del perímetro. El resultado contiene el bbox
+    «histórico» (todos los vértices transformados) con un margen pequeño,
+    para un fixture con un edificio FUERA del bbox de los radios."""
+    pytest.importorskip("pyproj", reason="reproyección GloBFP")
+    import math
+
+    import shapely
+
+    from matsimkit import crs as mk_crs
+    from matsimkit.building_localization import Building, Radio
+
+    inner = mk_crs.require_backend()
+    stub = _BulkStubBackend(inner)
+    # radios con muchos vértices (equivale al escenario real de 1.74M
+    # vértices a escala): la vieja implementación los transformaba TODOS
+    def _dense_box(x0, y0, x1, y1, n=2000):
+        pts = [(x0 + (x1 - x0) * k / n, y0) for k in range(n)]
+        pts += [(x1, y0 + (y1 - y0) * k / n) for k in range(n)]
+        pts += [(x1 - (x1 - x0) * k / n, y1) for k in range(n)]
+        pts += [(x0, y1 - (y1 - y0) * k / n) for k in range(n)]
+        pts.append((x0, y0))
+        return shapely.Polygon(pts)
+
+    radios = [
+        Radio("R1", _dense_box(500_000.0, 5_800_000.0,
+                               500_500.0, 5_800_500.0), 10),
+        Radio("R2", _dense_box(502_000.0, 5_801_000.0,
+                               502_500.0, 5_801_500.0), 5),
+    ]
+    # edificio fuera del bbox de los radios (extiende el escenario)
+    building = Building(
+        "b", shapely.box(520_000.0, 5_805_000.0, 520_012.0, 5_805_012.0),
+        None, None, "overture")
+    mk_crs.set_backend(stub)
+    try:
+        bbox = pl._scenario_bbox_wgs84(
+            radios, CRS, buildings=[building])
+    finally:
+        mk_crs.set_backend(None)
+    assert bbox is not None
+    # bbox histórico: TODOS los vértices transformados uno por uno
+    ref_lon = ref_lat = math.inf
+    ref_lon_max = ref_lat_max = -math.inf
+
+    def _consume(x, y):
+        nonlocal ref_lon, ref_lat, ref_lon_max, ref_lat_max
+        lon, lat = inner.transform(float(x), float(y), CRS, "EPSG:4326")
+        ref_lon = min(ref_lon, lon)
+        ref_lat = min(ref_lat, lat)
+        ref_lon_max = max(ref_lon_max, lon)
+        ref_lat_max = max(ref_lat_max, lat)
+
+    for r in radios:
+        for x, y in r.polygon.exterior.coords:
+            _consume(x, y)
+    for x, y in building.polygon.exterior.coords:
+        _consume(x, y)
+    # el bbox muestreado CONTIENE al histórico (margen de curvatura)
+    assert bbox[0] <= ref_lon and bbox[1] <= ref_lat
+    assert bbox[2] >= ref_lon_max and bbox[3] >= ref_lat_max
+    # ... y es CLOSE (margen 1 % del lado ~ decenas de metros, no grados)
+    assert bbox[0] - ref_lon < 0.01
+    assert bbox[2] - ref_lon_max < 0.01
+    # solo UNA llamada bulk con ~20 puntos; cero transformaciones por vértice
+    assert stub.bulk_calls == [20]
+    assert sum(stub.bulk_calls) <= 50
+    assert stub.point_calls == 0
+
+
+def test_scenario_bbox_wgs84_empty_returns_none():
+    pytest.importorskip("shapely")
+    import shapely
+
+    from matsimkit.building_localization import Radio
+
+    radios = [Radio("R1", shapely.Polygon(), 5)]
+    assert pl._scenario_bbox_wgs84(radios, CRS, buildings=None) is None

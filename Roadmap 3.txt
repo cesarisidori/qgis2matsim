@@ -1,0 +1,37 @@
+# 📋 Backlog y Roadmap Futuro - QGIS2MATSim (Mobility Studio)
+
+Este documento registra las funcionalidades, mejoras y deudas técnicas que hemos identificado para futuras iteraciones del plugin.
+
+## 🚧 1. Cierre del Editor de Red (Prioridad Alta)
+- [ ] **Delete de nodos**: Poder seleccionar un nodo en `MATSim nodes` y eliminarlo. Si tiene links conectados (`from_id` o `to_id`), ofrecer borrado en cascada o avisar. Incluir diálogo de confirmación y persistencia en el journal.
+- [ ] **Demo District**: Un botón que cargue un escenario de prueba (como el `equil` de MATSim) para que los colegas puedan probar el plugin sin buscar datos. Debe incluir la red, la población y los conteos de ejemplo.
+
+## 📊 2. Mejoras de UX y Análisis (Prioridad Media)
+- [ ] **Hover de GEH**: Al pasar el ratón por un link en el mapa, mostrar un tooltip con el valor del GEH, el volumen simulado y el observado.
+- [ ] **Isocronas**: Calcular áreas de accesibilidad (ej. "todo lo que puedo llegar en 15 minutos en coche") y mostrarlas como capas en QGIS.
+- [ ] **Análisis de Cobertura de TP (Idea PTV Lines)**: Dada una línea de bus, calcular un buffer de 400-500 m, intersectarlo con la capa de población (censo 2022) y calcular cuántas personas son servidas.
+
+## 🧠 3. Generación de Demanda (Prioridad Baja - Proyecto Externo)
+- [ ] **Integración con Eqasim**: Ya está implementado el lanzador (Hito 11). Falta adaptar el pipeline de Eqasim a los datos de Rosario (censo 2022, OD 2008, GTFS, OSM).
+- [ ] **ActivitySim**: Evaluar si es una alternativa para generar demanda basada en actividades (requiere configuración externa).
+- [ ] **AequilibraE**: Usar para asignación de viajes y ajuste de matrices OD con los conteos reales (80 puntos).
+
+## 🎨 4. Deuda Técnica y Calidad (Prioridad Media)
+- [ ] **Documentación de la Skill**: Actualizar `SKILL.md` con las lecciones aprendidas en los Hitos 14 y 15 (OSMnx, descarga de `.jar`, etc.).
+- [ ] **Refactor de `_kill_tree/_finalize`**: Unificar la lógica de `osm_actions.py` y `tasks.RunSimulationTask` en un helper común (deuda del Hito 6).
+- [ ] **Cobertura de tests**: Añadir más tests para el flujo de Eqasim (con datos simulados).
+
+## 🚀 5. Futuro (Largo Plazo)
+- [ ] **Migración a GeoLibre**: Reescribir la interfaz (solo la capa de presentación) para que el plugin sea más ligero. El motor (`matsimkit`) ya está separado.
+- [ ] **Integración con SUMO**: Exportar corredores a SUMO para microsimulación de semáforos (onda verde).
+- [ ] **Calibración Automática**: El "Santo Grial" (ajustar capacidad/velocidad o demanda de forma automática para minimizar el GEH).
+
+---
+
+### 📌 Notas de estado actual (v0.10.15)
+- **Instalación con un clic**: matsimkit, netconvert, OSMnx, pt2matsim (JAR con checksum), SimWrapper.
+- **Flujo OSM**: Descarga por lugar/canvas/polígono → conversión → importación automática.
+- **Editor TP**: Completo (líneas, paradas, horarios).
+- **Simulación y resultados**: V/C, LOS, GEH, SimWrapper.
+- **CI en verde**: 7/7 jobs.
+- **Versión**: 0.10.15 (matsimkit 0.2.3).

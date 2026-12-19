@@ -526,13 +526,19 @@ def test_destination_permissions_follow_temp_mode(tmp_path):
     """write_population no altera la umask del proceso: el destino hereda el
     modo del temporal de mkstemp (0600 en POSIX; en Windows el modo es
     0666-estilo y la aserción solo se hace en POSIX)."""
-    path = _write(tmp_path)
-    mode = os.stat(path).st_mode & 0o777
-    if os.name == "posix":
-        assert mode == 0o600
-    else:
-        assert os.access(path, os.R_OK)
-    # la umask del proceso queda intacta (sin estado global mutado)
-    umask = os.umask(0)
-    os.umask(umask)
-    assert umask != 0 or os.name == "nt"
+    # la umask del proceso queda intacta (sin estado global mutado): se
+    # captura ANTES de la llamada y se compara DESPUÉS (así el test SÍ
+    # detecta una mutación). En contenedores CI la umask puede ser 0: NO
+    # se asume umask != 0.
+    umask_previa = os.umask(0)
+    os.umask(umask_previa)
+    try:
+        path = _write(tmp_path)
+        mode = os.stat(path).st_mode & 0o777
+        if os.name == "posix":
+            assert mode == 0o600
+        else:
+            assert os.access(path, os.R_OK)
+        assert os.umask(0) == umask_previa
+    finally:
+        os.umask(umask_previa)

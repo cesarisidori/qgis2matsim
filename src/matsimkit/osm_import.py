@@ -50,10 +50,10 @@ from xml.sax.saxutils import quoteattr
 from .crs import (  # noqa: F401 - re-export histórico de is_geographic_crs
     _GEOGRAPHIC_EPSG,
     _KNOWN_PROJ4,
-    _OSR_LOCK,
     _host_osr,
     is_geographic_crs,
 )
+from .crs import _OSR_LOCK as _CRS_MODULE_OSR_LOCK
 from .model import parse_epsg
 
 #: Herramientas soportadas (valores estables para `QgsSettings`).
@@ -431,9 +431,15 @@ def check_netconvert(netconvert_exe=None,
 
 
 def _osr_proj4(osr, text: str, lock) -> str:
-    """``proj4_for_crs`` con el osr del anfitrión; mensajes iguales a pyproj."""
+    """``proj4_for_crs`` con el osr del anfitrión; mensajes iguales a pyproj.
+
+    ``lock`` ausente ⇒ fallback al lock del MÓDULO ``matsimkit.crs``
+    (``_CRS_MODULE_OSR_LOCK``, alias de ``crs._OSR_LOCK`` importado con
+    nombre explícito: NO confundir con ``_OSR_LOCK`` de
+    ``plugin/qgis2matsim/crs_backend.py``, que es otro lock del proceso).
+    """
     if lock is None:
-        lock = _OSR_LOCK
+        lock = _CRS_MODULE_OSR_LOCK
     with lock:
         srs = osr.SpatialReference()
         if srs.SetFromUserInput(text) != 0:

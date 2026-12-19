@@ -142,14 +142,14 @@ alta/media):
 |---|---|---|
 | 1.8 | baja | diferido |
 | 2.5 | baja | diferido |
-| 3.4 | baja | diferido |
-| 3.5 | baja | diferido |
+| 3.4 | baja | completado en 0.11.8 (bbox del escenario: unión proyectada + muestreo del perímetro) |
+| 3.5 | baja | completado en 0.11.8 (caché de métricas de edificios por corrida, sin estado global) |
 | 3.6 | baja | diferido |
 | 4.1 | baja | diferido |
-| 4.2 | baja | diferido |
-| 4.3 | baja | diferido |
-| 5.2 | baja | diferido |
-| 6.1 | baja | diferido |
+| 4.2 | baja | completado en 0.11.8 (hardening real de `_unzip`: copia en streaming + validación de destinos) |
+| 4.3 | baja | completado en 0.11.8 (redirecciones HTTP de la descarga GloBFP validadas salto por salto) |
+| 5.2 | baja | completado en 0.11.8 (pulidos: campo source case-insensitive, resumen dinámico, aliases/lock/documentación) |
+| 6.1 | baja | completado en 0.11.8 (validación censal Rosario documentada en docs §10: sin sesgo, sin código) |
 | 6.2 | baja | diferido |
 
 Otros tickets conocidos fuera del ciclo:
@@ -157,7 +157,8 @@ Otros tickets conocidos fuera del ciclo:
   de remediación lo dejó como ticket separado para mantener el diff revisable).
 - 2 tests preexistentes de `plugin_tests/test_project_open.py` fallan bajo
   QGIS 4.0 (`TypeError: int(Option)` de PyQt6, reproducidos en HEAD limpio);
-  documentados, fuera de alcance del ciclo.
+  documentados, fuera de alcance del ciclo (pendientes reales: 1.8, 2.5,
+  3.6, 6.2 y estos tickets de GUI).
 - 1 test preexistente de `plugin_tests/test_project_actions.py` falla bajo
   QGIS 3.40 (bloqueo de GPKG en Windows; reproducido en HEAD limpio).
 - Import de `population.xml` con atributo `coordinateReferenceSystem` requiere

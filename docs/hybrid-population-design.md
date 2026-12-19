@@ -579,8 +579,10 @@ y cambios de rendimiento vigentes:
 - **H2 (localización)**: `building_localization.py` con conservación exacta
   por radio, fallbacks LO-W001/LO-W002, aptitud `12–500 m²` (o `floors >= 3`),
   reglas POI y `allocate_households` por muestreo sistemático. Las métricas
-  por edificio (`área`, `apto`) se cachean por edificio (clave débil) y se
-  reutilizan entre `classify_buildings`, `_zone_split` y los pesos del reparto.
+  por edificio (`área`, `apto`) se cachean en un dict LOCAL a la corrida
+  (`metrics_cache`, sin estado global de módulo) que `run_pipeline` comparte
+  entre `classify_buildings` y `allocate_population` (una sola llamada a
+  `sp.area` por edificio y corrida).
 - **H2b (alturas 3D-GloBFP) CABLEADO**: `run_pipeline` llama
   `prepare_globfp_records` (lectura `read_globfp_shapefile` + reproyección
   `reproject_globfp_records`) y `apply_heights` **antes** de
@@ -604,8 +606,11 @@ y cambios de rendimiento vigentes:
 - **H4 (IPU) implementado**: `population_synth.py` con semilla degenerada,
   raking dual de Newton, fallback IPF (incidencia hogar→celda precalculada
   fuera del bucle), integerización exacta y CSV canónico.
-- **Pipeline y memoria**: bbox del escenario en WGS84 calculado desde los
-  radios (`_scenario_bbox_wgs84`) y pasado a la lectura GloBFP; callbacks de
+- **Pipeline y memoria**: bbox del escenario en WGS84 (`_scenario_bbox_wgs84`)
+  = **radios ∪ edificios**: la unión de bbox se calcula en el CRS proyectado
+  (una llamada a `sp.bounds` por geometría, sin transformar vértices) y solo
+  ~20 puntos muestreados del perímetro del rectángulo (con margen del 1 %)
+  se transforman a WGS84; se pasa a la lectura GloBFP; callbacks de
   progreso opcionales en `prepare_globfp_records` / `reproject_globfp_records`
   / `assign_destinations` (compatibles con `setProgress`, sin consumir RNG);
   liberación de referencias muertas (`buildings`, `enriched`, `records`,
@@ -615,3 +620,29 @@ y cambios de rendimiento vigentes:
   conocidos viven en `matsimkit.crs` (re-export en `osm_import.py`);
   `plausible_wgs84` reemplaza `_coords_look_geographic` (equivalencia exacta
   en bordes inclusivos y NaN).
+
+## 10. Validación censal (run Rosario 0.11.7 vs INDEC 2022)
+
+Comparación de la salida sintética con los microdatos del Censo INDEC 2022
+para el departamento Rosario (PERSONA, `cod_dep=084`):
+
+| Métrica | Simulado (0.11.7) | Censo INDEC 2022 | Diferencia |
+|---|---|---|---|
+| Personas | 1,322,792 | 1,337,958 | −15,166 (−1.1 %) |
+| Actividades `work` | 635,290 | ocupada = 642,072 (`PERSONA_CONDACT=1`) | −6,782 (−1.1 %) |
+| Actividades `education` | 432,550 | asiste = 426,364 (`PERSONA_CONASI=1`) | +6,186 (+1.5 %) |
+
+Modos simulados (referencia): car = 1,561,848 legs; walk = 573,832 legs;
+planes con 5 actividades = 1,067,840.
+
+**Nota metodológica.** Los marginales de PERSONA que consume el IPU son
+**hogares con presencia** (incidencia binaria por hogar), NO conteos de
+personas: en `radios_pure_v3` se usaron 246,699 hogares con al menos un
+ocupado, 319,742 hogares con al menos un estudiante y 503,575 hogares
+exactos. Por eso la comparación contra `ocupada`/`asiste` (conteos de
+personas del censo) es una validación de ORDER DE MAGNITUD, no de igualdad:
+una persona puede ser simultáneamente ocupada y estudiante, y el número de
+personas con la condición difiere del número de hogares que la contienen.
+
+**Conclusión.** Desviaciones de ±1.5 % en persons/work/education: sin sesgo
+grave detectable; NO requiere cambios de código en `population_synth`.

@@ -46,7 +46,6 @@ import bisect
 import json
 import math
 import random
-import weakref
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
@@ -280,22 +279,24 @@ def floors_of(b: Building) -> int:
     return max(1, round(h / 3.0))
 
 
-#: Caché por edificio de ``(área, apto)``. Building es frozen y su polígono
-#: shapely inmutable, así que el valor no puede quedar obsoleto; la clave
-#: débil evita retener edificios (se libera con el Building). Si el objeto
-#: no es hashable/weakref-able, se calcula directo sin cachear.
-_BUILDING_METRICS: "weakref.WeakKeyDictionary[Building, tuple[float | None, bool]]" = (
-    weakref.WeakKeyDictionary())
+#: Caché de métricas por edificio: dict simple ``(Building) -> (área, apto)``
+#: LOCAL a cada corrida (no hay estado global de módulo: sin carrera entre
+#: pipelines concurrentes y sin retener edificios en una tabla global).
+#: `run_pipeline` crea UN dict y lo pasa a `classify_buildings` y
+#: `allocate_population`; cada función pública sin ``metrics_cache`` usa un
+#: dict propio (aislado). Building es frozen y su polígono shapely
+#: inmutable, así que el valor no puede quedar obsoleto dentro de la
+#: corrida. Si el objeto no es hashable, se calcula directo sin cachear.
 
 
-def _building_metrics(b: Building, sp) -> tuple[float | None, bool]:
-    """``(área_m2, apto)`` de un edificio, cacheado de forma segura por
-    edificio: compartido por `classify_buildings`, `_zone_split` y los pesos
-    de `_zone_items_with_weights` (una sola llamada a ``sp.area`` por
-    edificio)."""
+def _building_metrics(b: Building, sp, cache) -> tuple[float | None, bool]:
+    """``(área_m2, apto)`` de un edificio, cacheado en ``cache`` (dict local
+    a la corrida): compartido por `classify_buildings`, `_zone_split` y los
+    pesos de `_zone_items_with_weights` (una sola llamada a ``sp.area`` por
+    edificio y corrida)."""
     try:
-        cached = _BUILDING_METRICS.get(b)
-    except TypeError:  # objeto no hashable/weakref-able: sin cache
+        cached = cache.get(b)
+    except TypeError:  # objeto no hashable: sin cache
         cached = None
     if cached is not None:
         return cached
@@ -312,16 +313,16 @@ def _building_metrics(b: Building, sp) -> tuple[float | None, bool]:
             apt = floors_of(b) >= 3
         result = (area, apt)
     try:
-        _BUILDING_METRICS[b] = result
+        cache[b] = result
     except TypeError:
         pass
     return result
 
 
-def _apt(b: Building, sp) -> bool:
+def _apt(b: Building, sp, cache) -> bool:
     """Regla de aptitud sin POIs (§5.2): 12 ≤ área ≤ 500 m²; > 500 solo si
     floors >= 3. Geometría nula/vacía ⇒ no apto."""
-    return _building_metrics(b, sp)[1]
+    return _building_metrics(b, sp, cache)[1]
 
 
 def _resolve_poi_rules(poi_rules: Mapping[str, str] | None) -> dict[str, str]:
@@ -342,6 +343,7 @@ def classify_buildings(
     *,
     poi_radius_m: float = DEFAULT_POI_RADIUS_M,
     poi_rules: Mapping[str, str] | None = None,
+    metrics_cache: dict | None = None,
 ) -> list[Building]:
     """Devuelve los edificios «apto» (§5.2) en el orden de entrada.
 
@@ -350,12 +352,17 @@ def classify_buildings(
     dispara su regla (institutional: siempre; ground_floor: solo si
     floors <= 2; other: solo si floors == 1; never: jamás). Categorías no
     listadas en `poi_rules`/`DEFAULT_POI_RULES` caen en "other".
+
+    ``metrics_cache``: dict opcional compartido con
+    `allocate_population`/`distribute_variables` de la MISMA corrida (una
+    sola llamada a ``sp.area`` por edificio); ``None`` ⇒ dict local.
     """
     sp = _shapely()
+    cache = {} if metrics_cache is None else metrics_cache
     for b in buildings:
         _validate_polygon(b.polygon, f"edificio {b.bid!r}",
                           "classify_buildings", sp)
-    apt = [b for b in buildings if _apt(b, sp)]
+    apt = [b for b in buildings if _apt(b, sp, cache)]
     valid_pois = [p for p in (pois or ())
                   if p.point is not None and not p.point.is_empty]
     if not apt or not valid_pois:
@@ -458,7 +465,8 @@ class _Core:
 
 
 def _zone_split(radios: Sequence[Radio], buildings: Sequence[Building],
-                sp, fallback_radius_m: float, who: str) -> _Core:
+                sp, fallback_radius_m: float, who: str,
+                metrics_cache: dict | None = None) -> _Core:
     """Asigna cada edificio apto al radio que contiene su punto representativo
     y resuelve los fallbacks §5.4 para radios con población sin aptos.
 
@@ -472,10 +480,11 @@ def _zone_split(radios: Sequence[Radio], buildings: Sequence[Building],
     radio_polys = [r.polygon for r in radios]
     tree = sp.strtree.STRtree(radio_polys)
 
+    cache = {} if metrics_cache is None else metrics_cache
     apt_idx: list[int] = []
     building_areas: dict[int, float] = {}
     for i, b in enumerate(buildings):
-        area, is_apt = _building_metrics(b, sp)
+        area, is_apt = _building_metrics(b, sp, cache)
         if is_apt:
             apt_idx.append(i)
             building_areas[i] = float(area)
@@ -583,6 +592,7 @@ def allocate_population(
     *,
     rng: random.Random | None = None,
     fallback_radius_m: float = DEFAULT_FALLBACK_RADIUS_M,
+    metrics_cache: dict | None = None,
 ) -> AllocationResult:
     """Reparte la población de cada radio entre sus edificios aptos (§5.3).
 
@@ -594,14 +604,15 @@ def allocate_population(
     Con lista de edificios vacía (o sin aptos) cada radio con población cae
     en el pseudo-edificio del fallback 2 (§5.4, LO-W002). Radios: zone_id
     únicos, population entera >= 0 y polígono (Multi)Polygon válido, si no
-    ValueError accionable.
+    ValueError accionable. ``metrics_cache``: dict compartido con
+    `classify_buildings` de la misma corrida (ver esa docstring).
     """
     sp = _shapely()
     if not radios:
         raise ValueError("allocate_population: no hay radios censales.")
     _validate_radios(radios, "allocate_population", sp)
     core = _zone_split(radios, buildings, sp, fallback_radius_m,
-                       "allocate_population")
+                       "allocate_population", metrics_cache=metrics_cache)
     placements: list[BuildingPlacement] = []
     for r in radios:
         if r.population <= 0:
@@ -690,6 +701,7 @@ def distribute_variables(
     variables: Iterable[str],
     *,
     fallback_radius_m: float = DEFAULT_FALLBACK_RADIUS_M,
+    metrics_cache: dict | None = None,
 ) -> dict[str, dict[str, float]]:
     """Segunda pasada §5.5: reparte variables aditivas del censo con el MISMO
     peso área×pisos (mismo mapeo edificio→radio y fallbacks que
@@ -699,14 +711,15 @@ def distribute_variables(
 
     Zona con variables pedidas pero sin edificios donde caer (población 0 y
     sin fallback) ⇒ ValueError accionable: las variables del censo no se
-    descartan en silencio. Validación idéntica a `allocate_population`."""
+    descartan en silencio. Validación idéntica a `allocate_population`.
+    ``metrics_cache``: dict compartido con las demás etapas de la corrida."""
     sp = _shapely()
     names = tuple(str(v) for v in variables)
     if not radios:
         raise ValueError("distribute_variables: no hay radios censales.")
     _validate_radios(radios, "distribute_variables", sp)
     core = _zone_split(radios, buildings, sp, fallback_radius_m,
-                       "distribute_variables")
+                       "distribute_variables", metrics_cache=metrics_cache)
     out: dict[str, dict[str, float]] = {v: {} for v in names}
     for r in radios:
         wanted = [v for v in names if v in r.variables]
