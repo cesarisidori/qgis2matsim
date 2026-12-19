@@ -81,30 +81,59 @@ class OsrCrsBackend:
             srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
         return srs
 
-    def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
+    def _ct_for(self, src: str, dst: str):
+        """``(ct, srs_src, srs_dst)`` del hilo actual (llamar con ``_OSR_LOCK``)."""
+        cache = _thread_transformations()
         key = (src, dst)
+        entry = cache.get(key)
+        if entry is None:
+            srs_src = self._srs(src, gis_order=True)
+            srs_dst = self._srs(dst, gis_order=True)
+            try:
+                ct = self._osr.CoordinateTransformation(srs_src, srs_dst)
+            except Exception as exc:
+                raise ValueError(
+                    f"No se pudo transformar de {src!r} a {dst!r}") from exc
+            # Se cachean también las referencias: la transformación nativa
+            # no las clona y quedarían sin dueño en Python.
+            entry = (ct, srs_src, srs_dst)
+            cache[key] = entry
+        return entry
+
+    def transform(self, x: float, y: float, src: str, dst: str) -> tuple[float, float]:
         with _OSR_LOCK:
-            cache = _thread_transformations()
-            entry = cache.get(key)
-            if entry is None:
-                srs_src = self._srs(src, gis_order=True)
-                srs_dst = self._srs(dst, gis_order=True)
-                try:
-                    ct = self._osr.CoordinateTransformation(srs_src, srs_dst)
-                except Exception as exc:
-                    raise ValueError(
-                        f"No se pudo transformar de {src!r} a {dst!r}") from exc
-                # Se cachean también las referencias: la transformación nativa
-                # no las clona y quedarían sin dueño en Python.
-                entry = (ct, srs_src, srs_dst)
-                cache[key] = entry
-            ct = entry[0]
+            ct = self._ct_for(src, dst)[0]
             try:
                 tx, ty = ct.TransformPoint(float(x), float(y))[:2]
             except Exception as exc:
                 raise ValueError(
                     f"No se pudo transformar el punto de {src!r} a {dst!r}") from exc
         return float(tx), float(ty)
+
+    def transform_points(self, src: str, dst: str, points
+                         ) -> list[tuple[float, float]]:
+        """Transforma un LOTE de puntos con ``TransformPoints`` (una llamada
+        C++ por lote), con la MISMA semántica gis_order (x=lon/easting,
+        y=lat/northing) que `transform`.
+
+        ``points``: secuencia de ``(x, y)``. Devuelve una lista NUEVA de
+        ``(x, y)`` en el mismo orden (no muta la entrada). Error de osr/PROJ
+        → ``ValueError`` accionable (mismo contrato que `transform`).
+        """
+        pts = [(float(x), float(y)) for x, y in points]
+        if not pts:
+            return []
+        with _OSR_LOCK:
+            ct = self._ct_for(src, dst)[0]
+            try:
+                transformed = ct.TransformPoints(pts)
+            except Exception as exc:
+                raise ValueError(
+                    f"No se pudo transformar el lote de puntos de {src!r} a "
+                    f"{dst!r}") from exc
+        if transformed is None:          # binds que mutan ``pts`` in-place
+            transformed = pts
+        return [(float(point[0]), float(point[1])) for point in transformed]
 
     def epsg_of(self, crs: str) -> int | None:
         from matsimkit.model import parse_epsg

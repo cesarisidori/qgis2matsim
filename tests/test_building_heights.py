@@ -453,6 +453,28 @@ def test_crs_wgs84_sin_reproyectar_nota_y_default(tmp_path):
     assert any("GH-W004" in n for n in rep.notes)
 
 
+def test_read_un_anillo_vectorizado_igual_a_polygon(tmp_path):
+    """El camino vectorizado (shapely 2) produce el MISMO Polygon (WKB) que
+    `Polygon(ring)`, incluso con un anillo degenerado de 3 puntos."""
+    from matsimkit.building_heights import _rings_to_geom
+
+    ring_ok = [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]]
+    ring_3pt = [[(1.0, 1.0), (2.0, 1.0), (1.0, 1.0)]]
+    ring_3pt_open = [[(5.0, 5.0), (7.0, 5.0), (7.0, 7.0)]]
+    shp = _tile(tmp_path, [ring_ok, ring_3pt, ring_3pt_open],
+                [{"height": "9.0"}, {"height": "8.0"}, {"height": "7.0"}])
+    recs = read_globfp_shapefile(shp)
+    assert len(recs) == 3
+    assert recs[0].polygon.wkb == _rings_to_geom(
+        [[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)]],
+        shapely).wkb
+    assert recs[1].polygon.wkb == _rings_to_geom(
+        [[(1.0, 1.0), (2.0, 1.0), (1.0, 1.0)]], shapely).wkb
+    assert recs[2].polygon.wkb == _rings_to_geom(
+        [[(5.0, 5.0), (7.0, 5.0), (7.0, 7.0), (5.0, 5.0)]],
+        shapely).wkb
+
+
 # --------------------------------------------------------------------------- #
 # Escala: 20 000 edificios × 5 000 registros < 3 s
 # --------------------------------------------------------------------------- #

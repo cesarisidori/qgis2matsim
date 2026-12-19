@@ -55,6 +55,7 @@ de forma perezosa en `aggregate_attractor_weights`.
 
 from __future__ import annotations
 
+import bisect
 import csv
 import io
 import math
@@ -503,6 +504,119 @@ def _choose(weighted: list[tuple[str, float]], rng: random.Random | None) -> str
     return weighted[-1][0]
 
 
+class GravityPlan:
+    """Pesos gravitatorios YA calculados para una clave
+    ``(origen, propósito, d0_m)`` (caché local de `assign_destinations`).
+
+    - ``zones``/``weights``: candidatos con peso > 0 (``zone_list`` ordenada,
+      filtro ``w > 0``) o, si no hay ninguno (``all_zero=True``), la lista
+      completa con pesos 0 — el fallback ``positive or weighted`` de
+      `_destination`/`_choose`.
+    - ``cumsum``: suma acumulada con aritmética float corriente (``acc += w``
+      en el orden del bucle de `_choose`; no usa la suma compensada de
+      ``sum()`` de Python ≥ 3.12).
+    - ``total``: ``sum(w for _, w in effective)``, la misma expresión que
+      `_choose` (de ahí sale ``rng.random() * total``).
+    - ``argmax``: zona para ``rng=None`` con la regla de `_choose`
+      ``min(weighted, key=lambda zc: (-zc[1], zc[0]))``.
+    - ``all_zero``: sin pesos positivos ⇒ lista completa con pesos 0,
+      ``total == 0`` y SIN consumo de rng.
+    """
+
+    __slots__ = ("zones", "weights", "cumsum", "total", "argmax", "all_zero")
+
+    def __init__(self, zones, weights, cumsum, total, argmax, all_zero):
+        self.zones = zones
+        self.weights = weights
+        self.cumsum = cumsum
+        self.total = total
+        self.argmax = argmax
+        self.all_zero = all_zero
+
+
+class GravityCache:
+    """Caché LOCAL de una llamada a `assign_destinations` (no API pública).
+
+    `_destination` la consulta por ``(origen, propósito, d0_m)``: así
+    `_gravity_zones` se calcula UNA vez por clave y no una vez por persona
+    (el run real tiene miles de personas por radio). Es local a la llamada
+    a propósito: `attractors`, `zone_points` y `zone_list` se leen una sola
+    vez por clave; mutar esas estructuras a mitad de `assign_destinations`
+    no está soportado (el pipeline construye insumos nuevos y no las muta).
+    """
+
+    __slots__ = ("_attractors", "_zone_points", "_zone_list", "_plans")
+
+    def __init__(self, *, attractors, zone_points, zone_list):
+        self._attractors = attractors
+        self._zone_points = zone_points
+        self._zone_list = zone_list
+        self._plans: dict[tuple[str, str, float], GravityPlan] = {}
+
+    def plan(self, origin: str, purpose: str, d0_m: float) -> GravityPlan:
+        key = (origin, purpose, d0_m)
+        plan = self._plans.get(key)
+        if plan is None:
+            plan = _build_gravity_plan(
+                origin, purpose, d0_m, attractors=self._attractors,
+                zone_points=self._zone_points, zone_list=self._zone_list)
+            self._plans[key] = plan
+        return plan
+
+
+def _build_gravity_plan(origin: str, purpose: str, d0_m: float, *,
+                        attractors, zone_points, zone_list) -> GravityPlan:
+    """`_gravity_zones` + metadatos de selección, una vez por clave."""
+    weighted = _gravity_zones(
+        origin, purpose, zones=zone_list, attractors=attractors,
+        zone_points=zone_points, d0_m=d0_m)
+    if not weighted:
+        return GravityPlan((), (), (), 0.0, None, True)
+    positive = [(z, w) for z, w in weighted if w > 0.0]
+    all_zero = not positive
+    effective = weighted if all_zero else positive
+    zones = tuple(z for z, _ in effective)
+    weights = tuple(w for _, w in effective)
+    cumsum = []
+    acc = 0.0
+    for weight in weights:          # aritmética float corriente, mismo orden
+        acc += weight
+        cumsum.append(acc)
+    total = sum(w for _, w in effective)
+    argmax = min(effective, key=lambda zc: (-zc[1], zc[0]))[0]
+    return GravityPlan(zones, weights, tuple(cumsum), total, argmax, all_zero)
+
+
+def _pick_gravity(plan: GravityPlan, rng: random.Random | None) -> str | None:
+    """Selección desde un `GravityPlan` con la MISMA regla que `_choose`.
+
+    - ``rng is None`` → ``plan.argmax`` (argmax cacheado, empate → id menor).
+    - ``rng`` y ``total > 0`` → UNA llamada ``rng.random() * total`` y
+      `bisect_left` sobre la ``cumsum`` cacheada: primer índice con
+      ``cumsum[i] >= p`` (si ``p`` supera la acumulada, la última zona, igual
+      que el fallback del bucle de `_choose`).
+    - ``all_zero``/``total <= 0`` → `argmax` SIN consumir rng (hoy `_choose`
+      devuelve la zona de id menor antes de sortear).
+
+    Equivalencia: el bucle de `_choose` resta pesos uno a uno
+    (``pick -= w; pick <= 0``) mientras que aquí se compara contra la suma
+    acumulada; ambos redondean en float, así que solo pueden diferir en un
+    ulp cuando ``p`` cae EXACTAMENTE en la frontera de una acumulada.
+    Probabilidad despreciable; la distribución y la secuencia de consumos de
+    rng (una llamada por persona con destino gravitatorio y total > 0) son
+    idénticas.
+    """
+    if not plan.zones:
+        return None
+    if rng is None or plan.all_zero or plan.total <= 0.0:
+        return plan.argmax
+    p = rng.random() * plan.total
+    idx = bisect.bisect_left(plan.cumsum, p)
+    if idx >= len(plan.zones):      # p > cumsum[-1] (redondeo de la suma)
+        return plan.zones[-1]
+    return plan.zones[idx]
+
+
 def _od_destination(od_row: Mapping[str, float], *,
                     zone_points: Mapping[str, tuple[float, float]],
                     rng: random.Random | None) -> str | None:
@@ -633,7 +747,15 @@ def assign_destinations(
       obligatorio (el destino necesita coordenada). Las zonas de placements
       y OD se validan aquí (error accionable con hasta 20 ids, §6.1).
     - `rng`: None → todo determinista (destino argmax, salidas en pico);
-      `random.Random(seed)` → reproducible con azar.
+      `random.Random(seed)` → reproducible con azar. La secuencia de
+      consumos de rng es la de siempre: 1 llamada de `_choose` por persona
+      con destino gravitatorio y total > 0, 0 si total <= 0, y después el
+      sorteo de `draw_end_times`.
+    - El camino gravitatorio cachea sus planes por
+      ``(origen, propósito, d0_m)`` DENTRO de esta llamada (`GravityCache`):
+      las elecciones y consumos de rng son idénticos a recalcular
+      `_gravity_zones` por persona; `attractors`/`zone_points` se leen una
+      vez por clave y no se soportan mutaciones a mitad de la llamada.
     - `typicals`: `{"work": "08:00:00", "education": "06:00:00"}` del config.
       Si es ``None`` se usan las constantes ``DEFAULT_TYPICALS`` del módulo
       (no silenciosamente "del config": quien llama sin `typicals` sabe que
@@ -696,6 +818,8 @@ def assign_destinations(
             f"placements sin personas (H4): {', '.join(missing_households[:20])}"
             f"{'…' if len(missing_households) > 20 else ''}")
 
+    gravity_cache = GravityCache(
+        attractors=attractors, zone_points=zone_points, zone_list=zone_list)
     out: list[PersonPlan] = []
     for hid in sorted(places):
         px, py, origin = places[hid]
@@ -706,7 +830,8 @@ def assign_destinations(
             out.append(_plan_for(
                 person, hid, px, py, origin,
                 purpose_set, od, attractors, zone_points, zone_list,
-                rng, d0, mode, typicals, walk_limit))
+                rng, d0, mode, typicals, walk_limit,
+                gravity_cache=gravity_cache))
     return out
 
 
@@ -714,7 +839,8 @@ def _plan_for(person: PersonDraft, hid: str, px: float, py: float,
               origin: str, purpose_set: list[str],
               od, attractors, zone_points, zone_list,
               rng, d0, mode, typicals,
-              walk_threshold_m: float) -> PersonPlan:
+              walk_threshold_m: float,
+              gravity_cache: GravityCache | None = None) -> PersonPlan:
     """Plan de UNA persona. La actividad destino y el modo de los dos legs
     dependen de la distancia hogar→destino (en unidades del CRS proyectado:
     CRS-001 exige metros; un CRS proyectado no métrico como pies distorsiona
@@ -735,7 +861,7 @@ def _plan_for(person: PersonDraft, hid: str, px: float, py: float,
             Act(type="home", x=px, y=py)])
 
     dest = _destination(origin, purpose, od, attractors, zone_points,
-                        zone_list, rng, d0)
+                        zone_list, rng, d0, gravity_cache=gravity_cache)
     if dest is None:
         raise ActivityAssignmentError(
             f"persona '{person.pid}' ({purpose}): ninguna zona destino "
@@ -771,14 +897,25 @@ def _purpose_of(person: PersonDraft, purpose_set: list[str]) -> str | None:
 
 
 def _destination(origin: str, purpose: str, od, attractors,
-                 zone_points, zone_list, rng, d0) -> str | None:
-    """Destino: fila OD de la zona si existe; si no, gravedad determinista."""
+                 zone_points, zone_list, rng, d0,
+                 gravity_cache: GravityCache | None = None) -> str | None:
+    """Destino: fila OD de la zona si existe; si no, gravedad determinista.
+
+    Con `gravity_cache` (lo pasa `assign_destinations`) los pesos
+    gravitatorios salen del caché local por ``(origen, propósito, d0_m)``;
+    sin él (camino de referencia/tests) se recalcula ``_gravity_zones`` y se
+    elige con ``_choose``. Ambos caminos dan el mismo destino y consumen rng
+    igual (ver `_pick_gravity`).
+    """
     od_row = od.get(purpose, {}).get(origin)
     if od_row:
         dest = _od_destination(od_row, zone_points=zone_points, rng=rng)
         if dest is not None:
             return dest
     d0_m = _d0_for(purpose, d0)
+    if gravity_cache is not None:
+        return _pick_gravity(
+            gravity_cache.plan(origin, purpose, d0_m), rng)
     weighted = _gravity_zones(
         origin, purpose, zones=zone_list, attractors=attractors,
         zone_points=zone_points, d0_m=d0_m)

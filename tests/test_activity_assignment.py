@@ -763,6 +763,178 @@ def test_aggregate_attractor_capacity_changes_gravity_destination_counts():
 
 # ---------------------------------------------------------------- escala
 
+def _gravity_reference_fixture():
+    """~200 zonas, 100 orígenes (2 hogares × 3 personas), atractores variados."""
+    n = 200
+    zone_points = {
+        f"Z{i:03d}": (
+            (i % 20) * 1234.5 + (i % 7) * 17.25,
+            (i // 20) * 987.6 + (i % 5) * 11.5,
+        )
+        for i in range(n)
+    }
+    attractors = {
+        f"Z{i:03d}": ((i * 37) % 211) * 0.73 if i % 4 != 0 else 0.0
+        for i in range(n)
+    }
+    places = []
+    households = {}
+    for o in range(0, n, 2):
+        zone = f"Z{o:03d}"
+        x, y = zone_points[zone]
+        for k in range(2):
+            hid = f"H{o:03d}_{k}"
+            places.append(HouseholdPlace(
+                household_id=hid, building_id=f"b-{hid}", zone_id=zone,
+                x=x + (k + 1) * 3.5, y=y - (k + 1) * 2.25))
+            households[hid] = [
+                PersonDraft(pid=f"{hid}_p0", age=40, employed=True),
+                PersonDraft(pid=f"{hid}_p1", age=20, is_student=True),
+                PersonDraft(pid=f"{hid}_p2", age=70),
+            ]
+    return zone_points, attractors, places, households
+
+
+def _reference_destination(origin, purpose, od, attractors, zone_points,
+                           zone_list, rng, d0):
+    """Camino VIEJO copiado en el test: _gravity_zones + bucle de _choose."""
+    from matsimkit import activity_assignment as aa
+    od_row = od.get(purpose, {}).get(origin)
+    if od_row:
+        od_weighted = [(z, w) for z, w in od_row.items() if w > 0]
+        if od_weighted:
+            if rng is None:
+                return min(od_weighted, key=lambda zc: (-zc[1], zc[0]))[0]
+            total = sum(w for _, w in od_weighted)
+            if total <= 0.0:
+                return min(z for z, _ in od_weighted)
+            pick = rng.random() * total
+            for zone, weight in od_weighted:
+                pick -= weight
+                if pick <= 0.0:
+                    return zone
+            return od_weighted[-1][0]
+    d0_m = aa._d0_for(purpose, d0)
+    weighted = aa._gravity_zones(
+        origin, purpose, zones=zone_list, attractors=attractors,
+        zone_points=zone_points, d0_m=d0_m)
+    if not weighted:
+        return None
+    positive = [(z, w) for z, w in weighted if w > 0]
+    effective = positive or weighted
+    if rng is None:
+        return min(effective, key=lambda zc: (-zc[1], zc[0]))[0]
+    total = sum(w for _, w in effective)
+    if total <= 0.0:
+        return min(z for z, _ in effective)
+    pick = rng.random() * total
+    for zone, weight in effective:
+        pick -= weight
+        if pick <= 0.0:
+            return zone
+    return effective[-1][0]
+
+
+def _assert_plans_match_reference(plans, places, households, *,
+                                  zone_points, attractors, od=None, rng=None,
+                                  d0=None, typicals=None):
+    from matsimkit import activity_assignment as aa
+    od = od or {}
+    zone_list = sorted(zone_points)
+    purpose_list = ["work", "education"]
+    by_pid = {p.pid: p for p in plans}
+    assert len(by_pid) == len(plans) == sum(
+        len(v) for v in households.values())
+    places_by_hid = {p.household_id: p for p in places}
+    for hid in sorted(places_by_hid):
+        place = places_by_hid[hid]
+        for person in households[hid]:
+            plan = by_pid[person.pid]
+            purpose = aa._purpose_of(person, purpose_list)
+            acts = [a for a in plan.plan if isinstance(a, Act)]
+            if purpose is None:
+                assert [a.type for a in acts] == ["home"]
+                continue
+            dest = _reference_destination(
+                place.zone_id, purpose, od, attractors, zone_points,
+                zone_list, rng, d0)
+            assert dest is not None
+            target = acts[1]
+            assert target.type == purpose
+            assert (target.x, target.y) == zone_points[dest]
+            end_activity, dep_home = aa.draw_end_times(
+                purpose, typicals, rng)
+            legs = [a for a in plan.plan if isinstance(a, Leg)]
+            assert acts[0].end_time == dep_home
+            assert legs[0].dep_time == dep_home
+            assert target.end_time == end_activity
+            assert legs[1].dep_time == end_activity
+
+
+@pytest.mark.parametrize("variant", ["weighted", "zero", "none"])
+def test_gravity_cache_matches_reference_without_rng(variant):
+    zone_points, base_attractors, places, households = \
+        _gravity_reference_fixture()
+    attractors = {
+        "weighted": base_attractors,
+        "zero": {z: 0.0 for z in zone_points},
+        "none": None,
+    }[variant]
+    plans = assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors)
+    _assert_plans_match_reference(
+        plans, places, households, zone_points=zone_points,
+        attractors=attractors, rng=None)
+
+
+@pytest.mark.parametrize("variant", ["weighted", "zero", "none"])
+@pytest.mark.parametrize("seed", [0, 7, 12345])
+def test_gravity_cache_matches_reference_with_rng(variant, seed):
+    zone_points, base_attractors, places, households = \
+        _gravity_reference_fixture()
+    attractors = {
+        "weighted": base_attractors,
+        "zero": {z: 0.0 for z in zone_points},
+        "none": None,
+    }[variant]
+    rng = random.Random(seed)
+    plans = assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors,
+        rng=rng)
+    ref_rng = random.Random(seed)
+    _assert_plans_match_reference(
+        plans, places, households, zone_points=zone_points,
+        attractors=attractors, rng=ref_rng)
+    # mismos destinos, horarios y SECUENCIA EXACTA de consumos de rng
+    assert rng.getstate() == ref_rng.getstate()
+
+
+def test_gravity_zones_called_once_per_key_not_per_person(monkeypatch):
+    from matsimkit import activity_assignment as aa
+    zone_points, attractors, places, households = \
+        _gravity_reference_fixture()
+    original = aa._gravity_zones
+    calls = []
+
+    def counting(origin, purpose, **kwargs):
+        calls.append((origin, purpose, kwargs["d0_m"]))
+        return original(origin, purpose, **kwargs)
+
+    monkeypatch.setattr(aa, "_gravity_zones", counting)
+    plans = assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors,
+        rng=random.Random(3))
+    expected_keys = {
+        (place.zone_id, purpose, aa._d0_for(purpose, None))
+        for place in places for purpose in ("work", "education")
+    }
+    assert len(plans) == 600
+    assert len(calls) == len(set(calls)) == len(expected_keys) == 200
+    # 400 personas con destino gravitatorio: una llamada por clave, no por
+    # persona
+    assert len(calls) < 400
+
+
 def test_scale_10k_households_x2_under_5s():
     zones = {f"R{i:04d}": (i * 50.0, i * 30.0) for i in range(100)}
     places = [HouseholdPlace(household_id=f"h{i}", building_id=f"b{i}",

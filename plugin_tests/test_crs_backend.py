@@ -78,6 +78,66 @@ def test_transform_reutiliza_la_transformacion_del_hilo(backend):
         assert lat == pytest.approx(ROSARIO_WGS84[1], abs=TOLERANCE)
 
 
+def test_transform_points_igual_a_transform_por_punto(backend):
+    points = [
+        ROSARIO_UTM,
+        (715000.5, 6357000.25),
+        (716123.125, 6358123.875),
+    ]
+    bulk = backend.transform_points("EPSG:32720", "EPSG:4326", points)
+    expected = [backend.transform(x, y, "EPSG:32720", "EPSG:4326")
+                for x, y in points]
+    assert bulk == expected
+    assert points[0] == ROSARIO_UTM      # no muta la entrada
+    assert backend.transform_points("EPSG:32720", "EPSG:4326", []) == []
+
+
+def test_reproject_globfp_bulk_osr_igual_a_por_vertice(backend):
+    """Con osr real: reproject_globfp_records (bulk) da WKB idéntico al
+    camino viejo por vértice."""
+    shapely = pytest.importorskip("shapely")
+    from matsimkit.crs import set_backend
+
+    from qgis2matsim import population_logic as pl
+
+    lon0, lat0 = -60.71, -32.91
+    square = [(lon0, lat0), (lon0, lat0 + 0.002),
+              (lon0 + 0.002, lat0 + 0.002), (lon0 + 0.002, lat0)]
+    hole = [(lon0 + 0.0005, lat0 + 0.0005), (lon0 + 0.0005, lat0 + 0.001),
+            (lon0 + 0.001, lat0 + 0.001), (lon0 + 0.001, lat0 + 0.0005)]
+    other = [(lon0 + 0.01, lat0), (lon0 + 0.01, lat0 + 0.002),
+             (lon0 + 0.012, lat0 + 0.002), (lon0 + 0.012, lat0)]
+    poly_hole = shapely.Polygon(square, [hole])
+    multi = shapely.MultiPolygon([poly_hole, shapely.Polygon(other)])
+    records = [
+        pl.GlobfpRecord("poly", shapely.Polygon(square), 9.0),
+        pl.GlobfpRecord("multi", multi, 12.0),
+    ]
+    src, dst = "EPSG:4326", "EPSG:32720"
+    legacy = []
+    for rec in records:
+        poly = rec.polygon
+        if poly.geom_type == "Polygon":
+            new = shapely.Polygon(
+                pl._xform_ring(poly.exterior, backend, src, dst),
+                [pl._xform_ring(r, backend, src, dst)
+                 for r in poly.interiors])
+        else:
+            parts = [shapely.Polygon(
+                pl._xform_ring(sub.exterior, backend, src, dst),
+                [pl._xform_ring(r, backend, src, dst)
+                 for r in sub.interiors]) for sub in poly.geoms]
+            new = parts[0] if len(parts) == 1 else shapely.MultiPolygon(parts)
+        legacy.append(new)
+    set_backend(backend)
+    try:
+        out = pl.reproject_globfp_records(records, src, dst)
+    finally:
+        set_backend(None)
+    assert [r.polygon.wkb for r in out] == [g.wkb for g in legacy]
+    assert [r.polygon.wkt for r in out] == [g.wkt for g in legacy]
+
+
 def test_crs_invalido_es_un_error_claro(backend):
     with pytest.raises(ValueError):
         backend.to_wkt("ESPG:32720")

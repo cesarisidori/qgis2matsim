@@ -1371,6 +1371,48 @@ def _xform_ring(ring, backend, src, dst):
     return coords
 
 
+def _xform_rings_bulk(rings, backend, src, dst, bulk):
+    """Anillos reproyectados con UN lote de ``backend.transform_points``.
+
+    `rings` = anillos (``exterior``/``interiors``) en el orden de construcción
+    del registro; `bulk` = callable ``(src, dst, puntos)`` o ``None`` (camino
+    por vértice de `_xform_ring`). El lote incluye exactamente los mismos
+    vértices (en el mismo orden, incluido el cierre repetido) y se trocea por
+    anillo, así los WKT resultantes son idénticos a los del camino lento.
+    """
+    if not rings:
+        return []
+    if bulk is None:
+        return [_xform_ring(ring, backend, src, dst) for ring in rings]
+    flat: list[tuple[float, float]] = []
+    spans: list[tuple[int, int]] = []
+    for ring in rings:
+        start = len(flat)
+        flat.extend((float(x), float(y)) for x, y in ring.coords)
+        spans.append((start, len(flat)))
+    transformed = bulk(src, dst, flat)
+    if transformed is None:          # backend que muta ``flat`` in-place
+        transformed = flat
+    transformed = list(transformed)
+    out = []
+    for start, end in spans:
+        coords = []
+        for (x, y), point in zip(flat[start:end], transformed[start:end]):
+            tx, ty = float(point[0]), float(point[1])
+            if not (math.isfinite(tx) and math.isfinite(ty)):
+                raise PopulationError(
+                    f"3D-GloBFP: la reproyección de {src} a {dst} produjo una "
+                    f"coordenada no finita en ({x!r}, {y!r}): el vértice queda "
+                    "fuera del área válida del CRS destino. Revisá el CRS del "
+                    "escenario o la extensión del tile.")
+            coords.append((tx, ty))
+        # el anillo cerrado se mantiene cerrado
+        if coords and coords[0] != coords[-1]:
+            coords.append(coords[0])
+        out.append(coords)
+    return out
+
+
 def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     """`GlobfpRecord`s NUEVOS con `polygon` llevada de src_crs a dst_crs.
 
@@ -1383,6 +1425,13 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
 
     La transformación de POLÍGONOS es por vértice (los bordes se asumen
     rectos en ambos CRS; ver `_xform_ring`): aceptable para alturas LoD1.
+
+    Bulk: si el backend activo expone ``transform_points(src, dst, points)``
+    (``OsrCrsBackend`` lo hace con ``CoordinateTransformation.TransformPoints``),
+    TODOS los vértices del registro —anillos de todas sus partes, en orden—
+    se transforman en UN lote; si no lo expone se cae al camino por vértice
+    de `_xform_ring`. En ambos casos las geometrías de salida tienen el mismo
+    orden y los mismos valores float.
     """
     src = str(src_crs or "").strip()
     dst = str(dst_crs or "").strip()
@@ -1392,6 +1441,9 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
     out: list[GlobfpRecord] = []
     try:
         backend = require_backend()
+        bulk = getattr(backend, "transform_points", None)
+        if not callable(bulk):
+            bulk = None
         for rec in records:
             poly = rec.polygon
             if poly is None or poly.is_empty:
@@ -1399,24 +1451,34 @@ def reproject_globfp_records(records, src_crs, dst_crs) -> list[GlobfpRecord]:
                 continue
             gt = poly.geom_type
             if gt == "Polygon":
-                new = sp.Polygon(
-                    _xform_ring(poly.exterior, backend, src, dst),
-                    [_xform_ring(r, backend, src, dst)
-                     for r in poly.interiors])
+                subs = [poly]
+                single = True
             elif gt in ("MultiPolygon", "GeometryCollection"):
-                parts = []
-                for sub in poly.geoms:
-                    if sub.geom_type == "Polygon":
-                        parts.append(sp.Polygon(
-                            _xform_ring(sub.exterior, backend, src, dst),
-                            [_xform_ring(r, backend, src, dst)
-                             for r in sub.interiors]))
-                new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
+                subs = [sub for sub in poly.geoms
+                        if sub.geom_type == "Polygon"]
+                single = False
             else:
                 raise PopulationError(
                     f"3D-GloBFP: registro {rec.bid!r} con geometría "
                     f"'{gt}' no reproyectable: el lector solo produce "
                     "polígonos de tile.")
+            rings = []
+            for sub in subs:
+                rings.append(sub.exterior)
+                rings.extend(sub.interiors)
+            xformed = _xform_rings_bulk(rings, backend, src, dst, bulk)
+            parts = []
+            pos = 0
+            for sub in subs:
+                exterior = xformed[pos]
+                pos += 1
+                interiors = xformed[pos:pos + len(sub.interiors)]
+                pos += len(sub.interiors)
+                parts.append(sp.Polygon(exterior, interiors))
+            if single:
+                new = parts[0]
+            else:
+                new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
             out.append(GlobfpRecord(rec.bid, new, rec.height_m))
     except PopulationError:
         raise

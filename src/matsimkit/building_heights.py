@@ -425,6 +425,53 @@ def _read_shp_records(shp_path: str, notes: list[str] | None
 # Lectura combinada SHP + DBF
 # --------------------------------------------------------------------------- #
 
+def _single_ring_geometries(geometries, n: int, sp):
+    """shapely 2: construye en BLOQUE los ``Polygon`` de registros de 1 anillo.
+
+    Devuelve una lista de largo ``n`` (``None`` para registros multi-anillo o
+    sin geometría), o ``None`` si shapely < 2 o la construcción en bloque
+    falla — el llamador usa entonces `_rings_to_geom` por registro, con el
+    MISMO comportamiento y errores que antes.
+
+    Solo se vectoriza el caso de UN anillo: `_rings_to_geom` devuelve ahí
+    ``Polygon(rings[0])`` sin análisis de paridad, y
+    ``shapely.polygons(shapely.linearrings(...))`` con los mismos float64
+    produce el MISMO Polygon (WKB idéntico), incluidos anillos degenerados o
+    de 3 puntos; los anillos múltiples (huecos/paridad) y GeometryCollection
+    siguen por `_rings_to_geom`.
+    """
+    linearrings = getattr(sp, "linearrings", None)
+    polygons = getattr(sp, "polygons", None)
+    if linearrings is None or polygons is None:     # shapely < 2
+        return None
+    positions: list[int] = []
+    lengths: list[int] = []
+    flat: list[tuple[float, float]] = []
+    for i in range(n):
+        rings, _stype = geometries[i]
+        if rings is None or len(rings) != 1:
+            continue
+        positions.append(i)
+        ring = rings[0]
+        lengths.append(len(ring))
+        flat.extend(ring)
+    if not positions:
+        return [None] * n
+    try:
+        import numpy as np      # import perezoso (shapely 2 ya lo requiere)
+        coords = np.asarray(flat, dtype=float)
+        indices = np.repeat(
+            np.arange(len(positions), dtype=np.int32), lengths)
+        shell_rings = linearrings(coords, indices=indices)
+        polys = polygons(shell_rings)
+    except Exception:  # noqa: BLE001 - shapely 2 ausente o anillo corrupto
+        return None
+    out = [None] * n
+    for i, poly in zip(positions, polys):
+        out[i] = poly
+    return out
+
+
 def read_globfp_shapefile(
     shp_path: str,
     *,
@@ -499,6 +546,7 @@ def read_globfp_shapefile(
               f"{len(geometries)} geometrías y el .dbf {len(rows)} "
               "registros: se emparejan por posición hasta el min.")
     n = min(len(geometries), len(rows))
+    single_geoms = _single_ring_geometries(geometries, n, sp)
 
     records: list[GlobfpRecord] = []
     for i in range(n):
@@ -528,13 +576,15 @@ def read_globfp_shapefile(
                   f"altura {raw_h!r} inválida (vacía, no finita o <= 0): "
                   "se omite.")
             continue
-        try:
-            geom = _rings_to_geom(rings, sp)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(
-                f"read_globfp_shapefile: registro {i + 1} de "
-                f"'{os.path.basename(shp_path)}': geometría corrupta "
-                f"({exc}); volvé a descargar el tile.") from exc
+        geom = single_geoms[i] if single_geoms is not None else None
+        if geom is None:
+            try:
+                geom = _rings_to_geom(rings, sp)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    f"read_globfp_shapefile: registro {i + 1} de "
+                    f"'{os.path.basename(shp_path)}': geometría corrupta "
+                    f"({exc}); volvé a descargar el tile.") from exc
         if geom is None or geom.is_empty:
             _note(notes, _W002,
                   f"registro {i + 1} de '{os.path.basename(shp_path)}': sin "

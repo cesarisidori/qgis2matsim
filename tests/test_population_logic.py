@@ -1073,6 +1073,170 @@ def test_reproject_globfp_records_multipolygon_with_holes():
     assert GLOBFP_Y0 - 100000 < y0 < GLOBFP_Y0 + 100000
 
 
+def _reproject_fixture():
+    """Registros sintéticos: Polygon, huecos, multiparte, GeometryCollection,
+    vacío y None."""
+    import shapely
+    square = [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]
+    hole = [(0.2, 0.2), (0.2, 0.8), (0.8, 0.8), (0.8, 0.2)]
+    second = [(2.0, 0.0), (2.0, 1.0), (3.0, 1.0), (3.0, 0.0)]
+    poly_hole = shapely.Polygon(square, [hole])
+    multi = shapely.MultiPolygon([poly_hole, shapely.Polygon(second)])
+    coll = shapely.GeometryCollection([
+        shapely.Polygon(square),
+        shapely.LineString([(0.0, 0.0), (1.0, 1.0)])])
+    return [
+        pl.GlobfpRecord("poly", shapely.Polygon(square), 9.5),
+        pl.GlobfpRecord("hole", poly_hole, 12.0),
+        pl.GlobfpRecord("multi", multi, 15.0),
+        pl.GlobfpRecord("coll", coll, 7.0),
+        pl.GlobfpRecord("empty", shapely.Polygon(), 3.0),
+        pl.GlobfpRecord("none", None, 4.0),
+    ]
+
+
+def _reference_reproject_legacy(records, backend, src, dst):
+    """Camino VIEJO copiado: `_xform_ring` por vértice, sin bulk."""
+    import shapely
+    out = []
+    for rec in records:
+        poly = rec.polygon
+        if poly is None or poly.is_empty:
+            out.append(rec)
+            continue
+        gt = poly.geom_type
+        if gt == "Polygon":
+            new = shapely.Polygon(
+                pl._xform_ring(poly.exterior, backend, src, dst),
+                [pl._xform_ring(r, backend, src, dst)
+                 for r in poly.interiors])
+        elif gt in ("MultiPolygon", "GeometryCollection"):
+            parts = []
+            for sub in poly.geoms:
+                if sub.geom_type == "Polygon":
+                    parts.append(shapely.Polygon(
+                        pl._xform_ring(sub.exterior, backend, src, dst),
+                        [pl._xform_ring(r, backend, src, dst)
+                         for r in sub.interiors]))
+            new = parts[0] if len(parts) == 1 else shapely.MultiPolygon(parts)
+        else:
+            raise pl.PopulationError(
+                f"3D-GloBFP: registro {rec.bid!r} con geometría '{gt}' no "
+                "reproyectable")
+        out.append(pl.GlobfpRecord(rec.bid, new, rec.height_m))
+    return out
+
+
+class _BulkStubBackend:
+    """Backend con transform_points (bulk); transform queda para contar."""
+
+    def __init__(self, inner, *, nan_index=None):
+        self._inner = inner
+        self.name = "bulk-stub"
+        self.nan_index = nan_index
+        self.bulk_calls = []
+        self.point_calls = 0
+
+    def transform(self, x, y, src, dst):
+        self.point_calls += 1
+        return self._inner.transform(x, y, src, dst)
+
+    def transform_points(self, src, dst, points):
+        self.bulk_calls.append(len(points))
+        out = []
+        for i, (x, y) in enumerate(points):
+            if i == self.nan_index:
+                out.append((float("nan"), float("nan")))
+            else:
+                out.append(self._inner.transform(x, y, src, dst))
+        return out
+
+    def epsg_of(self, crs):
+        return self._inner.epsg_of(crs)
+
+    def to_wkt(self, crs):
+        return self._inner.to_wkt(crs)
+
+
+def test_reproject_bulk_matches_legacy_wkt_bitwise():
+    pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+    from matsimkit import crs as mk_crs
+    inner = mk_crs.require_backend()
+    records = _reproject_fixture()
+    expected = _reference_reproject_legacy(
+        records, inner, "EPSG:4326", CRS)
+    bulk = _BulkStubBackend(inner)
+    mk_crs.set_backend(bulk)
+    try:
+        got = pl.reproject_globfp_records(records, "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)
+    assert [r.bid for r in got] == [r.bid for r in expected]
+    for g, e in zip(got, expected):
+        assert g.height_m == e.height_m
+        if e.polygon is None:
+            assert g.polygon is None
+            continue
+        assert g.polygon.geom_type == e.polygon.geom_type
+        assert g.polygon.wkt == e.polygon.wkt
+        assert g.polygon.wkb == e.polygon.wkb
+    # un lote por registro con geometría no vacía (poly/hole/multi/coll)
+    assert len(bulk.bulk_calls) == 4
+    assert bulk.point_calls == 0
+
+
+def test_reproject_without_bulk_falls_back_to_vertex_path():
+    pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+    from matsimkit import crs as mk_crs
+    inner = mk_crs.require_backend()
+    records = _reproject_fixture()
+    expected = _reference_reproject_legacy(
+        records, inner, "EPSG:4326", CRS)
+    calls = []
+
+    class _NoBulkBackend:
+        name = "no-bulk-stub"
+
+        def transform(self, x, y, src, dst):
+            calls.append((x, y))
+            return inner.transform(x, y, src, dst)
+
+        def epsg_of(self, crs):
+            return inner.epsg_of(crs)
+
+        def to_wkt(self, crs):
+            return inner.to_wkt(crs)
+
+    mk_crs.set_backend(_NoBulkBackend())
+    try:
+        got = pl.reproject_globfp_records(records, "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)
+    assert calls                       # pasó por el camino por vértice
+    assert [r.polygon.wkb if r.polygon is not None else None for r in got] \
+        == [r.polygon.wkb if r.polygon is not None else None
+            for r in expected]
+    assert [r.bid for r in got] == [r.bid for r in expected]
+
+
+def test_reproject_bulk_non_finite_vertex_raises_actionable():
+    pytest.importorskip("pyproj", reason="reproyección del tile 3D-GloBFP")
+    import shapely
+    from matsimkit import crs as mk_crs
+    inner = mk_crs.require_backend()
+    poly = shapely.Polygon(
+        [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)])
+    record = pl.GlobfpRecord("bad", poly, 9.0)
+    bulk = _BulkStubBackend(inner, nan_index=2)
+    mk_crs.set_backend(bulk)
+    try:
+        with pytest.raises(pl.PopulationError, match="no finita"):
+            pl.reproject_globfp_records([record], "EPSG:4326", CRS)
+    finally:
+        mk_crs.set_backend(None)
+    assert len(bulk.bulk_calls) == 1
+
+
 def test_reproject_globfp_records_nan_coordinates_raise():
     """Guard de vértices no finitos: backend que devuelve NaN → error
     accionable (el backend es inyectable: se stubbea, sin pyproj)."""
