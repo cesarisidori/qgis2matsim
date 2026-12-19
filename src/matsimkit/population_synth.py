@@ -457,11 +457,15 @@ def _rake(
     # respaldo de mejor esfuerzo: pases secuenciales clásicos de IPF.
     # Cada paso valida denominador/ratio y revierte la celda si alguna
     # multiplicación deja un peso no finito (p. ej. inf * 0 = nan).
+    # La incidencia hogar→celdas no cambia entre pases: se precalcula UNA
+    # vez fuera del bucle (misma lista de afectados, salida idéntica).
+    affected_by_cell = [
+        [i for i, own in enumerate(incidence) if cell in own]
+        for cell, _t in active
+    ]
     for _ in range(max_iter):
         max_rel_err = 0.0
-        for cell, t in active:
-            affected = [
-                i for i, own in enumerate(incidence) if cell in own]
+        for (cell, t), affected in zip(active, affected_by_cell):
             denom = sum(weights[i] for i in affected)
             if not math.isfinite(denom) or denom <= 0.0:
                 max_rel_err = float("inf")

@@ -21,8 +21,10 @@ Dos acciones en el submenú «Datos» (patrón `eqasim_actions.py`):
    tile previo). La cancelación del worker termina en `_cancelled()` (nunca
    en un error crítico del log) y borra el ZIP parcial. Devuelve la ruta del
    SHP para usarlo como fuente de alturas.
-   El JOIN de alturas queda diferido (H2b, decisión D-2): la selección del
-   campo de altura del tile ya funciona hoy vía height/floors field.
+   H2b está cableado en `population_logic.run_pipeline`: el tile descargado
+   se lee con `read_globfp_shapefile`, se reproyecta al CRS del escenario y
+   `apply_heights` se aplica ANTES de la aptitud (la acción de descarga solo
+   obtiene y resuelve el .shp del tile).
 
 Los dos diálogos exponen `shutdown()`: cancela la tarea en vuelo, DETACHA
 sus callbacks y libera la referencia, de modo que `unload()` pueda
@@ -678,9 +680,10 @@ class PopulationDialog(QDialog):
         self.attractorsCombo = _layer_combo()
         self.attractorsCombo.setToolTip(
             "Capa opcional de atractores (puntos o polígonos con categoría "
-            "y/o capacidad) que pondera los destinos H3 por zona. NO "
-            "reemplaza a la capa de POIs: los POIs excluyen edificios no "
-            "aptos en la aptitud; los atractores ponderan destinos.")
+            "y/o capacidad) que pondera los destinos por actividades "
+            "(Hito H3; no confundir con Uber H3) por zona. NO reemplaza a "
+            "la capa de POIs: los POIs excluyen edificios no aptos en la "
+            "aptitud; los atractores ponderan destinos.")
         form.addRow("Capa de atractores (opcional)", self.attractorsCombo)
         self.attractorCategoryField = _field_combo(optional=True)
         self.attractorCategoryField.setToolTip(

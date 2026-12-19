@@ -34,8 +34,11 @@ corre en `population_logic.py` antes de llamarlo; transformaciones reales via
 Pendiente documentado:
 - `load_radios_gpkg` / `load_buildings_gpkg` se difieren (diseño §5.1): los
   insumos GPKG se materializan a estas estructuras en el plugin.
-- `HouseholdPlace.person_ids`: exige el CSV canónico (H4,
-  `population_synth.py`); hoy el hogar se ubica sin miembros.
+
+H4 (`population_synth.py`, IPU + CSV canónico) ya está implementado: la
+relación hogar→personas vive en ``households`` de `assign_destinations`
+(cargada con `load_households_csv`); `HouseholdPlace` no carga `person_ids`
+porque cada hogar se ubica una sola vez y sus personas se expanden en H3.
 """
 from __future__ import annotations
 
@@ -43,6 +46,7 @@ import bisect
 import json
 import math
 import random
+import weakref
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
@@ -276,18 +280,48 @@ def floors_of(b: Building) -> int:
     return max(1, round(h / 3.0))
 
 
+#: Caché por edificio de ``(área, apto)``. Building es frozen y su polígono
+#: shapely inmutable, así que el valor no puede quedar obsoleto; la clave
+#: débil evita retener edificios (se libera con el Building). Si el objeto
+#: no es hashable/weakref-able, se calcula directo sin cachear.
+_BUILDING_METRICS: "weakref.WeakKeyDictionary[Building, tuple[float | None, bool]]" = (
+    weakref.WeakKeyDictionary())
+
+
+def _building_metrics(b: Building, sp) -> tuple[float | None, bool]:
+    """``(área_m2, apto)`` de un edificio, cacheado de forma segura por
+    edificio: compartido por `classify_buildings`, `_zone_split` y los pesos
+    de `_zone_items_with_weights` (una sola llamada a ``sp.area`` por
+    edificio)."""
+    try:
+        cached = _BUILDING_METRICS.get(b)
+    except TypeError:  # objeto no hashable/weakref-able: sin cache
+        cached = None
+    if cached is not None:
+        return cached
+    poly = b.polygon
+    if poly is None or poly.is_empty:
+        result: tuple[float | None, bool] = (None, False)
+    else:
+        area = float(sp.area(poly))
+        if area < MIN_APT_AREA_M2:
+            apt = False
+        elif area <= MAX_APT_AREA_M2:
+            apt = True
+        else:
+            apt = floors_of(b) >= 3
+        result = (area, apt)
+    try:
+        _BUILDING_METRICS[b] = result
+    except TypeError:
+        pass
+    return result
+
+
 def _apt(b: Building, sp) -> bool:
     """Regla de aptitud sin POIs (§5.2): 12 ≤ área ≤ 500 m²; > 500 solo si
     floors >= 3. Geometría nula/vacía ⇒ no apto."""
-    poly = b.polygon
-    if poly is None or poly.is_empty:
-        return False
-    area = float(sp.area(poly))
-    if area < MIN_APT_AREA_M2:
-        return False
-    if area <= MAX_APT_AREA_M2:
-        return True
-    return floors_of(b) >= 3
+    return _building_metrics(b, sp)[1]
 
 
 def _resolve_poi_rules(poi_rules: Mapping[str, str] | None) -> dict[str, str]:
@@ -410,6 +444,7 @@ class _Item:
     y: float
     source: str            # Building.source o "pseudo"
     floors: int            # pisos fijados al crear el item (pseudo ⇒ 1)
+    area: float            # área_m2 cacheada al crear el item
 
 
 @dataclass
@@ -437,7 +472,13 @@ def _zone_split(radios: Sequence[Radio], buildings: Sequence[Building],
     radio_polys = [r.polygon for r in radios]
     tree = sp.strtree.STRtree(radio_polys)
 
-    apt_idx = [i for i, b in enumerate(buildings) if _apt(b, sp)]
+    apt_idx: list[int] = []
+    building_areas: dict[int, float] = {}
+    for i, b in enumerate(buildings):
+        area, is_apt = _building_metrics(b, sp)
+        if is_apt:
+            apt_idx.append(i)
+            building_areas[i] = float(area)
     hit: dict[int, int] = {}
     if apt_idx:
         rep = sp.point_on_surface([buildings[i].polygon for i in apt_idx])
@@ -459,7 +500,7 @@ def _zone_split(radios: Sequence[Radio], buildings: Sequence[Building],
         pt = rep[pos]
         zone_items[radios[t].zone_id].append(
             _Item(b.bid, b.polygon, float(pt.x), float(pt.y), b.source,
-                  floors_of(b)))
+                  floors_of(b), building_areas[bi]))
 
     buildings_discarded = len(apt_idx) - len(hit)
     buildings_not_apt = len(buildings) - len(apt_idx)
@@ -488,7 +529,7 @@ def _zone_split(radios: Sequence[Radio], buildings: Sequence[Building],
                 "el punto representativo (toda la población en un punto).")
             zone_items[r.zone_id].append(
                 _Item(f"{r.zone_id}#pseudo", poly, float(pt.x), float(pt.y),
-                      "pseudo", 1))
+                      "pseudo", 1, float(sp.area(poly))))
 
     height_sources = Counter(it.source
                              for items in zone_items.values() for it in items)
@@ -523,11 +564,12 @@ def _borrow(zone_id: str, poly, radios: Sequence[Radio], radio_polys,
     return None
 
 
-def _zone_items_with_weights(core: _Core, zone_id: str, sp):
-    """Items de la zona ordenados por bid con peso área×pisos (los pisos
-    quedaron fijados al crear cada _Item, desde el Building original)."""
+def _zone_items_with_weights(core: _Core, zone_id: str):
+    """Items de la zona ordenados por bid con peso área×pisos (los pisos y
+    el área quedaron fijados al crear cada _Item, desde el Building original;
+    no se recalcula ``sp.area``)."""
     items = sorted(core.zone_items.get(zone_id, ()), key=lambda it: it.bid)
-    weights = [float(sp.area(it.poly)) * it.floors for it in items]
+    weights = [it.area * it.floors for it in items]
     return items, weights
 
 
@@ -564,7 +606,7 @@ def allocate_population(
     for r in radios:
         if r.population <= 0:
             continue
-        items, weights = _zone_items_with_weights(core, r.zone_id, sp)
+        items, weights = _zone_items_with_weights(core, r.zone_id)
         counts = _largest_remainder(r.population, weights,
                                     [it.bid for it in items], rng)
         for it, count, w in zip(items, counts, weights):
@@ -670,7 +712,7 @@ def distribute_variables(
         wanted = [v for v in names if v in r.variables]
         if not wanted:
             continue
-        items, weights = _zone_items_with_weights(core, r.zone_id, sp)
+        items, weights = _zone_items_with_weights(core, r.zone_id)
         if not items:
             raise ValueError(
                 f"distribute_variables: la zona {r.zone_id!r} tiene variables "

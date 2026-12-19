@@ -22,7 +22,8 @@ from matsimkit.activity_assignment import (SCHOOL_AGE_MIN, DEFAULT_D0,
                                            aggregate_attractor_weights,
                                            aggregate_attractor_weights_with_report,
                                            assign_destinations,
-                                           draw_end_times, load_households_csv,
+                                           draw_end_times, iter_assign_destinations,
+                                           load_households_csv,
                                            load_od_matrix)
 from matsimkit.building_localization import HouseholdPlace
 from matsimkit.io.readers import population_rows_stream
@@ -1031,6 +1032,139 @@ def test_load_households_csv_case_insensitive_boolean_columns(tmp_path):
     assert not p2.employed and p2.is_student
     assert p1.draft_attributes["Employed"] == "YES"
     assert p2.draft_attributes["IS_STUDENT"] == "TRUE"
+
+
+def _attractor_equivalence_fixture():
+    import shapely
+
+    def sq(x0, y0, x1, y1):
+        return shapely.from_wkt(
+            f"POLYGON(({x0} {y0}, {x1} {y0}, {x1} {y1}, "
+            f"{x0} {y1}, {x0} {y0}))")
+
+    zones = {
+        "Z2": sq(1000, 0, 2000, 1000),
+        "Z1": sq(0, 0, 1000, 1000),
+        "Z3": sq(0, 1000, 1000, 2000),
+        "Z4": sq(2000, 0, 3000, 1000),
+    }
+    features = [
+        # punto en el borde compartido Z1/Z2: empate → zone_id menor (Z1)
+        {"category": "hospital", "capacity": 10.0, "wkt": "POINT (1000 500)"},
+        # punto interior Z2
+        {"category": "empleo", "wkt": "POINT (1500 500)"},
+        # polígono que cruza Z1/Z2 con mayor área en Z2
+        {"category": "comercio", "capacity": 7.0,
+         "wkt": _square_wkt(900, 100, 1500, 300)},
+        # polígono tangente al borde x=3000 de Z4 → fuera (área 0)
+        {"category": "hospital", "capacity": 5.0,
+         "wkt": _square_wkt(3000, 100, 3100, 200)},
+        # polígono con area_m2 y categoría acentuada en Z3
+        {"category": "EDUCACIÓN", "area_m2": 40.0,
+         "wkt": _square_wkt(100, 1100, 200, 1200)},
+        # fuera de todas las zonas
+        {"category": "hospital", "capacity": 99.0,
+         "wkt": "POINT (9000 9000)"},
+        # WKT inválido
+        {"category": "hospital", "capacity": 1.0, "wkt": "NO_ES_WKT"},
+    ]
+    return zones, features
+
+
+def test_attractor_strtree_equals_linear_scan_exact(monkeypatch):
+    from matsimkit import activity_assignment as aa
+
+    zones, features = _attractor_equivalence_fixture()
+    tree_out = aggregate_attractor_weights_with_report(features, zones)
+    # Forzar el camino lineal (escaneo O(N×M) original) y comparar exacto.
+    monkeypatch.setattr(aa, "_build_attractor_zone_index", lambda z, sp: None)
+    linear_out = aggregate_attractor_weights_with_report(features, zones)
+    assert tree_out == linear_out
+    weights, notes, stats = tree_out
+    assert weights == {"Z1": 10.0, "Z2": 8.5, "Z3": 80.0}
+    assert stats["features_out"] == 2
+    assert any("fuera de las zonas" in n for n in notes)
+    assert any("geometría inválida" in n for n in notes)
+
+
+def test_attractor_strtree_scale_benchmark(monkeypatch):
+    import shapely
+
+    from matsimkit import activity_assignment as aa
+
+    # 600 zonas en grilla (20×30 celdas de 10 m) × 2000 atractores repartidos
+    zones = {}
+    for i in range(20):
+        for j in range(30):
+            zid = f"Z{j:02d}_{i:02d}"
+            zones[zid] = shapely.box(j * 10, i * 10, j * 10 + 10,
+                                     i * 10 + 10)
+    features = []
+    for k in range(2000):
+        i, j = k % 20, (k // 20) % 30
+        if k % 3 == 0:
+            features.append({
+                "category": "hospital", "capacity": 2.0,
+                "wkt": f"POLYGON(({j * 10 + 2} {i * 10 + 2}, "
+                       f"{j * 10 + 8} {i * 10 + 2}, {j * 10 + 8} "
+                       f"{i * 10 + 8}, {j * 10 + 2} {i * 10 + 8}, "
+                       f"{j * 10 + 2} {i * 10 + 2}))"})
+        else:
+            features.append({
+                "category": "empleo",
+                "wkt": f"POINT ({j * 10 + 5} {i * 10 + 5})"})
+
+    t0 = time.perf_counter()
+    tree_out = aggregate_attractor_weights_with_report(features, zones)
+    t_tree = time.perf_counter() - t0
+    monkeypatch.setattr(aa, "_build_attractor_zone_index", lambda z, sp: None)
+    t0 = time.perf_counter()
+    linear_out = aggregate_attractor_weights_with_report(features, zones)
+    t_linear = time.perf_counter() - t0
+    print(f"[benchmark 3.1] STRtree={t_tree:.4f}s linear={t_linear:.4f}s "
+          f"speedup={t_linear / t_tree:.1f}x")
+    assert tree_out == linear_out
+    assert len(tree_out[0]) == len(zones)
+    assert t_tree <= t_linear * 1.5 + 0.05, (
+        f"STRtree ({t_tree:.4f}s) más lento que el lineal "
+        f"({t_linear:.4f}s) con datos suficientes")
+
+
+@pytest.mark.parametrize("variant", ["weighted", "zero", "none"])
+def test_iter_assign_destinations_streaming_equivalent_and_progress(
+        variant):
+    zone_points, base_attractors, places, households = \
+        _gravity_reference_fixture()
+    attractors = {
+        "weighted": base_attractors,
+        "zero": {z: 0.0 for z in zone_points},
+        "none": None,
+    }[variant]
+    rng_list = random.Random(7)
+    expected = assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors,
+        rng=rng_list)
+    seen_progress = []
+    rng_iter = random.Random(7)
+    got = list(iter_assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors,
+        rng=rng_iter, progress=seen_progress.append))
+    assert got == expected
+    assert rng_iter.getstate() == rng_list.getstate()
+    assert seen_progress[0] == 0 and seen_progress[-1] == 100
+    assert seen_progress == sorted(seen_progress)
+    assert all(0 <= p <= 100 for p in seen_progress)
+    # un callback roto no frena ni consume RNG
+    rng_bad = random.Random(7)
+
+    def boom(_pct):
+        raise RuntimeError("callback roto")
+
+    got_bad = list(iter_assign_destinations(
+        places, households, zone_points=zone_points, attractors=attractors,
+        rng=rng_bad, progress=boom))
+    assert got_bad == expected
+    assert rng_bad.getstate() == rng_list.getstate()
 
 
 def test_fmt_clock_keeps_hours_ge_24_when_activity_crosses_midnight():

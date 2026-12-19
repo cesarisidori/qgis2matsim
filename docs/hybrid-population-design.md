@@ -1,6 +1,11 @@
 # Diseño: flujo híbrido de generación de población MATSim (sin Eqasim)
 
-Estado: **diseño, sin implementación** (2026-12-18). Consolida:
+Estado: **implementado y optimizado** (diseño original 2026-12-18; implementación
+0.11.x, optimizaciones de rendimiento 0.11.6 y Ola 3). Los módulos H1–H5
+(`population_writer.py`, `building_localization.py`, `activity_assignment.py`,
+`population_synth.py`, `population_logic.py`/`population_actions.py`) existen y
+están cableados; ver §9 para el estado real (H2b, atractores en el Hito H3, IPU de H4,
+streaming y optimizaciones). Consolida:
 
 - el patrón de lógica pura + acciones del repo (`osm_import.py` + `osm_actions.py`,
   `toolchain_logic.py` + `eqasim_actions.py`, `processing_provider.py`,
@@ -109,7 +114,7 @@ shapely no está en matsimkit, pero el plugin ya la consume de facto
 | Dep | Dónde | Decisión |
 |---|---|---|
 | `shapely>=2.1` | nuevo extra `geo` | **Sí, única dependencia nueva**. La localización necesita área real, `point_on_surface`, buffer de 8 m para POIs: no hay fallback stdlib razonable. Import perezoso con mensaje accionable (patrón `osm_download.py:57-67` / `graph.py` con scipy). El plugin instala `matsimkit[geo]` en su bootstrap (`toolchain_logic` ya gestiona paquetes pip). |
-| `h3` | descartable | El prototipo usa H3 **solo para agregar/visualizar** por celda; la asignación edificio-decide-todo (D10) no lo necesita. Si algún día se quiere una grilla de diagnóstico, extra `geo` opt-in (`geo = ["shapely>=2.1", "h3>=4.1"]`). No entra en este hito. |
+| `h3` (Uber H3) | descartable | El prototipo usa Uber H3 **solo para agregar/visualizar** por celda; la asignación edificio-decide-todo (D10) no lo necesita. Si algún día se quiere una grilla de diagnóstico, extra `geo` opt-in (`geo = ["shapely>=2.1", "h3>=4.1"]`). No entra en este hito. No confundir con el Hito H3 de actividades (`activity_assignment.py`). |
 | `geopandas` | descartable | Trazaría pandas+fiona/pyogrio. Los insumos entran como GeoJSON (stdlib `json` + shapely) o estructuras en memoria; GPKG se lee con `sqlite3` + decodificador GPB propio (§5) o columnas WKT (la sesión del repo ya guarda WKT en el staging). |
 | numpy/scipy | ya presentes vía `accel` | El IPU corre en Python puro con listas/`dict` (controles por radio son pequeños); si `accel` está instalado, camino opcional con `scipy.optimize` para el balancing. Igual que `graph.py`: stdlib default, accel como aceleración. |
 
@@ -453,11 +458,13 @@ fatal si hay población):
    radio (toda la población en un punto) con nota `LO-W002`.
 3. Radio con población 0: sin asignación, sin nota.
 
-### 5.5 H3 y variables
+### 5.5 Uber H3 y variables
 
-- **H3: descartable en este paso.** Solo era agregación/visualización en el
-  prototipo; la localización MATSim trabaja edificio↔radio directamente. Queda
-  como extra futuro para diagnósticos por celda.
+- **Uber H3 (no confundir con el Hito H3 de actividades): descartable en
+  este paso.** Solo era agregación/visualización en el prototipo; la
+  localización MATSim trabaja edificio↔radio directamente. Queda como extra
+  futuro para diagnósticos por celda. La agregación de atractores del Hito H3
+  usa `shapely.strtree.STRtree`, no Uber H3.
 - **Variables del censo** (opcional, segunda pasada): se reparten con el
   mismo peso que la población (`distribute_variables`), igual que el §6 del
   prototipo: sirve para llenar `age`/`sex`/`income` por edificio cuando el
@@ -507,6 +514,16 @@ corridas reproducibles. Si una persona no debe viajar (desocupado, <edad
 escolar): plan de actividad única `home` (válido: POP-006 no aplica porque
 el plan no continúa).
 
+**Atractores implementados (Hito H3):** `aggregate_attractor_weights` /
+`aggregate_attractor_weights_with_report` (`activity_assignment.py`) agregan
+features puntuales o poligonales por zona con `shapely` (STRtree + verificación
+exacta, desempate por `zone_id` ascendente) y pesos `capacity → área × factor
+de categoría → factor de categoría` (`DEFAULT_CATEGORY_WEIGHTS`). En el
+pipeline, la capa de atractores pisa al campo `attractor_field` solo en las
+zonas con features; las demás conservan población/campo por zona. La elección
+gravitatoria se cachea por `(origen, propósito, d0)` (`GravityCache`, misma
+aritmética y secuencia RNG que el cálculo por persona).
+
 ### 6.3 endTimes
 
 - Salida del hogar: distribución paramétrica sembrada (picos 07:30/08:15);
@@ -525,7 +542,7 @@ el plan no continúa).
 |---|---|---|---|
 | H1 | **Escritor population_v6** (desbloquea ambos caminos, incl. conversor PS del doc previo) | `src/matsimkit/population_writer.py` | `tests/test_population_writer.py`: roundtrip con `population_rows_stream`; POP-001..006 en verde vía `validation.rules` sobre el archivo emitido; CRS declarado; compresión `.gz`; rechazo de plan inválido; determinismo byte a byte |
 | H2 | **Localización radio→edificio** | `src/matsimkit/building_localization.py` (+ fixtures GeoJSON en `tests/fixtures/`) | `tests/test_building_localization.py`: conservación exacta por radio y total; `floors_of` (clamp 2,5, default 1, ≥3 pisos para >500 m²); reglas apto con/sin POIs; radio sin aptos → fallbacks 1/2 con notas; reproducibilidad `rng=None` |
-| H3 | **Actividades** | `src/matsimkit/activity_assignment.py` | `tests/test_activity_assignment.py`: loader dialecto/esquema/ids faltantes; gravedad determinista; endTimes dentro de typicals del config; plan de actividad única para no-trabajadores |
+| H3 | **Actividades (Hito H3; no Uber H3)** | `src/matsimkit/activity_assignment.py` | `tests/test_activity_assignment.py`: loader dialecto/esquema/ids faltantes; gravedad determinista; atractores por STRtree; `GravityCache` y streaming `iter_assign_destinations`; endTimes dentro de typicals del config; plan de actividad única para no-trabajadores |
 | H4 | **IPU (camino B)** | `src/matsimkit/population_synth.py` | `tests/test_population_synth.py`: marginales dentro de tolerancia en fixture chico; conservación de `total_households` tras integerize; PS-E001/PS-W011; determinismo |
 | H5 | **Pipeline + plugin** | `population_logic.py`, `population_actions.py`, `plugin_tasks.py` (worker puro), `mainPlugin.py` (registro) | `tests/test_population_logic.py` (validadores, settings); test del worker puro con estructuras en memoria (patrón de `test_toolchain_logic.py`) |
 | H6 | **Processing** (opcional) | `processing_provider.py` | el algoritmo reusa H5; solo smoke si se hace |
@@ -551,3 +568,50 @@ independiente y verde por separado.
 | R7 | **Planes de una sola cadena** (home→work→home): sin cadenas complejas ni modos de tránsito. | ¿Es suficiente para la primera versión, o se pide desde ya educación→otro eslabón intermedio? |
 | R8 | **Escala**: partido grande (~660 k hab en el prototipo) → writer streaming obligatorio; IPU por radio escala bien, pero la localización con 400 k edificios necesita índice bbox, no R-tree de shapely `STRtree` está bien (shapely 2 lo trae). | Confirmar RAM objetivo (el worker corre dentro de QGIS). |
 | R9 | **Licencia del resultado**: población generada hereda atribución Overture (ODbL) si se usan sus footprints. | ¿Se documenta la atribución en el reporte/export del plugin? |
+
+---
+
+## 9. Estado implementado y optimizaciones (0.11.x)
+
+Los hitos H1–H5 están implementados en `src/matsimkit/` y el plugin. Decisiones
+y cambios de rendimiento vigentes:
+
+- **H2 (localización)**: `building_localization.py` con conservación exacta
+  por radio, fallbacks LO-W001/LO-W002, aptitud `12–500 m²` (o `floors >= 3`),
+  reglas POI y `allocate_households` por muestreo sistemático. Las métricas
+  por edificio (`área`, `apto`) se cachean por edificio (clave débil) y se
+  reutilizan entre `classify_buildings`, `_zone_split` y los pesos del reparto.
+- **H2b (alturas 3D-GloBFP) CABLEADO**: `run_pipeline` llama
+  `prepare_globfp_records` (lectura `read_globfp_shapefile` + reproyección
+  `reproject_globfp_records`) y `apply_heights` **antes** de
+  `classify_buildings`. El lector .dbf decodifica solo `height_field` y
+  `bid_field`; `bbox_wgs84` descarta polígonos fuera del escenario antes de
+  construir geometrías shapely; la construcción vectorizada de anillos se
+  hace por lotes (un anillo corrupto aislado va a nota GH-W002, no invalida el
+  tile); la reproyección bulk acumula vértices en chunks de ~50 000 por
+  llamada a `transform_points` con salida idéntica; `apply_heights` calcula
+  áreas de registros GloBFP solo para los candidatos de `hits`.
+  `allocate_with_heights` queda **deprecada** (salta `classify_buildings` y
+  la exclusión POI) sin cambios de comportamiento; el plugin no la usa.
+- **H3 (actividades) con atractores**: `assign_destinations` y
+  `iter_assign_destinations` (misma secuencia de hogares/personas, mismo
+  consumo de RNG); `run_pipeline` escribe el population.xml en **streaming**
+  desde `iter_assign_destinations` hacia `write_population` y acumula
+  estadísticas al vuelo (misma salida y RNG que materializar la lista).
+  `aggregate_attractor_weights` usa `STRtree` de shapely con verificación
+  exacta y fallback lineal si no está disponible. `GravityCache` guarda solo
+  `zones/cumsum/total/argmax/all_zero` (sin el atributo muerto `weights`).
+- **H4 (IPU) implementado**: `population_synth.py` con semilla degenerada,
+  raking dual de Newton, fallback IPF (incidencia hogar→celda precalculada
+  fuera del bucle), integerización exacta y CSV canónico.
+- **Pipeline y memoria**: bbox del escenario en WGS84 calculado desde los
+  radios (`_scenario_bbox_wgs84`) y pasado a la lectura GloBFP; callbacks de
+  progreso opcionales en `prepare_globfp_records` / `reproject_globfp_records`
+  / `assign_destinations` (compatibles con `setProgress`, sin consumir RNG);
+  liberación de referencias muertas (`buildings`, `enriched`, `records`,
+  `synthetic`) tras cada etapa.
+- **Consolidaciones**: normalización NFKD única en `matsimkit.textnorm`
+  (`normalize_header`/`normalize_key`); `is_geographic_crs` y los EPSG
+  conocidos viven en `matsimkit.crs` (re-export en `osm_import.py`);
+  `plausible_wgs84` reemplaza `_coords_look_geographic` (equivalencia exacta
+  en bordes inclusivos y NaN).

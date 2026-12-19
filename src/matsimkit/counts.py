@@ -58,12 +58,12 @@ import csv
 import io
 import os
 import re
-import unicodedata
 from dataclasses import dataclass, field
 from datetime import date
 
 from . import compress
 from .io import xmlmini
+from .textnorm import normalize_header as _normalize_header
 
 __all__ = [
     "CountsError",
@@ -775,12 +775,6 @@ def detect_delimiter(header_line: str) -> str:
     best = max(DELIMITERS, key=lambda d: (counts[d], d == ","))
     return best if counts[best] > 0 else ","
 
-
-def _normalize_header(text: str) -> str:
-    """Encabezado comparable: sin acentos, minúsculas y solo alfanumérico."""
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    without_accents = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return "".join(ch for ch in without_accents.lower() if ch.isalnum())
 
 
 def _find_column(headers: list[str], aliases: tuple[str, ...]) -> int | None:

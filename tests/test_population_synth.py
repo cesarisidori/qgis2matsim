@@ -978,3 +978,30 @@ print(open(p_path, encoding="utf-8").read())
         assert res.returncode == 0, res.stderr
         outputs.append(res.stdout)
     assert outputs[0] == outputs[1]
+
+
+def test_rake_fallback_precomputes_affected_incidence_once():
+    """La caída al IPF clásico precalcula la incidencia celda→hogares UNA vez
+    fuera del bucle (misma salida, menos trabajo por pasada)."""
+    from matsimkit.population_synth import _rake
+
+    class _CountingDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.lookups = 0
+
+        def __contains__(self, key):
+            self.lookups += 1
+            return super().__contains__(key)
+
+    # Sistema inconsistente: el dual de Newton no converge y cae al IPF;
+    # con max_iter=2 el IPF hace 2 pasadas sobre las 2 celdas y 2 hogares.
+    incidence = [_CountingDict({0: 1, 1: 1}), _CountingDict({0: 1})]
+    active = [(0, 1), (1, 10)]
+    weights = [1.0, 1.0]
+    ok = _rake(active, incidence, weights, max_iter=2, tol=1e-4)
+    assert ok is False
+    assert all(math.isfinite(w) for w in weights)
+    # Precomputado: 2 celdas × 2 hogares = 4 chequeos (el bucle viejo hacía
+    # el mismo chequeo en cada pasada IPF: 2 pasadas × 2 × 2 = 8).
+    assert sum(d.lookups for d in incidence) == 4

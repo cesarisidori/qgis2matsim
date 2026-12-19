@@ -482,6 +482,38 @@ def test_load_buildings_height_null_fallback(tmp_path):
     assert floors_of(bs) == 3
 
 
+def test_building_metrics_cached_across_classify_zone_split_and_weights(
+        monkeypatch):
+    import matsimkit.building_localization as bl
+
+    radio = _radio("R1", 0, 0, 100, side=200.0)
+    buildings = [_bld(f"b{i}", i * 7.0, 0.0, area=30.0)
+                 for i in range(5)]
+    for b in buildings:
+        assert b.polygon.is_valid
+    bl._BUILDING_METRICS.clear()
+    counted = {"n": 0}
+
+    class _Proxy:
+        def __getattr__(self, name):
+            if name == "strtree":
+                import shapely.strtree as st
+                return st
+            return getattr(shapely, name)
+
+        def area(self, geom):
+            if any(geom is b.polygon for b in buildings):
+                counted["n"] += 1
+            return shapely.area(geom)
+
+    monkeypatch.setattr(bl, "_shapely", lambda: _Proxy())
+    apt = classify_buildings(buildings)
+    allocate_population([radio], apt)
+    distribute_variables([radio], apt, [])
+    # una sola llamada a shapely.area por edificio para las tres etapas
+    assert counted["n"] == len(buildings)
+
+
 def test_allocate_households_zero_weights_are_uniform_not_last():
     from collections import Counter
 

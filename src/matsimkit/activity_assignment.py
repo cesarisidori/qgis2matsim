@@ -49,7 +49,7 @@ OD deben matchear `zone_points` y las desconocidas son error accionable
 `SCHOOL_AGE_MIN`) produce un plan de actividad única `home` (válido: POP-006
 no aplica porque el plan no continúa).
 
-Puro: sin QGIS/PyQt; stdlib (csv + random + unicodedata) y shapely solo
+Puro: sin QGIS/PyQt; stdlib (csv + random + `textnorm`) y shapely solo
 de forma perezosa en `aggregate_attractor_weights`.
 """
 
@@ -60,13 +60,14 @@ import csv
 import io
 import math
 import random
-import unicodedata
 from dataclasses import dataclass, field
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from . import compress
 from .counts import CountsError, decode_text, detect_delimiter, reject_thousands
 from .population_writer import Act, Leg, PersonPlan
+from .textnorm import normalize_header as _normalize_header
+from .textnorm import normalize_key
 
 __all__ = [
     "ActivityAssignmentError",
@@ -75,6 +76,7 @@ __all__ = [
     "load_od_matrix",
     "load_households_csv",
     "assign_destinations",
+    "iter_assign_destinations",
     "draw_end_times",
     "DEFAULT_CATEGORY_WEIGHTS",
     "aggregate_attractor_weights",
@@ -178,12 +180,6 @@ class PersonDraft:
 
 # --------------------------------------------------------------------------- #
 # Lectura CSV (política del repo: counts.py)
-
-def _normalize_header(text: str) -> str:
-    """Encabezado comparable: sin acentos, minúsculas y solo alfanumérico."""
-    decomposed = unicodedata.normalize("NFKD", text or "")
-    without = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-    return "".join(ch for ch in without.lower() if ch.isalnum())
 
 
 def _read_text(path: str) -> str:
@@ -460,6 +456,16 @@ def load_households_csv(hh_csv: str, persons_csv: str, *,
 # --------------------------------------------------------------------------- #
 # Fallback gravitario
 
+def _emit_progress(progress, pct: int) -> None:
+    """Emite progreso porcentual si hay callback; un callback roto no frena."""
+    if progress is None:
+        return
+    try:
+        progress(int(pct))
+    except Exception:  # noqa: BLE001 - el progreso nunca frena nada
+        pass
+
+
 def _d0_for(purpose: str, d0: float | Mapping[str, float] | None) -> float:
     if d0 is None:
         value = DEFAULT_D0.get(purpose, DEFAULT_D0["work"])
@@ -536,9 +542,9 @@ class GravityPlan:
     """Pesos gravitatorios YA calculados para una clave
     ``(origen, propósito, d0_m)`` (caché local de `assign_destinations`).
 
-    - ``zones``/``weights``: candidatos con peso > 0 (``zone_list`` ordenada,
-      filtro ``w > 0``) o, si no hay ninguno (``all_zero=True``), la lista
-      completa con pesos 0 — el fallback ``positive or weighted`` de
+    - ``zones``: candidatos con peso > 0 (``zone_list`` ordenada, filtro
+      ``w > 0``) o, si no hay ninguno (``all_zero=True``), la lista completa
+      con pesos 0 — el fallback ``positive or weighted`` de
       `_destination`/`_choose`.
     - ``cumsum``: suma acumulada con aritmética float corriente (``acc += w``
       en el orden del bucle de `_choose`; no usa la suma compensada de
@@ -549,13 +555,15 @@ class GravityPlan:
       ``min(weighted, key=lambda zc: (-zc[1], zc[0]))``.
     - ``all_zero``: sin pesos positivos ⇒ lista completa con pesos 0,
       ``total == 0`` y SIN consumo de rng.
+
+    Los pesos individuales NO se guardan: tras construir ``cumsum``/``total``
+    (y decidir ``argmax``) ninguna ruta los vuelve a leer.
     """
 
-    __slots__ = ("zones", "weights", "cumsum", "total", "argmax", "all_zero")
+    __slots__ = ("zones", "cumsum", "total", "argmax", "all_zero")
 
-    def __init__(self, zones, weights, cumsum, total, argmax, all_zero):
+    def __init__(self, zones, cumsum, total, argmax, all_zero):
         self.zones = zones
-        self.weights = weights
         self.cumsum = cumsum
         self.total = total
         self.argmax = argmax
@@ -599,20 +607,19 @@ def _build_gravity_plan(origin: str, purpose: str, d0_m: float, *,
         origin, purpose, zones=zone_list, attractors=attractors,
         zone_points=zone_points, d0_m=d0_m)
     if not weighted:
-        return GravityPlan((), (), (), 0.0, None, True)
+        return GravityPlan((), (), 0.0, None, True)
     positive = [(z, w) for z, w in weighted if w > 0.0]
     all_zero = not positive
     effective = weighted if all_zero else positive
     zones = tuple(z for z, _ in effective)
-    weights = tuple(w for _, w in effective)
     cumsum = []
     acc = 0.0
-    for weight in weights:          # aritmética float corriente, mismo orden
+    for _, weight in effective:     # aritmética float corriente, mismo orden
         acc += weight
         cumsum.append(acc)
     total = sum(w for _, w in effective)
     argmax = min(effective, key=lambda zc: (-zc[1], zc[0]))[0]
-    return GravityPlan(zones, weights, tuple(cumsum), total, argmax, all_zero)
+    return GravityPlan(zones, tuple(cumsum), total, argmax, all_zero)
 
 
 def _pick_gravity(plan: GravityPlan, rng: random.Random | None) -> str | None:
@@ -770,6 +777,7 @@ def assign_destinations(
     typicals: Mapping[str, str] | None = None,
     walk_threshold_m: float | None = None,
     should_cancel=None,
+    progress=None,
 ) -> list[PersonPlan]:
     """Hogares ubicados + borradores de personas → `PersonPlan` listos para H1.
 
@@ -828,6 +836,43 @@ def assign_destinations(
       chequeo no consume RNG ni cambia el orden de cómputo: con un callable
       que siempre devuelve False, planes y estado del RNG son idénticos a
       pasar ``None``.
+
+    - ``progress``: callable opcional ``(pct: int) -> None`` con porcentaje
+      0..100 compatible con ``QgsTask.setProgress``; se invoca por hogar
+      procesado (aprox. cada 1 % de hogares) sin consumir RNG ni cambiar el
+      orden de salida. Cualquier excepción del callback se ignora.
+    """
+    return list(iter_assign_destinations(
+        placements, households, purposes=purposes, od=od,
+        attractors=attractors, zone_points=zone_points, rng=rng, d0=d0,
+        mode=mode, typicals=typicals,
+        walk_threshold_m=walk_threshold_m, should_cancel=should_cancel,
+        progress=progress))
+
+
+def iter_assign_destinations(
+    placements: Iterable,
+    households: Mapping[str, Iterable[PersonDraft]],
+    *,
+    purposes: Iterable[str] = ("work", "education"),
+    od: Mapping[str, Mapping[str, Mapping[str, float]]] | None = None,
+    attractors: Mapping[str, float] | None = None,
+    zone_points: Mapping[str, tuple[float, float]] | None = None,
+    rng: random.Random | None = None,
+    d0: float | Mapping[str, float] | None = None,
+    mode: str = "car",
+    typicals: Mapping[str, str] | None = None,
+    walk_threshold_m: float | None = None,
+    should_cancel=None,
+    progress=None,
+) -> Iterator[PersonPlan]:
+    """Versión generadora de `assign_destinations` (mismo contrato y orden).
+
+    Itera ``sorted(places)`` y, dentro de cada hogar, las personas en el
+    orden de ``households[hid]`` — exactamente la secuencia de
+    `assign_destinations`, por lo que la salida, el consumo de ``rng`` y el
+    orden de los planes son idénticos; permite escribir en streaming con
+    `population_writer.write_population` sin materializar todos los planes.
     """
     if zone_points is None:
         raise ActivityAssignmentError(
@@ -869,7 +914,10 @@ def assign_destinations(
 
     gravity_cache = GravityCache(
         attractors=attractors, zone_points=zone_points, zone_list=zone_list)
-    out: list[PersonPlan] = []
+    total = len(places)
+    step = max(1, total // 100) if total else 1
+    _emit_progress(progress, 0)
+    done = 0
     for hid in sorted(places):
         if should_cancel is not None and should_cancel():
             raise ActivityAssignmentCancelled(
@@ -879,12 +927,15 @@ def assign_destinations(
             if person.age is not None and person.age < 0:
                 raise ActivityAssignmentError(
                     f"persona '{person.pid}': age negativo ({person.age})")
-            out.append(_plan_for(
+            yield _plan_for(
                 person, hid, px, py, origin,
                 purpose_set, od, attractors, zone_points, zone_list,
                 rng, d0, mode, typicals, walk_limit,
-                gravity_cache=gravity_cache))
-    return out
+                gravity_cache=gravity_cache)
+        done += 1
+        if done == total or done % step == 0:
+            _emit_progress(
+                progress, int(done * 100 / total) if total else 100)
 
 
 def _plan_for(person: PersonDraft, hid: str, px: float, py: float,
@@ -993,9 +1044,7 @@ def _shapely_for_attractors():
 
 def _fold_category(value) -> str:
     """Categoría comparable: minúsculas, sin acentos y sin espacios extremos."""
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return text.strip().lower()
+    return normalize_key(value)
 
 
 def _attractor_zone(geometry, zones, sp) -> str | None:
@@ -1028,6 +1077,89 @@ def _attractor_zone(geometry, zones, sp) -> str | None:
             zone_geom = zones[zone_id]
             if zone_geom is None:
                 continue
+            try:
+                overlap = float(sp.area(geometry.intersection(zone_geom)))
+            except Exception:  # noqa: BLE001 - zona inválida: se ignora
+                continue
+            if overlap > best_area:
+                best_area = overlap
+                best_zone = zone_id
+        return best_zone
+    return None
+
+
+def _build_attractor_zone_index(zones, sp):
+    """``(zone_ids, zone_geoms, STRtree)`` o ``None`` si no hay shapely 2.
+
+    `zone_ids` va en orden ascendente y `zone_geoms[i]` es el polígono de
+    `zone_ids[i]` (se excluyen zonas con geometría None). Import perezoso de
+    `shapely.strtree`; shapely sin STRtree o un fallo al construirlo devuelve
+    ``None`` y el llamador usa `_attractor_zone` (escaneo lineal).
+    """
+    try:
+        from shapely.strtree import STRtree
+    except Exception:  # noqa: BLE001 - shapely < 2 o sin submódulo strtree
+        return None
+    ids = sorted(z for z, geom in zones.items() if geom is not None)
+    if not ids:
+        return None
+    geoms = [zones[z] for z in ids]
+    try:
+        tree = STRtree(geoms)
+    except Exception:  # noqa: BLE001 - se cae al escaneo lineal
+        return None
+    return ids, geoms, tree
+
+
+def _attractor_zone_indexed(geometry, zones, sp, index) -> str | None:
+    """`_attractor_zone` con candidatos del STRtree y verificación EXACTA.
+
+    La regla es idéntica a la lineal: puntos → `covers`/`contains`; polígonos
+    → mayor intersección con área > 0 (tangencia = fuera). Los candidatos del
+    árbol se evalúan en orden de ``zone_id`` ascendente, así los empates
+    siguen resolviéndose por el menor id. Si el árbol falla al consultar, se
+    cae al escaneo lineal completo.
+    """
+    ids, geoms, tree = index
+    if geometry.is_empty:
+        return None
+    geom_type = geometry.geom_type
+    if geom_type in ("Point", "MultiPoint"):
+        point = geometry if geom_type == "Point" \
+            else geometry.representative_point()
+        try:
+            raw = tree.query(point, predicate="intersects")
+        except Exception:  # noqa: BLE001 - consulta fallida: camino lineal
+            return _attractor_zone(geometry, zones, sp)
+        hits = raw.tolist() if hasattr(raw, "tolist") else list(raw)
+        if hits and isinstance(hits[0], (list, tuple)):
+            hits = hits[1] if len(hits) > 1 else []
+        for idx in sorted(int(i) for i in hits):
+            zone_id = ids[idx]
+            zone_geom = geoms[idx]
+            try:
+                if zone_geom.covers(point):
+                    return zone_id
+            except Exception:  # noqa: BLE001 - probar contains
+                try:
+                    if zone_geom.contains(point):
+                        return zone_id
+                except Exception:  # noqa: BLE001
+                    continue
+        return None
+    if geom_type in ("Polygon", "MultiPolygon"):
+        try:
+            raw = tree.query(geometry, predicate="intersects")
+        except Exception:  # noqa: BLE001 - consulta fallida: camino lineal
+            return _attractor_zone(geometry, zones, sp)
+        hits = raw.tolist() if hasattr(raw, "tolist") else list(raw)
+        if hits and isinstance(hits[0], (list, tuple)):
+            hits = hits[1] if len(hits) > 1 else []
+        best_zone = None
+        best_area = 0.0
+        for idx in sorted(int(i) for i in hits):
+            zone_id = ids[idx]
+            zone_geom = geoms[idx]
             try:
                 overlap = float(sp.area(geometry.intersection(zone_geom)))
             except Exception:  # noqa: BLE001 - zona inválida: se ignora
@@ -1090,6 +1222,7 @@ def _aggregate_attractor_weights(attractor_features, zones):
     """Implementación común: devuelve ``(weights, notes, stats)``."""
     sp = _shapely_for_attractors()
     zones = dict(zones or {})
+    zone_index = _build_attractor_zone_index(zones, sp)
     stats = {"capacity": 0, "area": 0, "category": 0,
              "fallback_zones": 0, "features_out": 0}
     notes: list[str] = []
@@ -1110,7 +1243,9 @@ def _aggregate_attractor_weights(attractor_features, zones):
         if geometry is None or geometry.is_empty:
             invalid_geometry += 1
             continue
-        zone_id = _attractor_zone(geometry, zones, sp)
+        zone_id = (_attractor_zone_indexed(geometry, zones, sp, zone_index)
+                   if zone_index is not None
+                   else _attractor_zone(geometry, zones, sp))
         if zone_id is None:
             stats["features_out"] += 1
             continue

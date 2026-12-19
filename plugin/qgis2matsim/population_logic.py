@@ -18,7 +18,7 @@ Pipeline (`run_pipeline`), decisiones del diseño §1/§2.6:
    `write_canonical_csvs` en una carpeta temporal.
 4. Puente: `load_households_csv` → normalización de borradores →
    `allocate_households` (ubicación hogar→edificio) → `assign_destinations`
-   (H3: OD o fallback gravitario) → `PersonPlan`.
+   (Hito H3: OD o fallback gravitario; no Uber H3) → `PersonPlan`.
 5. Escritura (H1): `write_population` con `crs` proyectado y compresión `gz`.
 
 Devuelve la ruta del `population.xml.gz` y un reporte (contadores, avisos,
@@ -35,8 +35,11 @@ figshare y `world_grid.shp`: el ID 373 de la grilla de indexado cubre
 modo que el nombre es la única fuente confiable). Aquí vive la parte pura:
 descargar el índice (GUI/worker con `urllib`, 10 artículos de figshare),
 parsearlo y elegir por intersección; la descarga del ZIP vive en
-`population_actions.py`. El JOIN de alturas queda diferido (H2b): tras la
-descarga el usuario usa el SHP del tile como fuente de alturas de edificios.
+`population_actions.py`. El cable H2b está implementado: `run_pipeline`
+ejecuta `prepare_globfp_records` (lectura SHP/DBF + reproyección al CRS del
+escenario, con bbox de radios para descartar polígonos fuera del escenario)
+y `apply_heights` ANTES de `classify_buildings`, de modo que las alturas
+reales del tile entran a la aptitud y a la exclusión por POIs.
 
 Variables INDEC del radio (documentación de `build_dims_from_variables`):
 - Mapeo declarativo (`INDEC_DIMS_SPEC`): los campos de la capa de zonas cuyo
@@ -79,12 +82,16 @@ import random
 import shutil
 import tempfile
 import time
-import unicodedata
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, fields as dc_fields
 
-from matsimkit.crs import CrsError, NoCrsBackendError, require_backend
+from matsimkit.crs import (
+    CrsError,
+    NoCrsBackendError,
+    plausible_wgs84,
+    require_backend,
+)
 from matsimkit.building_heights import (
     GlobfpRecord,
     apply_heights,
@@ -103,11 +110,12 @@ from matsimkit.activity_assignment import (
     ActivityAssignmentCancelled,
     PersonDraft,
     aggregate_attractor_weights_with_report,
-    assign_destinations,
+    iter_assign_destinations,
     load_households_csv,
     load_od_matrix,
 )
 from matsimkit.osm_import import is_geographic_crs
+from matsimkit.textnorm import normalize_key
 from matsimkit.population_synth import (
     ControlZone,
     DimensionSpec,
@@ -117,7 +125,10 @@ from matsimkit.population_synth import (
     synthesize_population,
     write_canonical_csvs,
 )
-from matsimkit.population_writer import PersonPlan, write_population
+from matsimkit.population_writer import (
+    PopulationWriteCancelled,
+    write_population,
+)
 
 __all__ = [
     "GLOBFP_ARTICLE_IDS",
@@ -195,7 +206,7 @@ KEY_OD_CSV = _KEY_BASE + "od_csv"
 #: Campo opcional de los radios con el atractor por zona (empleo).
 KEY_ATTRACTOR_FIELD = _KEY_BASE + "attractor_field"
 #: Capa opcional de atractores (features puntuales/poligonales con
-#: categoría/capacidad) que pondera destinos H3 por zona.
+#: categoría/capacidad) que pondera destinos del Hito H3 por zona.
 KEY_ATTRACTORS_LAYER = _KEY_BASE + "attractors_layer"
 #: Campo de categoría de la capa de atractores (vacío → ``"other"``).
 KEY_ATTRACTOR_CATEGORY_FIELD = _KEY_BASE + "attractor_category_field"
@@ -434,9 +445,7 @@ def save_population_settings(settings, values) -> dict:
 
 def _fold_field_alias(value) -> str:
     """Nombre de campo comparable: minúsculas y sin acentos."""
-    text = unicodedata.normalize("NFKD", str(value or ""))
-    text = "".join(ch for ch in text if not unicodedata.combining(ch))
-    return text.strip().lower()
+    return normalize_key(value)
 
 
 def suggest_zone_fields(field_names):
@@ -1497,8 +1506,67 @@ def _xform_rings_bulk(rings, backend, src, dst, bulk):
     return out
 
 
+#: Vértices por llamada `backend.transform_points` (reproyección en chunks).
+_REPROJECT_CHUNK_VERTICES = 50_000
+
+
+def _xform_flat_chunks(flat, backend, src, dst, bulk):
+    """Reproyecta `flat` en chunks de ~50k vértices con `bulk`.
+
+    Preserva el orden y los valores float exactos del camino bulk por
+    registro; valida la longitud devuelta y coordenadas finitas con los
+    mismos mensajes accionables.
+    """
+    out: list[tuple[float, float]] = []
+    for start in range(0, len(flat), _REPROJECT_CHUNK_VERTICES):
+        chunk = flat[start:start + _REPROJECT_CHUNK_VERTICES]
+        transformed = bulk(src, dst, chunk)
+        if transformed is None:          # backend que muta ``chunk`` in-place
+            transformed = chunk
+        transformed = list(transformed)
+        if len(transformed) != len(chunk):
+            raise PopulationError(
+                f"3D-GloBFP: el backend de CRS devolvió "
+                f"{len(transformed)} coordenadas transformadas para "
+                f"{len(chunk)} vértices (de {src} a {dst}): se esperaban "
+                f"{len(chunk)}; revisá la transformación.")
+        for (x, y), point in zip(chunk, transformed):
+            tx, ty = float(point[0]), float(point[1])
+            if not (math.isfinite(tx) and math.isfinite(ty)):
+                raise PopulationError(
+                    f"3D-GloBFP: la reproyección de {src} a {dst} produjo una "
+                    f"coordenada no finita en ({x!r}, {y!r}): el vértice "
+                    "queda fuera del área válida del CRS destino. Revisá el "
+                    "CRS del escenario o la extensión del tile.")
+            out.append((tx, ty))
+    return out
+
+
+def _assemble_reprojected_record(bid, height_m, single, sub_interior_counts,
+                                 xformed, sp) -> GlobfpRecord:
+    """Arma un `GlobfpRecord` desde anillos ya reproyectados (en orden)."""
+    parts = []
+    pos = 0
+    for n_interiors in sub_interior_counts:
+        exterior = xformed[pos]
+        pos += 1
+        interiors = xformed[pos:pos + n_interiors]
+        pos += n_interiors
+        parts.append(sp.Polygon(exterior, interiors))
+    if not parts:
+        raise PopulationError(
+            f"3D-GloBFP: registro {bid!r} sin polígonos tras la "
+            "reproyección: no se puede construir la geometría.")
+    if single:
+        new = parts[0]
+    else:
+        new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
+    return GlobfpRecord(bid, new, height_m)
+
+
 def reproject_globfp_records(records, src_crs, dst_crs,
-                             should_cancel=None) -> list[GlobfpRecord]:
+                             should_cancel=None, progress=None
+                             ) -> list[GlobfpRecord]:
     """`GlobfpRecord`s NUEVOS con `polygon` llevada de src_crs a dst_crs.
 
     Puro (worker): cada vértice pasa por el backend de `matsimkit.crs`
@@ -1513,36 +1581,74 @@ def reproject_globfp_records(records, src_crs, dst_crs,
 
     Bulk: si el backend activo expone ``transform_points(src, dst, points)``
     (``OsrCrsBackend`` lo hace con ``CoordinateTransformation.TransformPoints``),
-    TODOS los vértices del registro —anillos de todas sus partes, en orden—
-    se transforman en UN lote; si no lo expone se cae al camino por vértice
-    de `_xform_ring`. En ambos casos las geometrías de salida tienen el mismo
-    orden y los mismos valores float.
+    los vértices de varios registros se acumulan y transforman en CHUNKS de
+    hasta ~50 000 vértices (`_REPROJECT_CHUNK_VERTICES`) por llamada, en el
+    mismo orden (registros y anillos); si el backend no lo expone se cae al
+    camino por vértice de `_xform_ring`. En ambos casos las geometrías de
+    salida tienen el mismo orden y los mismos valores float.
 
     ``should_cancel``: callable opcional (``() -> bool``) consultado al
     inicio y cada 1000 registros; si devuelve True se levanta
     `PopulationError(POPULATION_CANCELLED_MSG)` sin devolver resultados
     parciales. Con ``None`` el comportamiento es idéntico al histórico y no
     se consulta nada.
+
+    ``progress``: callable opcional ``(pct: int) -> None`` (0..100,
+    compatible con ``QgsTask.setProgress``); no consume RNG ni altera la
+    salida.
     """
     src = str(src_crs or "").strip()
     dst = str(dst_crs or "").strip()
     if should_cancel is not None and should_cancel():
         raise PopulationError(POPULATION_CANCELLED_MSG)
     if not records or src == dst:
-        return list(records)
+        _emit_progress(progress, 0)
+        same = list(records)
+        _emit_progress(progress, 100)
+        return same
     sp = _shapely_or_raise()
     out: list[GlobfpRecord] = []
+    total_records = len(records) if hasattr(records, "__len__") else None
     try:
         backend = require_backend()
         bulk = getattr(backend, "transform_points", None)
         if not callable(bulk):
             bulk = None
+        pending_frames = []
+        pending_flat: list[tuple[float, float]] = []
+
+        def _flush_pending():
+            if not pending_frames:
+                return
+            transformed = _xform_flat_chunks(
+                pending_flat, backend, src, dst, bulk)
+            for (bid, height_m, single, ring_spans,
+                 sub_interior_counts) in pending_frames:
+                xformed = []
+                for start, end in ring_spans:
+                    coords = list(transformed[start:end])
+                    if coords and coords[0] != coords[-1]:
+                        coords.append(coords[0])
+                    xformed.append(coords)
+                out.append(_assemble_reprojected_record(
+                    bid, height_m, single, sub_interior_counts,
+                    xformed, sp))
+            pending_frames.clear()
+            pending_flat.clear()
+
+        _emit_progress(progress, 0)
         for index, rec in enumerate(records):
             if (index and index % 1000 == 0 and should_cancel is not None
                     and should_cancel()):
                 raise PopulationError(POPULATION_CANCELLED_MSG)
+            if (progress is not None and total_records
+                    and index and index % 1000 == 0):
+                _emit_progress(
+                    progress, int(index * 100 / total_records))
             poly = rec.polygon
             if poly is None or poly.is_empty:
+                if bulk is not None:
+                    _flush_pending()
                 out.append(rec)
                 continue
             gt = poly.geom_type
@@ -1566,24 +1672,28 @@ def reproject_globfp_records(records, src_crs, dst_crs,
             for sub in subs:
                 rings.append(sub.exterior)
                 rings.extend(sub.interiors)
-            xformed = _xform_rings_bulk(rings, backend, src, dst, bulk)
-            parts = []
-            pos = 0
-            for sub in subs:
-                exterior = xformed[pos]
-                pos += 1
-                interiors = xformed[pos:pos + len(sub.interiors)]
-                pos += len(sub.interiors)
-                parts.append(sp.Polygon(exterior, interiors))
-            if not parts:
-                raise PopulationError(
-                    f"3D-GloBFP: registro {rec.bid!r} sin polígonos tras la "
-                    "reproyección: no se puede construir la geometría.")
-            if single:
-                new = parts[0]
-            else:
-                new = parts[0] if len(parts) == 1 else sp.MultiPolygon(parts)
-            out.append(GlobfpRecord(rec.bid, new, rec.height_m))
+            sub_interior_counts = [len(sub.interiors) for sub in subs]
+            if bulk is None:
+                xformed = _xform_rings_bulk(
+                    rings, backend, src, dst, None)
+                out.append(_assemble_reprojected_record(
+                    rec.bid, rec.height_m, single, sub_interior_counts,
+                    xformed, sp))
+                continue
+            ring_spans = []
+            for ring in rings:
+                start = len(pending_flat)
+                pending_flat.extend(
+                    (float(x), float(y)) for x, y in ring.coords)
+                ring_spans.append((start, len(pending_flat)))
+            pending_frames.append(
+                (rec.bid, rec.height_m, single, ring_spans,
+                 sub_interior_counts))
+            if len(pending_flat) >= _REPROJECT_CHUNK_VERTICES:
+                _flush_pending()
+        if bulk is not None:
+            _flush_pending()
+        _emit_progress(progress, 100)
     except PopulationError:
         raise
     except NoCrsBackendError as exc:   # SUBCLASE de CrsError: primero
@@ -1608,7 +1718,8 @@ def reproject_globfp_records(records, src_crs, dst_crs,
     return out
 
 
-def prepare_globfp_records(inputs, notes, should_cancel=None):
+def prepare_globfp_records(inputs, notes, should_cancel=None,
+                           bbox_wgs84=None, progress=None):
     """Lee + reproyecta el tile de `inputs.globfp_shp` al CRS de los
     edificios. Devuelve los `GlobfpRecord` listos para `apply_heights`
     o ``None`` si no aplica.
@@ -1623,9 +1734,19 @@ def prepare_globfp_records(inputs, notes, should_cancel=None):
     con ``None`` no cambia nada. La lectura del shapefile en sí
     (`read_globfp_shapefile`) es monolítica y no interrumpible: no hay
     chequeos dentro de ella.
+
+    ``bbox_wgs84``: bbox opcional del escenario en WGS84 que se pasa a
+    `read_globfp_shapefile` para descartar polígonos fuera del escenario
+    antes de construir geometrías; ``None`` mantiene la salida histórica.
+    ``progress``: callback opcional ``(pct: int) -> None`` (0..100). En
+    TODOS los caminos que retornan (incluidos ``None`` sin tile, CRS
+    geográfico y tile vacío) se emite 0 y 100; la lectura ocupa 0..10 y la
+    reproyección 10..100 (un early-return la completa a 100).
     """
     notes = notes if notes is not None else []
     if not str(inputs.globfp_shp or "").strip():
+        _emit_progress(progress, 0)
+        _emit_progress(progress, 100)
         return None
     crs = str(inputs.crs or "").strip()
     if is_geographic_crs(crs):
@@ -1634,25 +1755,152 @@ def prepare_globfp_records(inputs, notes, should_cancel=None):
             f"'{crs}' es geográfico (lat/lon) y el join de alturas exige "
             "metros. Reprojectá el escenario a un CRS proyectado y "
             "regenerá los insumos con el tile.")
+        _emit_progress(progress, 0)
+        _emit_progress(progress, 100)
         return None
     if should_cancel is not None and should_cancel():
         raise PopulationError(POPULATION_CANCELLED_MSG)
     shp_path = resolve_globfp_shp(inputs.globfp_shp)
     read_notes: list[str] = []
+    _emit_progress(progress, 0)
     # lectura monolítica (no interrumpible); el chequeo previo evita
     # empezar la lectura si la tarea ya fue cancelada.
-    records = read_globfp_shapefile(shp_path, height_field="height",
-                                    notes=read_notes)
+    records = read_globfp_shapefile(
+        shp_path, height_field="height", notes=read_notes,
+        bbox_wgs84=bbox_wgs84)
     notes.extend(read_notes)
+    _emit_progress(progress, 10)
+
+    def _mapped(pct):
+        if progress is not None:
+            _emit_progress(progress, 10 + int(pct * 0.9))
+
     return reproject_globfp_records(
-        records, "EPSG:4326", crs, should_cancel=should_cancel)
+        records, "EPSG:4326", crs, should_cancel=should_cancel,
+        progress=_mapped if progress is not None else None)
 
 
-def _coords_look_geographic(coords) -> bool:
-    """True si TODAS las coordenadas caen en rangos de grados (CRS-002)."""
-    xs = [abs(float(x)) for x, _ in coords]
-    ys = [abs(float(y)) for _, y in coords]
-    return bool(coords) and max(xs) <= 180.0 and max(ys) <= 90.0
+def _emit_progress(progress, pct: int) -> None:
+    """Emite progreso porcentual si hay callback; un callback roto no frena."""
+    if progress is None:
+        return
+    try:
+        progress(int(pct))
+    except Exception:  # noqa: BLE001 - el progreso nunca frena nada
+        pass
+
+
+def _scenario_bbox_wgs84(radios, crs, buildings=None):
+    """Bbox ``(xmin, ymin, xmax, ymax)`` en WGS84 del escenario completo.
+
+    El escenario es la UNIÓN radios ∪ edificios: se transforman los vértices
+    de los radios y los 4 corners de ``sp.bounds`` de cada edificio (shapely)
+    con el backend de CRS. Los puntos se acumulan y transforman en el MISMO
+    bulk por chunks (`_REPROJECT_CHUNK_VERTICES`) si el backend expone
+    ``transform_points``; si no, por vértice. Devuelve ``None`` si no hay
+    geometrías. Se usa para descartar en `read_globfp_shapefile` los
+    polígonos del tile GloBFP totalmente fuera del escenario ANTES de
+    construir sus geometrías shapely. Mismo manejo de ``PopulationError``
+    que `reproject_globfp_records`.
+    """
+    sp = _shapely_or_raise()
+    source = str(crs or "").strip()
+    backend = require_backend()
+    bulk = getattr(backend, "transform_points", None)
+    if not callable(bulk):
+        bulk = None
+    min_lon = min_lat = math.inf
+    max_lon = max_lat = -math.inf
+    seen = 0
+    pending: list[tuple[float, float]] = []
+
+    def _consume(points, transformed):
+        nonlocal min_lon, max_lon, min_lat, max_lat, seen
+        for point in transformed:
+            lon, lat = float(point[0]), float(point[1])
+            if not (math.isfinite(lon) and math.isfinite(lat)):
+                raise PopulationError(
+                    "3D-GloBFP: el bbox del escenario en WGS84 tiene "
+                    "coordenadas no finitas; revisá el CRS del escenario y "
+                    "la extensión de los radios y edificios.")
+            if lon < min_lon:
+                min_lon = lon
+            if lon > max_lon:
+                max_lon = lon
+            if lat < min_lat:
+                min_lat = lat
+            if lat > max_lat:
+                max_lat = lat
+        seen += len(points)
+
+    def _flush():
+        nonlocal pending
+        if not pending:
+            return
+        points = pending
+        pending = []
+        if bulk is not None:
+            result = bulk(source, "EPSG:4326", points)
+            if result is None:          # backend que muta in-place
+                result = points
+            result = list(result)
+            if len(result) != len(points):
+                raise PopulationError(
+                    "3D-GloBFP: el backend de CRS devolvió "
+                    f"{len(result)} coordenadas transformadas para "
+                    f"{len(points)} vértices al calcular el bbox del "
+                    "escenario; revisá la transformación.")
+            _consume(points, result)
+        else:
+            _consume(points, [
+                backend.transform(x, y, source, "EPSG:4326")
+                for x, y in points])
+
+    def _add(x, y):
+        pending.append((float(x), float(y)))
+        if len(pending) >= _REPROJECT_CHUNK_VERTICES:
+            _flush()
+
+    try:
+        for r in radios or ():
+            for x, y in sp.get_coordinates(r.polygon):
+                _add(x, y)
+        for b in buildings or ():
+            poly = b.polygon
+            if poly is None or poly.is_empty:
+                continue
+            xmin, ymin, xmax, ymax = sp.bounds(poly)
+            for x, y in ((xmin, ymin), (xmax, ymin),
+                         (xmax, ymax), (xmin, ymax)):
+                _add(x, y)
+        _flush()
+    except PopulationError:
+        raise
+    except NoCrsBackendError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no hay backend de CRS para calcular el bbox del "
+            f"escenario en WGS84 desde {source!r} ({exc}); dentro de QGIS el "
+            "backend se registra solo; en la CLI instala pyproj.") from exc
+    except CrsError as exc:
+        raise PopulationError(
+            f"3D-GloBFP: no se pudo calcular el bbox del escenario en WGS84 "
+            f"desde {source!r} ({exc}); revisá que el CRS sea válido.") \
+            from exc
+    except Exception as exc:  # noqa: BLE001 - backend/CRS roto
+        raise PopulationError(
+            "3D-GloBFP: no se pudo calcular el bbox del escenario en WGS84 "
+            f"desde {source!r} ({type(exc).__name__}: {exc}); revisá que el "
+            "CRS sea válido.") from exc
+    if seen == 0:
+        return None
+    eps = 1e-6
+    return (min_lon - eps, min_lat - eps,
+            max_lon + eps, max_lat + eps)
+
+
+#: `_coords_look_geographic` se consolidó en `matsimkit.crs.plausible_wgs84`:
+#: para coord no vacías, `max(|x|) <= 180 y max(|y|) <= 90` es exactamente
+#: `all(plausible_wgs84(x, y))` (mismos bordes inclusivos y NaN ⇒ False).
 
 
 def _crs_gate(inputs, radios, buildings):
@@ -1681,7 +1929,8 @@ def _crs_gate(inputs, radios, buildings):
         xmin, ymin, xmax, ymax = sp.bounds(geom)
         coords.append((xmin, ymin))
         coords.append((xmax, ymax))
-    if _coords_look_geographic(coords):
+    if coords and all(
+            plausible_wgs84(float(x), float(y)) for x, y in coords):
         raise PopulationError(
             "CRS-002: las coordenadas de los edificios parecen grados "
             "(|x| ≤ 180 y |y| ≤ 90): la capa no está reproyectada al CRS "
@@ -1706,9 +1955,12 @@ def _cancel_checker(task):
 def _check_cancelled(task) -> None:
     """Aborta el pipeline si el `QgsTask` fue cancelado (hito de etapa).
 
-    Nunca escribe salida a medias: la excepción sale ANTES de la escritura
-    (`write_population` es la última etapa). Headless (``task=None``) es
-    no-op.
+    Nunca escribe salida a medias: los chequeos de etapa salen ANTES de la
+    escritura y `write_population` recibe además `should_cancel`, que se
+    consulta INMEDIATAMENTE antes del `os.replace` atómico (si cancela se
+    borra el temporal y no queda salida). Una cancelación después del
+    reemplazo ya no se observa (la escritura es exitosa; ventana residual
+    igual que el swap del tile). Headless (``task=None``) es no-op.
     """
     checker = _cancel_checker(task)
     if checker is not None and checker():
@@ -1729,8 +1981,15 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     omisiones/notes van a ``report["warnings"]``. Sin variables INDEC el
     resultado es el histórico (semilla uniforme 1-4, planes home únicos).
 
-    ``task``: `QgsTask` opcional para reportar progreso (setProgress); nunca
-    se consulta Qt desde aquí salvo ese setter seguro.
+    ``task``: `QgsTask` opcional para reportar progreso (setProgress) y
+    cancelación; nunca se consulta Qt desde aquí salvo esos setters seguros.
+    Cancelar en cualquier punto anterior al reemplazo atómico de
+    `write_population` deja `PopulationError` sin population.xml.gz; una
+    cancelación posterior al replace se considera éxito (ventana residual).
+
+    El bbox GloBFP que se pasa al lector cubre el ESCENARIO COMPLETO
+    (unión radios ∪ edificios): un edificio fuera del bbox de radios conserva
+    su altura del tile.
 
     Devuelve ``{"population_path", "report": {"allocation", "counts",
     "warnings", "ipu"}}``. Levanta `PopulationError`/``ValueError``/
@@ -1761,8 +2020,18 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     # apply_heights sobre TODOS los edificios, luego classify.
     globfp_notes: list[str] = []
     _check_cancelled(task)
+    bbox_wgs84 = None
+    if str(inputs.globfp_shp or "").strip():
+        crs_name = str(inputs.crs or "").strip()
+        if not is_geographic_crs(crs_name):
+            # bbox del escenario completo (radios ∪ edificios): apply_heights
+            # se aplica a TODOS los edificios, no solo a los que caen en radios
+            bbox_wgs84 = _scenario_bbox_wgs84(
+                radios, crs_name, buildings=buildings)
     records = prepare_globfp_records(
-        inputs, globfp_notes, should_cancel=should_cancel)
+        inputs, globfp_notes, should_cancel=should_cancel,
+        bbox_wgs84=bbox_wgs84,
+        progress=lambda pct: progress(int(pct * 0.05)))
     _check_cancelled(task)
     if records is not None:
         enriched, heights_report = apply_heights(
@@ -1782,6 +2051,15 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         f.name: getattr(result.report, f.name)
         for f in dc_fields(result.report)
     }
+    building_sources: dict[str, int] = {}
+    for building in buildings:
+        building_sources[building.source] = \
+            building_sources.get(building.source, 0) + 1
+    n_buildings = len(buildings)
+    buildings_apt = len(apt)
+    # referencias muertas tras la asignación: liberar el pico de RAM antes
+    # de sintetizar hogares y planes
+    del buildings, enriched, records, apt
     _check_cancelled(task)
 
     # ---- H4: composición -------------------------------------------------
@@ -1823,6 +2101,8 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
     for sh in synthetic:
         hh_by_zone.setdefault(sh.zone_id, []).append(sh.hh_id)
         persons_total += len(sh.members)
+    households_total = len(synthetic)
+    del synthetic
     _check_cancelled(task)
     places = allocate_households(result, hh_by_zone, rng=rng)
     _check_cancelled(task)
@@ -1858,58 +2138,72 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         attractors = base_attractors
     zone_points = representative_points(radios)
     _check_cancelled(task)
-    try:
-        plans: list[PersonPlan] = assign_destinations(
-            places, households, od=od, attractors=attractors,
-            zone_points=zone_points, rng=rng, typicals=None,
-            should_cancel=should_cancel)
-    except ActivityAssignmentCancelled as exc:
-        raise PopulationError(POPULATION_CANCELLED_MSG) from exc
-    _check_cancelled(task)
+    # H3 en streaming hacia H1: `iter_assign_destinations` itera exactamente
+    # igual que `assign_destinations` (sorted(places) → personas en orden),
+    # así el XML, la secuencia de rng y los estadísticos son idénticos, pero
+    # no se materializa la lista de planes (1.45M) en RAM. El wrapper acumula
+    # actividades/modos al vuelo para el reporte.
+    plan_activities: dict[str, int] = {}
+    plan_modes: dict[str, int] = {}
+    plan_count = 0
+    all_home_only = True
+
+    def _plan_stream():
+        nonlocal plan_count, all_home_only
+        for plan in iter_assign_destinations(
+                places, households, od=od, attractors=attractors,
+                zone_points=zone_points, rng=rng, typicals=None,
+                should_cancel=should_cancel,
+                progress=lambda pct: progress(60 + int(pct * 0.25))):
+            plan_count += 1
+            if len(plan.plan) != 1:
+                all_home_only = False
+            for element in plan.plan:
+                activity_type = getattr(element, "type", None)
+                if activity_type is not None:
+                    plan_activities[activity_type] = \
+                        plan_activities.get(activity_type, 0) + 1
+                    continue
+                mode = getattr(element, "mode", None)
+                if mode is not None:
+                    plan_modes[mode] = plan_modes.get(mode, 0) + 1
+            yield plan
 
     # ---- H1: escritura -----------------------------------------------------
-    progress(85, "escribiendo population.xml.gz")
+    # El progreso de escritura lo emite el streaming de H3 (60..85 %);
+    # no se emite un 85 fijo antes para no retroceder el porcentaje.
     _check_cancelled(task)
     out_dir = str(inputs.out_dir or "").strip()
     if not out_dir:
         raise PopulationError(
             "Falta la carpeta de salida del population.xml.gz.")
     _check_cancelled(task)
-    path = write_population(
-        os.path.join(out_dir, "population.xml"), plans,
-        crs=str(inputs.crs), compression="gz")
+    try:
+        path = write_population(
+            os.path.join(out_dir, "population.xml"), _plan_stream(),
+            crs=str(inputs.crs), compression="gz",
+            should_cancel=should_cancel)
+    except (ActivityAssignmentCancelled, PopulationWriteCancelled) as exc:
+        raise PopulationError(POPULATION_CANCELLED_MSG) from exc
+    # Sin _check_cancelled posterior: write_population consultó should_cancel
+    # justo antes del os.replace atómico; si canceló, no hay salida.
+    progress(100, "población escrita")
 
     counts = {
         "radios": len(radios),
-        "buildings": len(buildings),
-        "buildings_apt": len(apt),
-        "households": len(synthetic),
+        "buildings": n_buildings,
+        "buildings_apt": buildings_apt,
+        "households": households_total,
         "persons": persons_total,
-        "plans": len(plans),
+        "plans": plan_count,
         "households_ubicados": len(places),
         "od_rows": sum(len(m) for m in (od or {}).values()),
     }
-    plan_activities: dict[str, int] = {}
-    plan_modes: dict[str, int] = {}
-    for plan in plans:
-        for element in plan.plan:
-            activity_type = getattr(element, "type", None)
-            if activity_type is not None:
-                plan_activities[activity_type] = \
-                    plan_activities.get(activity_type, 0) + 1
-                continue
-            mode = getattr(element, "mode", None)
-            if mode is not None:
-                plan_modes[mode] = plan_modes.get(mode, 0) + 1
-    building_sources: dict[str, int] = {}
-    for building in buildings:
-        building_sources[building.source] = \
-            building_sources.get(building.source, 0) + 1
     if not od:
         warnings.append(
             "Sin matriz OD: destinos por modelo gravitario "
             "(d0 = 5 km trabajo / 2 km educación).")
-    if all(len(p.plan) == 1 for p in plans) and plans:
+    if plan_count and all_home_only:
         warnings.append(
             "Todos los planes son de actividad única 'home': no hay "
             "empleados ni estudiantes en la semilla (mapeá variables INDEC "
@@ -1939,7 +2233,7 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         "heights": dict(heights_report.height_sources)
         if heights_report is not None else {},
         "plan_summary": {
-            "plans": len(plans),
+            "plans": plan_count,
             "activities": plan_activities,
             "modes": plan_modes,
         },

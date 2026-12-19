@@ -42,12 +42,18 @@ import os
 import shutil
 import stat
 import sysconfig
-import threading
 import zipfile
 from dataclasses import dataclass
 from typing import Iterable, Mapping
 from xml.sax.saxutils import quoteattr
 
+from .crs import (  # noqa: F401 - re-export histórico de is_geographic_crs
+    _GEOGRAPHIC_EPSG,
+    _KNOWN_PROJ4,
+    _OSR_LOCK,
+    _host_osr,
+    is_geographic_crs,
+)
 from .model import parse_epsg
 
 #: Herramientas soportadas (valores estables para `QgsSettings`).
@@ -92,22 +98,6 @@ PT2MATSIM_RELEASE = "26.12.1"
 PT2MATSIM_JAR_URL = (
     "https://repo.matsim.org/repository/matsim/org/matsim/pt2matsim/"
     f"{PT2MATSIM_RELEASE}/pt2matsim-{PT2MATSIM_RELEASE}-shaded.jar")
-
-#: Códigos EPSG geográficos habituales (lat/lon). Un CRS geográfico en MATSim
-#: produce longitudes/velocidades sin sentido; se rechaza antes de lanzar.
-_GEOGRAPHIC_EPSG = {4326, 4258, 4269, 4277, 4283, 4171, 4322, 4979}
-
-#: EPSG proyectados conocidos → definición proj4 para ``netconvert --proj``.
-_KNOWN_PROJ4 = {
-    2154: ("+proj=lcc +lat_0=46.5 +lon_0=3 +lat_1=49 +lat_2=44 "
-           "+x_0=700000 +y_0=6600000 +ellps=GRS80 "
-           "+towgs84=0,0,0,0,0,0,0 +units=m +no_defs"),
-    3035: ("+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 "
-           "+ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"),
-    3857: ("+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 "
-           "+x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +wktext "
-           "+no_defs"),
-}
 
 
 #: ``wayDefaultParams`` de ``OsmConverterConfigGroup.createDefaultConfig()``
@@ -436,59 +426,8 @@ def check_netconvert(netconvert_exe=None,
 
 
 # -------------------------------------------------------------------- CRS
-
-#: Serializa las llamadas a osr hechas desde el núcleo (osr no es thread-safe;
-#: el diálogo las lanza en la GUI y `build_conversion_plan` en el QgsTask).
-_OSR_LOCK = threading.Lock()
-
-
-def _host_osr():
-    """``(osr, lock)`` del anfitrión (QGIS) si matsimkit recibió ese backend.
-
-    Dentro de QGIS el plugin registra ``OsrCrsBackend`` con
-    ``matsimkit.crs.set_backend``: es el PROJ del propio proceso. Usarlo aquí
-    evita importar pyproj en el diálogo OSM (dos runtimes PROJ en el mismo
-    proceso → ``access violation``). En la CLI el backend es pyproj y este
-    helper devuelve ``None``; sin pyproj ni osr, también.
-
-    El import de osgeo es perezoso y tolerante: matsimkit no depende de GDAL
-    (igual que ``lxml`` en :mod:`matsimkit.compress`). Solo se usa si está.
-    Devuelve además el lock del backend (``OsrCrsBackend.lock``) para
-    serializar TODAS las llamadas osr del proceso con un único lock; el
-    backend comparte ese objeto con el lock de sus propias transformaciones.
-    Sin backend osr, ``(None, None)``.
-    """
-    try:
-        from .crs import get_backend
-
-        backend = get_backend()
-    except Exception:  # noqa: BLE001 - sin backend se sigue con pyproj
-        return None, None
-    if backend is None or getattr(backend, "name", "") != "osr":
-        return None, None
-    try:
-        from osgeo import osr
-    except Exception:  # noqa: BLE001 - import roto no tumba el slot llamador
-        return None, None
-    return osr, getattr(backend, "lock", None)
-
-
-def _osr_is_geographic(osr, text: str, lock) -> bool | None:
-    """``is_geographic_crs`` con el osr del anfitrión (``None`` si duda)."""
-    if lock is None:
-        lock = _OSR_LOCK
-    try:
-        with lock:
-            srs = osr.SpatialReference()
-            if srs.SetFromUserInput(text) != 0:
-                return None
-            if srs.IsGeographic():
-                return True
-            if srs.IsProjected():
-                return False
-    except Exception:  # noqa: BLE001 - motor del anfitrión o CRS inválido
-        return None
-    return None
+# `is_geographic_crs`, `_host_osr` y los EPSG conocidos viven en
+# `matsimkit.crs` (fuente única; aquí se re-exporta `is_geographic_crs`).
 
 
 def _osr_proj4(osr, text: str, lock) -> str:
@@ -510,36 +449,6 @@ def _osr_proj4(osr, text: str, lock) -> str:
     if not proj:
         raise ValueError("sin definición proj4")
     return proj
-
-
-def is_geographic_crs(crs: str) -> bool | None:
-    """True/False si se puede determinar; ``None`` si el CRS es desconocido."""
-    text = str(crs or "").strip()
-    if not text:
-        return None
-    if text.upper() in ("WGS84", "WGS 84", "EPSG:4326"):
-        return True
-    epsg = parse_epsg(text)
-    if epsg is not None:
-        if epsg in _GEOGRAPHIC_EPSG:
-            return True
-        if epsg in _KNOWN_PROJ4 or 32601 <= epsg <= 32660 \
-                or 32701 <= epsg <= 32760 or 25828 <= epsg <= 25838:
-            return False
-    osr, lock = _host_osr()
-    if osr is not None:
-        return _osr_is_geographic(osr, text, lock)
-    try:  # pyproj es opcional (extra "fast"); backend de la CLI.
-        import pyproj
-
-        obj = pyproj.CRS.from_user_input(text)
-    except Exception:  # noqa: BLE001 - dependencia opcional o CRS inválido
-        return None
-    if obj.is_geographic:
-        return True
-    if obj.is_projected:
-        return False
-    return None
 
 
 def _validate_projected(crs: str) -> str:

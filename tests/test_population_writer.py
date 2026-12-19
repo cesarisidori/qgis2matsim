@@ -15,7 +15,8 @@ import pytest
 from matsimkit import Scenario
 from matsimkit.io.readers import population_rows_stream
 from matsimkit.population_writer import (Act, InvalidPlanError, Leg,
-                                         PersonPlan, write_population)
+                                         PersonPlan, PopulationWriteCancelled,
+                                         write_population)
 from matsimkit.validation import ValidationCtx, run_rules
 
 POP_RULES = [f"POP-{i:03d}" for i in range(1, 7)]
@@ -227,6 +228,53 @@ def test_mid_stream_failure_dest_untouched(tmp_path):
     assert not os.path.exists(dest)
     leftovers = [f for f in os.listdir(tmp_path)]
     assert all(not f.startswith(".mk_popw_") for f in leftovers)
+
+
+def test_should_cancel_antes_del_replace_no_deja_salida_ni_temporal(
+        tmp_path):
+    dest = tmp_path / "pop.xml"
+    seen = {"calls": 0}
+
+    def should_cancel():
+        seen["calls"] += 1
+        return True
+
+    with pytest.raises(PopulationWriteCancelled, match="cancelada"):
+        write_population(str(dest), [_person()],
+                         should_cancel=should_cancel)
+    assert seen["calls"] == 1
+    assert not dest.exists()
+    leftovers = [f for f in os.listdir(tmp_path) if f.startswith(".mk_popw_")]
+    assert leftovers == []
+
+
+def test_cancelacion_a_mitad_del_streaming_no_escribe_salida(tmp_path):
+    dest = tmp_path / "pop.xml"
+    flag = {"cancel": False, "yielded": 0}
+
+    def persons():
+        yield _person("p1")
+        flag["yielded"] += 1
+        flag["cancel"] = True
+        yield _person("p2")
+        flag["yielded"] += 1
+
+    with pytest.raises(PopulationWriteCancelled, match="cancelada"):
+        write_population(str(dest), persons(),
+                         should_cancel=lambda: flag["cancel"])
+    assert flag["yielded"] == 2       # el stream terminó antes del replace
+    assert not dest.exists()
+    leftovers = [f for f in os.listdir(tmp_path) if f.startswith(".mk_popw_")]
+    assert leftovers == []
+
+
+def test_should_cancel_false_salida_identica_sin_callback(tmp_path):
+    persons = [_person("a"), _person("b")]
+    a = write_population(str(tmp_path / "a.xml"), persons)
+    b = write_population(str(tmp_path / "b.xml"), persons,
+                         should_cancel=lambda: False)
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        assert fa.read() == fb.read()
 
 
 def test_existing_dest_untouched_on_failure(tmp_path):

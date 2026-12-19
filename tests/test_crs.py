@@ -130,6 +130,23 @@ def test_epsg_of_concurrente_bajo_lock():
     assert failures == []
 
 
+def test_is_geographic_crs_vive_en_crs_y_osm_import_reexporta():
+    from matsimkit import osm_import
+
+    assert crs_mod.is_geographic_crs is osm_import.is_geographic_crs
+    assert crs_mod.is_geographic_crs("EPSG:4326") is True
+    assert crs_mod.is_geographic_crs("EPSG:32719") is False
+    assert crs_mod.is_geographic_crs("") is None
+
+
+def test_plausible_wgs84_bordes_inclusivos_y_nan():
+    assert crs_mod.plausible_wgs84(-180.0, -90.0)
+    assert crs_mod.plausible_wgs84(180.0, 90.0)
+    assert not crs_mod.plausible_wgs84(180.001, 0.0)
+    assert not crs_mod.plausible_wgs84(0.0, 90.001)
+    assert not crs_mod.plausible_wgs84(float("nan"), 0.0)
+
+
 def test_warmup_pyproj_inicializa_proj_en_el_hilo_caller():
     """El warm-up no lanza y una segunda llamada sigue funcionando."""
     if importlib.util.find_spec("osgeo") is None:

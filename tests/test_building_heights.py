@@ -479,6 +479,88 @@ def test_read_un_anillo_vectorizado_igual_a_polygon(tmp_path):
 # Escala: 20 000 edificios × 5 000 registros < 3 s
 # --------------------------------------------------------------------------- #
 
+def test_read_dbf_decodes_only_requested_fields(tmp_path):
+    from matsimkit.building_heights import _read_dbf
+
+    fields = (("height", "N", 10, 3), ("bid", "C", 12, 0),
+              ("ruido", "C", 20, 0))
+    shp = _tile(tmp_path, [_box_rings(0, 0, 10, 10)],
+                [{"height": "9.5", "bid": "abc", "ruido": "x" * 10}],
+                fields=fields)
+    all_fields, rows = _read_dbf(str(tmp_path / "tile.dbf"),
+                                 keep_fields={"height"})
+    assert [f.name for f in all_fields] == ["height", "bid", "ruido"]
+    assert list(rows[0]) == ["height"]
+    assert rows[0]["height"].strip() == "9.5"
+    recs = read_globfp_shapefile(shp, bid_field="bid")
+    assert len(recs) == 1 and recs[0].bid == "abc"
+    assert recs[0].height_m == 9.5
+
+
+def test_read_bbox_discards_outside_and_matches_full_bbox(tmp_path):
+    shp = _tile(tmp_path,
+                [_box_rings(0, 0, 10, 10),
+                 _box_rings(100, 100, 110, 110)],
+                [{"height": "9.0"}, {"height": "15.0"}])
+    base = read_globfp_shapefile(shp)
+    full = read_globfp_shapefile(
+        shp, bbox_wgs84=(-50.0, -50.0, 200.0, 200.0))
+    assert [r.bid for r in full] == [r.bid for r in base]
+    assert [r.height_m for r in full] == [r.height_m for r in base]
+    assert [r.polygon.wkb for r in full] == [r.polygon.wkb for r in base]
+    clipped = read_globfp_shapefile(
+        shp, bbox_wgs84=(-5.0, -5.0, 20.0, 20.0))
+    assert [r.bid for r in clipped] == ["globfp:1"]
+    assert clipped[0].height_m == 9.0
+    with pytest.raises(ValueError, match="bbox_wgs84"):
+        read_globfp_shapefile(shp, bbox_wgs84=(10.0, 0.0, 0.0, 10.0))
+
+
+def test_read_corrupt_single_ring_isolated_goes_to_notes(tmp_path):
+    nan = float("nan")
+    corrupt = [[(nan, 0.0), (1.0, 0.0), (1.0, 1.0), (nan, 0.0)]]
+    shp = _tile(tmp_path,
+                [_box_rings(0, 0, 10, 10), corrupt,
+                 _box_rings(20, 0, 30, 10)],
+                [{"height": "9.0"}, {"height": "8.0"},
+                 {"height": "7.0"}])
+    notes: list[str] = []
+    recs = read_globfp_shapefile(shp, notes=notes)
+    assert [r.bid for r in recs] == ["globfp:1", "globfp:3"]
+    assert [r.height_m for r in recs] == [9.0, 7.0]
+    assert len(notes) == 1 and "GH-W002" in notes[0]
+    assert "registro 2" in notes[0] and "anillo corrupto" in notes[0]
+
+
+def test_apply_heights_record_areas_lazy_only_for_hits(monkeypatch):
+    import matsimkit.building_heights as bh
+
+    records = [
+        GlobfpRecord(f"g{i}", _box(i * 20.0, 0.0, 5.0, 5.0), 9.0)
+        for i in range(60)
+    ]
+    buildings = [_bld("b1", 30 * 20.0, 0.0, area=16.0)]
+    counted = {"n": 0}
+
+    class _Proxy:
+        def __getattr__(self, name):
+            if name == "strtree":
+                import shapely.strtree as st
+                return st
+            return getattr(shapely, name)
+
+        def area(self, geom):
+            if any(geom is rec.polygon for rec in records):
+                counted["n"] += 1
+            return shapely.area(geom)
+
+    monkeypatch.setattr(bh, "_shapely", lambda: _Proxy())
+    out, rep = apply_heights(buildings, records=records)
+    assert out[0].source == "globfp" and rep.globfp == 1
+    assert counted["n"] == 1, (
+        "solo debe calcularse el área del registro que realmente es candidato")
+
+
 def test_escala_20k_edificios_5k_registros():
     step = 12.0
     buildings = [

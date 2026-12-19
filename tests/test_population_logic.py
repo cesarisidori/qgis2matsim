@@ -198,13 +198,13 @@ def test_suggest_zone_fields_generic_layers_and_alias_priority():
 def test_run_pipeline_without_attractor_layer_omits_report_key(
         tmp_path, monkeypatch):
     captured = {}
-    original = pl.assign_destinations
+    original = pl.iter_assign_destinations
 
     def spy(*args, **kwargs):
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "assign_destinations", spy)
+    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
     assert "attractors" not in result["report"]
     # fallback de población por radio intacto
@@ -215,13 +215,13 @@ def test_run_pipeline_without_attractor_layer_omits_report_key(
 def test_run_pipeline_partial_attractor_field_uses_population_fallback(
         tmp_path, monkeypatch):
     captured = {}
-    original = pl.assign_destinations
+    original = pl.iter_assign_destinations
 
     def spy(*args, **kwargs):
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "assign_destinations", spy)
+    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(
         tmp_path, attractors={"R1": 10.0}), rng_seed=7)
     assert captured["attractors"] == {"R1": 10.0, "R2": 50.0}
@@ -231,13 +231,13 @@ def test_run_pipeline_partial_attractor_field_uses_population_fallback(
 def test_run_pipeline_attractors_override_field_and_report_counts(
         tmp_path, monkeypatch):
     captured = {}
-    original = pl.assign_destinations
+    original = pl.iter_assign_destinations
 
     def spy(*args, **kwargs):
         captured["attractors"] = dict(kwargs.get("attractors") or {})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "assign_destinations", spy)
+    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
     radios = [_radio("R1", 0.0, 0.0, 100), _radio("R2", 1000.0, 0.0, 50)]
     features = (
         {"category": "hospital", "capacity": 500.0,
@@ -600,14 +600,14 @@ def test_run_pipeline_indec_seed_none_reaches_education(tmp_path):
 def test_run_pipeline_without_indec_variables_keeps_home_only_plans(
         tmp_path, monkeypatch):
     captured = {}
-    original = pl.assign_destinations
+    original = pl.iter_assign_destinations
 
     def spy(*args, **kwargs):
-        plans = original(*args, **kwargs)
+        plans = list(original(*args, **kwargs))
         captured["plans"] = plans
-        return plans
+        return iter(plans)
 
-    monkeypatch.setattr(pl, "assign_destinations", spy)
+    monkeypatch.setattr(pl, "iter_assign_destinations", spy)
     result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7)
     report = result["report"]
     assert report["spec_dims"] == {"hh_size": "households"}
@@ -969,17 +969,17 @@ def _fake_cancel_task():
 def test_run_pipeline_cancela_durante_assign_destinations_sin_escritura(
         tmp_path, monkeypatch):
     task = _fake_cancel_task()
-    original = pl.assign_destinations
+    original = pl.iter_assign_destinations
     seen = {"returned": False}
 
     def wrapped(*args, **kwargs):
         assert kwargs.get("should_cancel") is not None
         task.cancelled = True
-        result = original(*args, **kwargs)
-        seen["returned"] = True
-        return result
+        for plan in original(*args, **kwargs):
+            seen["returned"] = True
+            yield plan
 
-    monkeypatch.setattr(pl, "assign_destinations", wrapped)
+    monkeypatch.setattr(pl, "iter_assign_destinations", wrapped)
     with pytest.raises(pl.PopulationError,
                        match=pl.POPULATION_CANCELLED_MSG):
         pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
@@ -1041,11 +1041,12 @@ def test_prepare_globfp_records_propaga_should_cancel(monkeypatch):
     monkeypatch.setattr(pl, "resolve_globfp_shp", lambda value: value)
     monkeypatch.setattr(
         pl, "read_globfp_shapefile",
-        lambda path, height_field="height", notes=None: [
+        lambda path, height_field="height", notes=None, bbox_wgs84=None: [
             pl.GlobfpRecord("r", None, 9.0)])
     seen = {}
 
-    def fake_reproject(records, src, dst, *, should_cancel=None):
+    def fake_reproject(records, src, dst, *, should_cancel=None,
+                       progress=None):
         seen["should_cancel"] = should_cancel
         return list(records)
 
@@ -1305,8 +1306,9 @@ def test_reproject_bulk_matches_legacy_wkt_bitwise():
         assert g.polygon.geom_type == e.polygon.geom_type
         assert g.polygon.wkt == e.polygon.wkt
         assert g.polygon.wkb == e.polygon.wkb
-    # un lote por registro con geometría no vacía (poly/hole/multi/coll)
-    assert len(bulk.bulk_calls) == 4
+    # todos los registros (poly/hole/multi/coll) se acumulan en UN chunk
+    # (<50k vértices) en vez de una llamada bulk por registro
+    assert bulk.bulk_calls == [35]
     assert bulk.point_calls == 0
 
 
@@ -1554,6 +1556,312 @@ def test_cached_globfp_index_does_not_cache_invalid_remote_index(
         pl.cached_globfp_index(str(cache_dir))
     assert not os.path.exists(pl.globfp_cache_path(str(cache_dir)))
     assert not cache_dir.exists() or list(cache_dir.iterdir()) == []
+
+
+def test_run_pipeline_streaming_matches_list_assign_path(
+        tmp_path, monkeypatch):
+    from matsimkit import activity_assignment as aa
+
+    a = pl.run_pipeline(_inputs(tmp_path / "a"), rng_seed=11)
+
+    def list_path(*args, **kwargs):
+        kwargs.pop("progress", None)
+        return iter(aa.assign_destinations(*args, **kwargs))
+
+    monkeypatch.setattr(pl, "iter_assign_destinations", list_path)
+    b = pl.run_pipeline(_inputs(tmp_path / "b"), rng_seed=11)
+    with gzip.open(a["population_path"], "rb") as fa:
+        ta = fa.read()
+    with gzip.open(b["population_path"], "rb") as fb:
+        tb = fb.read()
+    assert ta == tb
+    assert a["report"] == b["report"]
+
+
+def test_run_pipeline_passes_scenario_bbox_wgs84_to_globfp_reader(
+        tmp_path, monkeypatch):
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                      [{"height": "9.5"}])
+    seen = {}
+    original_read = pl.read_globfp_shapefile
+
+    def spy_read(*args, **kwargs):
+        seen["bbox"] = kwargs.get("bbox_wgs84")
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_globfp_shapefile", spy_read)
+    result = pl.run_pipeline(
+        _globfp_inputs(tmp_path, shp=shp), rng_seed=7)
+    bbox = seen["bbox"]
+    assert bbox is not None
+    assert bbox[0] <= lon0 <= bbox[2] and bbox[1] <= lat0 <= bbox[3]
+    assert bbox[2] < lon0 + 1.0 and bbox[3] < lat0 + 1.0
+    assert result["report"]["heights"].get("globfp") == 1
+
+
+def test_prepare_read_reproject_apply_with_and_without_bbox_equivalence(
+        tmp_path):
+    pytest.importorskip("pyproj", reason="reproyección GloBFP")
+    import shapely
+
+    from matsimkit.building_heights import apply_heights
+    from matsimkit.building_localization import Building
+
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                      [{"height": "9.5"}])
+    inputs = pl.PopulationInputs(crs=CRS, globfp_shp=shp)
+    no_bbox = pl.prepare_globfp_records(inputs, [])
+    full_bbox = pl.prepare_globfp_records(
+        inputs, [],
+        bbox_wgs84=(lon0 - 1.0, lat0 - 1.0, lon1 + 1.0, lat1 + 1.0))
+    assert [r.bid for r in no_bbox] == [r.bid for r in full_bbox]
+    assert [r.polygon.wkb for r in no_bbox] == [
+        r.polygon.wkb for r in full_bbox]
+    building = Building(
+        "b", shapely.box(GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+                         GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0),
+        None, None, "overture")
+    out_a, rep_a = apply_heights([building], records=no_bbox)
+    out_b, rep_b = apply_heights([building], records=full_bbox)
+    assert out_a == out_b and rep_a == rep_b
+    assert rep_a.globfp == 1
+
+
+def test_reproject_chunks_50000_vertices_bitwise():
+    import math
+
+    import shapely
+    from matsimkit import crs as mk_crs
+
+    class _ShiftBackend:
+        name = "shift-stub"
+
+        def __init__(self):
+            self.bulk_calls = []
+
+        def transform(self, x, y, src, dst):
+            return (x + 1.0, y + 2.0)
+
+        def transform_points(self, src, dst, points):
+            self.bulk_calls.append(len(points))
+            return [(x + 1.0, y + 2.0) for x, y in points]
+
+        def epsg_of(self, crs):
+            return None
+
+        def to_wkt(self, crs):
+            return ""
+
+    records = []
+    for r in range(45):
+        cx = -69.0 + r * 0.001
+        cy = -37.6
+        ring = [
+            (cx + 0.0001 * math.cos(2 * math.pi * k / 1200),
+             cy + 0.0001 * math.sin(2 * math.pi * k / 1200))
+            for k in range(1200)]
+        records.append(pl.GlobfpRecord(f"r{r}", shapely.Polygon(ring), 9.0))
+    backend = _ShiftBackend()
+    expected = _reference_reproject_legacy(
+        records, backend, "EPSG:4326", CRS)
+    mk_crs.set_backend(backend)
+    seen_progress = []
+    try:
+        got = pl.reproject_globfp_records(
+            records, "EPSG:4326", CRS,
+            progress=seen_progress.append)
+    finally:
+        mk_crs.set_backend(None)
+    assert [r.bid for r in got] == [r.bid for r in expected]
+    for g, e in zip(got, expected):
+        assert g.polygon is not None
+        assert g.polygon.wkb == e.polygon.wkb
+        assert g.height_m == e.height_m
+    total_vertices = sum(
+        len(r.polygon.exterior.coords)
+        + sum(len(inner.coords) for inner in r.polygon.interiors)
+        for r in records)
+    assert sum(backend.bulk_calls) == total_vertices
+    assert len(backend.bulk_calls) >= 2
+    assert all(n <= pl._REPROJECT_CHUNK_VERTICES
+               for n in backend.bulk_calls)
+    assert seen_progress and seen_progress[0] == 0
+    assert seen_progress[-1] == 100
+    assert seen_progress == sorted(seen_progress)
+
+
+def test_reproject_and_prepare_progress_without_output_change(tmp_path):
+    pytest.importorskip("pyproj", reason="reproyección GloBFP")
+    from matsimkit import crs as mk_crs
+
+    inner = mk_crs.require_backend()
+    records = _reproject_fixture()
+    bulk = _BulkStubBackend(inner)
+    mk_crs.set_backend(bulk)
+    try:
+        base = pl.reproject_globfp_records(records, "EPSG:4326", CRS)
+        seen = []
+
+        def boom(_pct):
+            raise RuntimeError("callback roto")
+
+        got = pl.reproject_globfp_records(
+            records, "EPSG:4326", CRS, progress=seen.append)
+    finally:
+        mk_crs.set_backend(None)
+    assert [r.polygon.wkb if r.polygon is not None else None for r in got] \
+        == [r.polygon.wkb if r.polygon is not None else None for r in base]
+    assert seen and seen[0] == 0 and seen[-1] == 100
+    assert seen == sorted(seen)
+
+    # prepare: progreso 0..100 y misma salida con/sin callback
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+        GLOBFP_X0 + 22.0, GLOBFP_Y0 + 22.0)
+    shp = _write_tile(tmp_path, [_box_rings(lon0, lat0, lon1, lat1)],
+                      [{"height": "9.5"}])
+    inputs = pl.PopulationInputs(crs=CRS, globfp_shp=shp)
+    seen_prepare = []
+    out_a = pl.prepare_globfp_records(inputs, [])
+    out_b = pl.prepare_globfp_records(
+        inputs, [], progress=seen_prepare.append)
+    assert [r.polygon.wkb for r in out_a] == [
+        r.polygon.wkb for r in out_b]
+    assert seen_prepare[0] == 0 and seen_prepare[-1] == 100
+    assert seen_prepare == sorted(seen_prepare)
+    # un callback roto no frena prepare
+    out_c = pl.prepare_globfp_records(inputs, [], progress=boom)
+    assert [r.polygon.wkb for r in out_c] == [
+        r.polygon.wkb for r in out_a]
+
+
+def test_run_pipeline_task_receives_streaming_progress(tmp_path):
+    task = _fake_cancel_task()
+    result = pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
+    assert result["report"]["counts"]["plans"] > 0
+    assert task.progress == sorted(task.progress)
+    assert all(0 <= p <= 100 for p in task.progress)
+    assert any(60 < p < 85 for p in task.progress)
+
+
+def test_run_pipeline_bbox_includes_building_outside_radio_bbox(tmp_path):
+    far_x = GLOBFP_X0 + 5000.0
+    far_y = GLOBFP_Y0 + 5000.0
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        far_x, far_y, far_x + 12.0, far_y + 12.0)
+    shp = _write_tile(tmp_path,
+                      [_box_rings(lon0, lat0, lon1, lat1)],
+                      [{"height": "27.0"}])
+    inputs = pl.PopulationInputs(
+        radios=(_radio("R1", GLOBFP_X0, GLOBFP_Y0, 100),),
+        buildings=(_building("b_far", far_x, far_y),),
+        crs=CRS, out_dir=str(tmp_path / "out"), crs_confirmed=True,
+        globfp_shp=shp)
+    result = pl.run_pipeline(inputs, rng_seed=7)
+    assert result["report"]["heights"].get("globfp") == 1
+
+
+def test_run_pipeline_crossing_border_equivalent_to_bbox_none(
+        tmp_path, monkeypatch):
+    cross_x = GLOBFP_X0 + 494.0
+    cross_y = GLOBFP_Y0 + 10.0
+    lon0, lat0, lon1, lat1 = _lonlat_of_utm(
+        cross_x, cross_y, cross_x + 12.0, cross_y + 12.0)
+    shp = _write_tile(tmp_path,
+                      [_box_rings(lon0, lat0, lon1, lat1)],
+                      [{"height": "27.0"}])
+    radios = (_radio("R1", GLOBFP_X0, GLOBFP_Y0, 100),)
+    buildings = (
+        _building("b_in", GLOBFP_X0 + 10.0, GLOBFP_Y0 + 10.0,
+                  height_m=9.0),
+        _building("b_cross", cross_x, cross_y),
+    )
+
+    def make_inputs(out_dir):
+        return pl.PopulationInputs(
+            radios=radios, buildings=buildings, crs=CRS,
+            out_dir=str(out_dir), crs_confirmed=True, globfp_shp=shp)
+
+    a = pl.run_pipeline(make_inputs(tmp_path / "a"), rng_seed=7)
+    monkeypatch.setattr(pl, "_scenario_bbox_wgs84",
+                        lambda *args, **kwargs: None)
+    b = pl.run_pipeline(make_inputs(tmp_path / "b"), rng_seed=7)
+    with gzip.open(a["population_path"], "rb") as fa:
+        ta = fa.read()
+    with gzip.open(b["population_path"], "rb") as fb:
+        tb = fb.read()
+    assert ta == tb
+    assert a["report"]["heights"] == b["report"]["heights"]
+    assert a["report"]["heights"].get("globfp") == 1
+
+
+def test_run_pipeline_cancela_entre_ultimo_yield_y_replace(
+        tmp_path, monkeypatch):
+    task = _fake_cancel_task()
+    original = pl.iter_assign_destinations
+
+    def wrapped(*args, **kwargs):
+        plans = list(original(*args, **kwargs))
+        for plan in plans:
+            yield plan
+        task.cancelled = True
+
+    monkeypatch.setattr(pl, "iter_assign_destinations", wrapped)
+    with pytest.raises(pl.PopulationError,
+                       match=pl.POPULATION_CANCELLED_MSG):
+        pl.run_pipeline(_inputs(tmp_path), rng_seed=7, task=task)
+    assert not (tmp_path / "population.xml.gz").exists()
+    assert not [f for f in os.listdir(tmp_path)
+                if f.startswith(".mk_popw_")]
+
+
+@pytest.mark.parametrize("case", ["empty", "same_crs"])
+def test_reproject_progress_early_returns_emit_0_and_100(case):
+    seen: list[int] = []
+    if case == "empty":
+        out = pl.reproject_globfp_records(
+            [], "EPSG:4326", CRS, progress=seen.append)
+        assert out == []
+    else:
+        rec = pl.GlobfpRecord("r", None, 9.0)
+        out = pl.reproject_globfp_records(
+            [rec], "EPSG:4326", "EPSG:4326", progress=seen.append)
+        assert out == [rec]
+    assert seen and seen[0] == 0 and seen[-1] == 100
+    assert seen == sorted(seen)
+
+
+def test_prepare_progress_completes_100_on_early_returns_and_empty_tile(
+        tmp_path):
+    seen: list[int] = []
+    assert pl.prepare_globfp_records(
+        pl.PopulationInputs(crs=CRS, globfp_shp=""),
+        [], progress=seen.append) is None
+    assert seen and seen[0] == 0 and seen[-1] == 100
+
+    seen_geo: list[int] = []
+    assert pl.prepare_globfp_records(
+        pl.PopulationInputs(crs="EPSG:4326", globfp_shp="x.shp"),
+        [], progress=seen_geo.append) is None
+    assert seen_geo and seen_geo[0] == 0 and seen_geo[-1] == 100
+
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    shp = _write_tile(empty_dir, [], [])
+    seen_empty: list[int] = []
+    out = pl.prepare_globfp_records(
+        pl.PopulationInputs(crs=CRS, globfp_shp=shp),
+        [], progress=seen_empty.append)
+    assert out == []
+    assert seen_empty and seen_empty[0] == 0 and seen_empty[-1] == 100
+    assert seen_empty == sorted(seen_empty)
+
 
 
 def test_cached_globfp_index_rejects_invalid_cached_url(

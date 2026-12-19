@@ -179,7 +179,8 @@ def _decode(raw: bytes) -> str:
         return raw.decode("latin-1")
 
 
-def _read_dbf(dbf_path: str) -> tuple[list[_DbfField], list[dict[str, str] | None]]:
+def _read_dbf(dbf_path: str, keep_fields=None
+              ) -> tuple[list[_DbfField], list[dict[str, str] | None]]:
     """Lee un .dbf dBase III/IV → (campos, filas como {campo: texto crudo}).
 
     Sin GDAL: cabecera de 32 bytes, descriptores de campo de 32 bytes
@@ -188,6 +189,12 @@ def _read_dbf(dbf_path: str) -> tuple[list[_DbfField], list[dict[str, str] | Non
     nunca colapso silencioso): cabecera incoherente, record_len < 1 + Σ
     anchos, campos memo/binarios ('M'/'B', exigen un .dbt que no se lee) y
     nombres de campo duplicados (case-insensitive).
+
+    `keep_fields`: colección opcional de nombres (case-insensitive) a
+    DECODIFICAR en las filas; el resto de columnas se saltea pero se siguen
+    validando y contabilizando en `record_len`. ``None`` decodifica todas.
+    Los descriptores devueltos son SIEMPRE todos los campos del .dbf (para
+    mensajes de error y búsqueda de nombres).
     """
     who = f"{dbf_path}"
     with open(dbf_path, "rb") as fh:
@@ -248,6 +255,8 @@ def _read_dbf(dbf_path: str) -> tuple[list[_DbfField], list[dict[str, str] | Non
             f"{who}: .dbf truncado: declara {n_records} registros pero el "
             "cuerpo es más corto; volvé a descargar el tile.")
     widths = [f.length for f in fields]
+    wanted = (None if keep_fields is None
+              else {str(name).lower() for name in keep_fields})
     rows: list[dict[str, str] | None] = []
     for r in range(n_records):
         rec = data[header_len + r * record_len:
@@ -258,7 +267,8 @@ def _read_dbf(dbf_path: str) -> tuple[list[_DbfField], list[dict[str, str] | Non
         values: dict[str, str] = {}
         off = 1
         for f, w in zip(fields, widths):
-            values[f.name] = _decode(rec[off:off + w])
+            if wanted is None or f.name.lower() in wanted:
+                values[f.name] = _decode(rec[off:off + w])
             off += w
         rows.append(values)
     return fields, rows
@@ -425,13 +435,24 @@ def _read_shp_records(shp_path: str, notes: list[str] | None
 # Lectura combinada SHP + DBF
 # --------------------------------------------------------------------------- #
 
-def _single_ring_geometries(geometries, n: int, sp):
+#: Tamaño de lote al construir en bloque los Polygon de un anillo.
+_SINGLE_RING_BATCH = 2048
+
+
+def _single_ring_geometries(geometries, n: int, sp, indices=None):
     """shapely 2: construye en BLOQUE los ``Polygon`` de registros de 1 anillo.
 
-    Devuelve una lista de largo ``n`` (``None`` para registros multi-anillo o
-    sin geometría), o ``None`` si shapely < 2 o la construcción en bloque
-    falla — el llamador usa entonces `_rings_to_geom` por registro, con el
+    Devuelve una lista de largo ``n`` (``None`` para registros multi-anillo,
+    sin geometría o con anillo corrupto), o ``None`` si shapely < 2 / falta
+    numpy — el llamador usa entonces `_rings_to_geom` por registro, con el
     MISMO comportamiento y errores que antes.
+
+    La construcción vectorizada se hace en LOTES (`_SINGLE_RING_BATCH`): si
+    un lote se rechaza (p. ej. un anillo corrupto), se reintenta anillo por
+    anillo DENTRO de ese lote; los anillos válidos se construyen y el
+    corrupto queda ``None`` (el error aislado va a notas del lector, no
+    invalida el tile entero). Si `indices` no es None, solo se materializan
+    esos registros (usado por el filtro de bbox).
 
     Solo se vectoriza el caso de UN anillo: `_rings_to_geom` devuelve ahí
     ``Polygon(rings[0])`` sin análisis de paridad, y
@@ -444,32 +465,98 @@ def _single_ring_geometries(geometries, n: int, sp):
     polygons = getattr(sp, "polygons", None)
     if linearrings is None or polygons is None:     # shapely < 2
         return None
-    positions: list[int] = []
-    lengths: list[int] = []
-    flat: list[tuple[float, float]] = []
+    selected = None if indices is None else {int(i) for i in indices}
+    entries: list[tuple[int, list]] = []
     for i in range(n):
+        if selected is not None and i not in selected:
+            continue
         rings, _stype = geometries[i]
         if rings is None or len(rings) != 1:
             continue
-        positions.append(i)
-        ring = rings[0]
-        lengths.append(len(ring))
-        flat.extend(ring)
-    if not positions:
+        entries.append((i, rings[0]))
+    if not entries:
         return [None] * n
     try:
         import numpy as np      # import perezoso (shapely 2 ya lo requiere)
-        coords = np.asarray(flat, dtype=float)
-        indices = np.repeat(
-            np.arange(len(positions), dtype=np.int32), lengths)
-        shell_rings = linearrings(coords, indices=indices)
-        polys = polygons(shell_rings)
-    except Exception:  # noqa: BLE001 - shapely 2 ausente o anillo corrupto
+    except Exception:  # noqa: BLE001 - sin numpy, camino por registro
         return None
-    out = [None] * n
-    for i, poly in zip(positions, polys):
-        out[i] = poly
+    out: list = [None] * n
+    for start in range(0, len(entries), _SINGLE_RING_BATCH):
+        batch = entries[start:start + _SINGLE_RING_BATCH]
+        positions = [i for i, _ring in batch]
+        lengths = [len(ring) for _i, ring in batch]
+        flat = [pt for _i, ring in batch for pt in ring]
+        try:
+            coords = np.asarray(flat, dtype=float)
+            idx = np.repeat(
+                np.arange(len(batch), dtype=np.int32), lengths)
+            shell_rings = linearrings(coords, indices=idx)
+            polys = polygons(shell_rings)
+            for i, poly in zip(positions, polys):
+                out[i] = poly
+            continue
+        except Exception:  # noqa: BLE001 - lote con algún anillo corrupto
+            pass
+        # Reintento anillo por anillo dentro del lote: los válidos se
+        # conservan; el corrupto queda None y el lector lo reporta en notes.
+        for i, ring in batch:
+            try:
+                coords = np.asarray(ring, dtype=float)
+                indices = np.zeros(len(ring), dtype=np.int32)
+                shell_rings = linearrings(coords, indices=indices)
+                out[i] = polygons(shell_rings)[0]
+            except Exception:  # noqa: BLE001 - anillo aislado corrupto
+                out[i] = None
     return out
+
+
+def _normalize_bbox_wgs84(bbox):
+    """Valida `bbox_wgs84` (xmin, ymin, xmax, ymax) o devuelve None."""
+    if bbox is None:
+        return None
+    try:
+        xmin, ymin, xmax, ymax = (float(v) for v in bbox)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "read_globfp_shapefile: bbox_wgs84 debe ser una tupla "
+            f"(xmin, ymin, xmax, ymax) de 4 números; llegó {bbox!r}.") from exc
+    if not all(math.isfinite(v) for v in (xmin, ymin, xmax, ymax)):
+        raise ValueError(
+            f"read_globfp_shapefile: bbox_wgs84 con valores no finitos "
+            f"({bbox!r}).")
+    if xmin > xmax or ymin > ymax:
+        raise ValueError(
+            f"read_globfp_shapefile: bbox_wgs84 invertido ({bbox!r}); se "
+            "esperaba (xmin, ymin, xmax, ymax).")
+    return xmin, ymin, xmax, ymax
+
+
+def _rings_in_bbox(rings, bbox) -> bool:
+    """¿La bbox de los anillos crudos intersecta `bbox` (inclusive)?
+
+    Anillos vacíos o con coordenadas no finitas se conservan (True): el
+    llamador emitirá la nota correspondiente; el filtro solo descarta
+    polígonos claramente fuera del escenario.
+    """
+    bxmin, bymin, bxmax, bymax = bbox
+    rxmin = rymin = math.inf
+    rxmax = rymax = -math.inf
+    for ring in rings:
+        for x, y in ring:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return True
+            if x < rxmin:
+                rxmin = x
+            if x > rxmax:
+                rxmax = x
+            if y < rymin:
+                rymin = y
+            if y > rymax:
+                rymax = y
+    if rxmin == math.inf:
+        return True
+    return not (rxmax < bxmin or rxmin > bxmax
+                or rymax < bymin or rymin > bymax)
 
 
 def read_globfp_shapefile(
@@ -479,6 +566,7 @@ def read_globfp_shapefile(
     bid_field: str | None = None,
     crs: str = "EPSG:4326",
     notes: list[str] | None = None,
+    bbox_wgs84: tuple[float, float, float, float] | None = None,
 ) -> list[GlobfpRecord]:
     """Lee un tile 3D-GloBFP (.shp + .dbf, SIN GDAL) → `GlobfpRecord`s.
 
@@ -496,16 +584,27 @@ def read_globfp_shapefile(
     - `notes`: lista opcional donde se acumulan notas (GH-W001 altura
       inválida omitida, GH-W002 geometría no utilizable, GH-W003 .shp/.dbf
       desalineados).
+    - `bbox_wgs84`: bbox opcional ``(xmin, ymin, xmax, ymax)`` en WGS84 del
+      **escenario completo (radios + edificios)**; los registros cuyo
+      polígono (anillos crudos del .shp) cae totalmente fuera se descartan
+      ANTES de construir geometrías shapely. ``None`` mantiene el
+      comportamiento idéntico al histórico; un bbox que contiene todo el
+      escenario da la MISMA salida que ``None``.
+
+    `height_field` y `bid_field` son las ÚNICAS columnas del .dbf que se
+    decodifican (`_read_dbf(keep_fields=...)`); el resto solo se valida.
 
     Registros omitidos (no un error): altura no finita o ≤ 0, geometría
-    nula/tipo no soportado, registro DBF borrado, sin anillos válidos. La
-    correspondencia .shp/.dbf es por posición (hasta el min de ambos).
+    nula/tipo no soportado, registro DBF borrado, sin anillos válidos, o un
+    anillo corrupto aislado (nota GH-W002; ya no invalida el tile entero).
+    La correspondencia .shp/.dbf es por posición (hasta el min de ambos).
 
     Exige `shapely` (extra ``geo``): `GeoUnavailable` si falta.
     """
     if not str(crs or "").strip():
         raise ValueError("read_globfp_shapefile: crs vacío; pasá un CRS "
                          "válido (p. ej. 'EPSG:4326').")
+    bbox = _normalize_bbox_wgs84(bbox_wgs84)
     shp_path = os.fspath(shp_path)
     if not os.path.isfile(shp_path):
         raise ValueError(
@@ -520,7 +619,10 @@ def read_globfp_shapefile(
             f"'{shp_path}'; el tile de 3D-GloBFP trae .shp/.dbf/.shx — si lo "
             "borraste, volvé a descargar el tile.")
 
-    fields, rows = _read_dbf(dbf_path)
+    keep_fields = {height_field}
+    if bid_field:
+        keep_fields.add(bid_field)
+    fields, rows = _read_dbf(dbf_path, keep_fields=keep_fields)
     height_key = next((f.name for f in fields
                        if f.name.lower() == height_field.lower()), None)
     if height_key is None:
@@ -546,10 +648,21 @@ def read_globfp_shapefile(
               f"{len(geometries)} geometrías y el .dbf {len(rows)} "
               "registros: se emparejan por posición hasta el min.")
     n = min(len(geometries), len(rows))
-    single_geoms = _single_ring_geometries(geometries, n, sp)
+    keep_indices = None
+    if bbox is not None:
+        keep: set[int] = set()
+        for i in range(n):
+            rings, _stype = geometries[i]
+            if not rings or _rings_in_bbox(rings, bbox):
+                keep.add(i)
+        keep_indices = keep
+    single_geoms = _single_ring_geometries(
+        geometries, n, sp, indices=keep_indices)
 
     records: list[GlobfpRecord] = []
     for i in range(n):
+        if keep_indices is not None and i not in keep_indices:
+            continue
         row = rows[i]
         if row is None:             # registro DBF borrado: sin nota (habitual)
             continue
@@ -581,10 +694,24 @@ def read_globfp_shapefile(
             try:
                 geom = _rings_to_geom(rings, sp)
             except (ValueError, TypeError) as exc:
+                if len(rings) == 1:
+                    _note(notes, _W002,
+                          f"registro {i + 1} de "
+                          f"'{os.path.basename(shp_path)}': anillo corrupto "
+                          f"({exc}): sin geometría utilizable: se omite.")
+                    continue
                 raise ValueError(
                     f"read_globfp_shapefile: registro {i + 1} de "
                     f"'{os.path.basename(shp_path)}': geometría corrupta "
                     f"({exc}); volvé a descargar el tile.") from exc
+            except Exception as exc:  # noqa: BLE001 - error GEOS del anillo
+                if len(rings) == 1:
+                    _note(notes, _W002,
+                          f"registro {i + 1} de "
+                          f"'{os.path.basename(shp_path)}': anillo corrupto "
+                          f"({exc}): sin geometría utilizable: se omite.")
+                    continue
+                raise
         if geom is None or geom.is_empty:
             _note(notes, _W002,
                   f"registro {i + 1} de '{os.path.basename(shp_path)}': sin "
@@ -603,18 +730,24 @@ def read_globfp_shapefile(
 # --------------------------------------------------------------------------- #
 
 def _best_overlap(bpoly, cands, records: list[GlobfpRecord],
-                  rec_areas, b_area, sp) -> GlobfpRecord | None:
+                  rec_polys, rec_areas: dict[int, float], b_area,
+                  sp) -> GlobfpRecord | None:
     """Mejor registro solapado: intersección de área POSITIVA (review: una
     tangencia — borde compartido, área 0 — NO asigna altura); desempate por
     mayor IoU, luego mayor área de solape, luego menor índice (orden de
-    entrada)."""
+    entrada). `rec_areas` es un dict perezoso: el área de un registro se
+    calcula solo la primera vez que aparece en algún solape."""
     best, best_key = None, None
     for ci in cands:
         rec = records[ci]
         inter = float(sp.area(sp.intersection(bpoly, rec.polygon)))
         if inter <= 0.0:
             continue                    # tangencia (o sin contacto real)
-        denom = b_area + rec_areas[ci] - inter
+        rec_area = rec_areas.get(ci)
+        if rec_area is None:
+            rec_area = float(sp.area(rec_polys[ci]))
+            rec_areas[ci] = rec_area
+        denom = b_area + rec_area - inter
         iou = inter / denom if denom > 0.0 else 0.0
         key = (iou, inter, -ci)
         if best_key is None or key > best_key:
@@ -682,11 +815,10 @@ def apply_heights(
         return [], HeightsReport(notes=tuple(notes))
 
     hits: dict[int, list[int]] = {}
-    rec_areas: list[float] = []
+    rec_polys = [r.polygon for r in valid]
+    rec_areas: dict[int, float] = {}
     if valid:
-        tree = sp.strtree.STRtree([r.polygon for r in valid])
-        rec_areas = [float(a) for a in sp.area(
-            [r.polygon for r in valid])]
+        tree = sp.strtree.STRtree(rec_polys)
         bpolys = [b.polygon for b in buildings]
         # shapely 2: query con array de entrada devuelve (2, N): fila 0 =
         # índice del input (edificio), fila 1 = índice del árbol (registro).
@@ -709,8 +841,8 @@ def apply_heights(
             out.append(replace(b))
         else:
             cands = hits.get(bi)
-            rec = (_best_overlap(b.polygon, cands, valid, rec_areas,
-                                 b_areas[bi], sp)
+            rec = (_best_overlap(b.polygon, cands, valid, rec_polys,
+                                 rec_areas, b_areas[bi], sp)
                    if cands else None)
             if rec is None:                            # regla 5: default
                 counts["default"] += 1
@@ -748,13 +880,16 @@ def allocate_with_heights(
     rng=None,
     fallback_radius_m: float = DEFAULT_FALLBACK_RADIUS_M,
 ) -> AllocationResult:
-    """Conveniencia H2b: `apply_heights` + `allocate_population` en una
-    llamada. NO se usa en el flujo del plugin: `run_pipeline` hace el orden
-    completo `apply_heights` → `classify_buildings` → `allocate_population`.
+    """Conveniencia H2b OBSOLETA (deprecada): `apply_heights` +
+    `allocate_population` en una llamada. NO usar en código nuevo ni en el
+    plugin: `run_pipeline` hace el orden completo `apply_heights` →
+    `classify_buildings` → `allocate_population`.
 
-    OJO: esta conveniencia SALTA `classify_buildings`, así que NO aplica
-    exclusiones por POI ni clasificación de aptitud (esas reglas se perderían
-    en silencio). Para el flujo completo usá el orden inline del pipeline.
+    .. deprecated::
+       Salta `classify_buildings`, así que NO aplica exclusiones por POI ni
+       clasificación de aptitud (esas reglas se perderían en silencio). Se
+       conserva por compatibilidad sin cambios de comportamiento; para el
+       flujo completo usá el orden inline del pipeline.
 
     Los edificios con altura de la cadena entran al reparto de H2 con su
     peso área×pisos real (los pisos salen de la altura GloBFP). Devuelve

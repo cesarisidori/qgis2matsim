@@ -43,7 +43,10 @@ from xml.sax.saxutils import escape, quoteattr
 
 from .io.writers import schema_url_for
 
-__all__ = ["Act", "Leg", "PersonPlan", "InvalidPlanError", "write_population"]
+__all__ = [
+    "Act", "Leg", "PersonPlan", "InvalidPlanError",
+    "PopulationWriteCancelled", "write_population",
+]
 
 #: Únicas versiones de esquema de población aceptadas (population formats).
 _POPULATION_VERSIONS = ("population_v6",)
@@ -63,6 +66,14 @@ _XML_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 class InvalidPlanError(ValueError):
     """Plan o elemento de plan inválido: el mensaje dice persona y regla POP."""
+
+
+class PopulationWriteCancelled(ValueError):
+    """`should_cancel` devolvió True justo antes del reemplazo atómico.
+
+    No se escribió el destino y el temporal se limpió; `run_pipeline` la
+    traduce a `PopulationError(POPULATION_CANCELLED_MSG)`.
+    """
 
 
 @dataclass(frozen=True)
@@ -316,7 +327,8 @@ def _writer_context(path: str):
 def write_population(path: str, persons: Iterable[PersonPlan], *,
                      crs: str | None = None,
                      version: str = "population_v6",
-                     compression: str | None = None) -> str:
+                     compression: str | None = None,
+                     should_cancel=None) -> str:
     """Escribe `persons` como `population.xml` (population_v6) en streaming.
 
     Cada persona se valida (POP-001/002/003 estricto/004/006: secuencia
@@ -335,6 +347,13 @@ def write_population(path: str, persons: Iterable[PersonPlan], *,
     compartido no seguro con hilos). El temporal de `tempfile.mkstemp`
     conserva su modo restrictivo (0600 en POSIX) y `os.replace` lo mantiene
     en el destino.
+
+    ``should_cancel``: callable opcional ``() -> bool`` consultado
+    INMEDIATAMENTE ANTES de ``os.replace`` del temporal al destino. Si
+    devuelve True se lanza `PopulationWriteCancelled`, se borra el temporal y
+    el destino queda intacto o inexistente (nunca una salida parcial). Una
+    cancelación posterior al ``os.replace`` ya no se observa: la escritura es
+    exitosa (ventana residual igual que el swap del tile).
     """
     _validate_version(version)
     out_path = _resolve_path(path, compression)
@@ -371,6 +390,10 @@ def write_population(path: str, persons: Iterable[PersonPlan], *,
                     "no hay personas que escribir: MATSim rechaza un "
                     "population.xml vacío (POP-002); fallar temprano.")
             fh.write(b"</population>\n")
+        if should_cancel is not None and should_cancel():
+            raise PopulationWriteCancelled(
+                "escritura de population.xml cancelada justo antes de "
+                "reemplazar el destino: no se escribió salida.")
         os.replace(tmp_path, out_path)
         return out_path
     finally:
