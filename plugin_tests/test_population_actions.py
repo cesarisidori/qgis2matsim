@@ -632,6 +632,52 @@ def test_population_dialog_new_settings_round_trip(qgis_app):
         QgsProject.instance().removeMapLayer(attractors.id())
 
 
+def test_population_dialog_set_current_index_updates_fields_and_attractors(
+        qgis_app):
+    """setCurrentIndex NO emite layerChanged en QGIS real: igual autocompleta."""
+    from qgis.PyQt.QtWidgets import QDialog
+
+    QgsProject.instance().setCrs(QgsCoordinateReferenceSystem("EPSG:32719"))
+    radios = _layer_with_fields("indec_radios_idx", [
+        ("RADIO_ID", QVariant.String),
+        ("POB", QVariant.Int),
+        ("HOG", QVariant.Int),
+    ], geom="Point")
+    other = _layer_with_fields("otra_capa_idx", [
+        ("foo", QVariant.String),
+    ], geom="Point")
+    attractors = _layer_with_fields("atr_idx", [
+        ("cat", QVariant.String),
+        ("cap", QVariant.Double),
+    ])
+    for layer in (radios, other, attractors):
+        QgsProject.instance().addMapLayer(layer)
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    try:
+        idx_other = dialog.radiosCombo.findText(other.name())
+        idx_target = dialog.radiosCombo.findText(radios.name())
+        assert idx_other >= 0 and idx_target >= 0
+        dialog.radiosCombo.setCurrentIndex(idx_other)
+        dialog.radiosCombo.setCurrentIndex(idx_target)
+        assert dialog.radiosCombo.currentLayer() is radios
+        assert dialog.zoneField.currentField() == "RADIO_ID"
+        assert dialog.populationField.currentField() == "POB"
+        assert dialog.householdsField.currentField() == "HOG"
+        assert dialog.attractorField.currentField() == ""
+
+        idx_atr = dialog.attractorsCombo.findText(attractors.name())
+        assert idx_atr >= 0
+        dialog.attractorsCombo.setCurrentIndex(idx_atr)
+        assert dialog.attractorsCombo.currentLayer() is attractors
+        assert dialog.attractorCategoryField.layer() is attractors
+        assert dialog.attractorCapacityField.layer() is attractors
+    finally:
+        dialog.hide()
+        del QDialog
+        for layer in (radios, other, attractors):
+            QgsProject.instance().removeMapLayer(layer.id())
+
+
 def test_population_dialog_autocomplete_preserves_manual_choice(qgis_app):
     from qgis.PyQt.QtWidgets import QDialog
 

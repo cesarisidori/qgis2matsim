@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import math
 import os
+import random
 import time
+from collections import Counter
 
 import pytest
 
@@ -221,9 +223,11 @@ def test_degenerate_seed_without_microdata():
     assert all(s.weight == 1.0 for s in seed)
     sizes = {s.attributes["hh_size"]: len(s.members) for s in seed}
     assert sizes == {"1": 1, "2": 2}
-    # categorías de personas repartidas miembro a miembro
+    # categorías de personas repartidas miembro a miembro (con desfase de
+    # dimensión/hogar: no se pinea el orden exacto)
     hh2 = next(s for s in seed if s.attributes["hh_size"] == "2")
-    assert [m.attributes["age"] for m in hh2.members] == ["young", "adult"]
+    assert sorted(m.attributes["age"] for m in hh2.members) == [
+        "adult", "young"]
     # la semilla re-clasifica con los mismos matches (roundtrip del spec)
     inc = [
         any(d.matches(m.attributes.get(d.name)) for m in s.members)
@@ -232,6 +236,83 @@ def test_degenerate_seed_without_microdata():
         if d.table == "persons"
     ]
     assert all(inc)
+
+
+def _binary_person_dims():
+    def ident(categories):
+        allowed = set(categories)
+
+        def matches(value):
+            label = str(value) if value is not None else None
+            return label if label in allowed else None
+
+        return matches
+
+    return [
+        DimensionSpec("hh_size", "households", ("1", "2", "3"),
+                      ident(("1", "2", "3"))),
+        DimensionSpec("employed", "persons", ("yes", "no"),
+                      ident(("yes", "no"))),
+        DimensionSpec("is_student", "persons", ("yes", "no"),
+                      ident(("yes", "no"))),
+    ]
+
+
+def _binary_person_zone():
+    return ControlZone(
+        zone_id="T",
+        total_households=6,
+        marginals={
+            "hh_size": {"1": 2, "2": 2, "3": 2},
+            "employed": {"yes": 3, "no": 3},
+            "is_student": {"yes": 3, "no": 3},
+        },
+    )
+
+
+def test_degenerate_seed_breaks_person_dim_correlation_rng_none():
+    """Dos dims binarias: rng=None NO debe espejarlas (j%n en ambas)."""
+    dims = _binary_person_dims()
+    zone = _binary_person_zone()
+    seed = degenerate_seed([zone], dims)
+    combos = {
+        (m.attributes["employed"], m.attributes["is_student"])
+        for hh in seed for m in hh.members
+    }
+    assert combos == {
+        ("yes", "yes"), ("yes", "no"),
+        ("no", "yes"), ("no", "no"),
+    }
+    employed_counts = Counter(
+        m.attributes["employed"] for hh in seed for m in hh.members)
+    student_counts = Counter(
+        m.attributes["is_student"] for hh in seed for m in hh.members)
+    assert employed_counts != student_counts
+    assert employed_counts == {"yes": 4, "no": 2}
+    assert student_counts == {"yes": 2, "no": 4}
+    # determinista con rng=None
+    seed2 = degenerate_seed([zone], dims)
+    assert [
+        (hh.hh_id, hh.attributes, [m.attributes for m in hh.members])
+        for hh in seed
+    ] == [
+        (hh.hh_id, hh.attributes, [m.attributes for m in hh.members])
+        for hh in seed2
+    ]
+
+
+def test_degenerate_seed_rng_fixed_is_reproducible():
+    dims = _binary_person_dims()
+    zone = _binary_person_zone()
+    a = degenerate_seed([zone], dims, rng=random.Random(5))
+    b = degenerate_seed([zone], dims, rng=random.Random(5))
+    assert [
+        (hh.hh_id, hh.attributes, [m.attributes for m in hh.members])
+        for hh in a
+    ] == [
+        (hh.hh_id, hh.attributes, [m.attributes for m in hh.members])
+        for hh in b
+    ]
 
 
 def test_synthesize_from_degenerate_seed_conserves_totals():

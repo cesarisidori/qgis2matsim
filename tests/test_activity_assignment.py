@@ -311,7 +311,7 @@ def test_indec_dims_seed_synthesize_csv_and_assign_work_education_walk_car(
         "employed": {"yes": 5, "no": 5},
         "is_student": {"yes": 5, "no": 5},
     })
-    seed = degenerate_seed([zone], dims, rng=random.Random(2))
+    seed = degenerate_seed([zone], dims, rng=random.Random(0))
     synthetic = synthesize_population(
         [zone], seed, dims, rng=random.Random(2))
     hh_csv, p_csv = write_canonical_csvs(

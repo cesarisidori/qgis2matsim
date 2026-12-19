@@ -9,17 +9,23 @@ Santa Fe):
      hogares y variables numéricas opcionales).
   2. Edificios de Overture Maps (theme=buildings, type=building) por bbox,
      vía DuckDB (+ extensión spatial) o el CLI oficial `overturemaps`.
+  3. Atractores (POIs) de Overture Maps (type=place) por bbox vía el CLI
+     `overturemaps`, filtrados a las categorías del plugin y exportados como
+     puntos con solo `category` (y `capacity` si la fuente la provee).
 
 Uso:
     python3 scripts/prepare_rosario_data.py --out carpeta_salida
     python3 scripts/prepare_rosario_data.py --out carpeta_salida --bbox=-60.78,-33.08,-60.62,-32.85
     python3 scripts/prepare_rosario_data.py --out carpeta_salida --dept=082054 --prov=82
+    python3 scripts/prepare_rosario_data.py --out carpeta_salida --skip-attractors
 
 Salida (lista para el diálogo «Generar población…»):
     <out>/radios_rosario.geojson
     <out>/edificios_rosario.geojson
+    <out>/atractores_rosario.geojson
 
-Requisitos: `curl`/`unzip` (radios) y UNO de:
+Requisitos: `curl`/`unzip` (radios), `overturemaps` CLI (pip install
+overturemaps) para atractores y UNO de los siguientes para edificios:
   - `overturemaps` CLI (pip install overturemaps) — la vía simple, o
   - `duckdb` 0.10+ con `httpfs`/`spatial` (se instalan con INSTALL/LOAD en la
     primera corrida) — la vía del prototipo.
@@ -31,10 +37,13 @@ si el shapefile trae múltiples tablas de variables, se cruza por LINK.
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import pathlib
 import shutil
 import subprocess
 import sys
+import unicodedata
 import urllib.request
 
 #: Departamento Rosario (provincia 82, Santa Fe). Editable por CLI.
@@ -58,6 +67,66 @@ INDEC_URLS = {
         "https://www.indec.gob.ar/ftp/cuadros/territorio/"
         "cnphv2022_radios_santa_fe.zip"
     ),
+}
+
+#: Mapeo de categorías Overture Places → categorías del plugin.
+#: Fuente real del GeoJSON de places (`overturemaps download -t place`):
+#: `properties.taxonomy.primary` (p. ej. "college_university"),
+#: `properties.taxonomy.hierarchy` (lista de ancestros, p. ej.
+#: ["shopping", "specialty_store", "flowers_and_gifts_store"]) y
+#: `properties.basic_category` (igual a taxonomy.primary); este esquema no
+#: trae `properties.categories`.
+#: Claves: prefijos de token normalizados (minúsculas, sin acentos) que se
+#: buscan por tokens en taxonomy.primary y taxonomy.hierarchy (en ese orden),
+#: con basic_category como respaldo. Valores: categorías consumidas por
+#: `matsimkit.activity_assignment.DEFAULT_CATEGORY_WEIGHTS`.
+#: Hospital/clínica → "hospital"; salud/health/medical genéricos → "salud".
+#: Lo que no case con ninguna clave se descarta.
+ATTRACTION_CATEGORY_MAP: dict[str, str] = {
+    # Salud: hospital/clínica → "hospital"; genéricos → "salud".
+    "hospital": "hospital",
+    "clinic": "hospital",
+    "clinica": "hospital",
+    "salud": "salud",
+    "health": "salud",
+    "medical": "salud",
+    # Educación.
+    "universidad": "universidad",
+    "university": "universidad",
+    "school": "educacion",
+    "preschool": "educacion",
+    "escuela": "educacion",
+    "educacion": "educacion",
+    "education": "educacion",
+    # Comercio.
+    "shopping": "comercio",
+    "store": "comercio",
+    "restaurant": "comercio",
+    "food": "comercio",
+    "retail": "comercio",
+    "commerce": "comercio",
+    "comercio": "comercio",
+    # Gobierno (antes que oficina: "government_office" → gobierno).
+    "government": "gobierno",
+    "civic": "gobierno",
+    "gobierno": "gobierno",
+    # Oficina.
+    "office": "oficina",
+    "oficina": "oficina",
+    "professional": "oficina",
+    "financial": "oficina",
+    # Industria.
+    "manufacturer": "industria",
+    "industry": "industria",
+    "industria": "industria",
+    "factory": "industria",
+    "hardware": "industria",
+    # Deporte/recreación.
+    "sport": "deporte",
+    "gym": "deporte",
+    "fitness": "deporte",
+    "recreation": "deporte",
+    "deporte": "deporte",
 }
 
 
@@ -129,8 +198,8 @@ def download_overture(out: pathlib.Path, bbox: tuple[float, float, float, float]
     dest = out / "edificios_rosario.geojson"
     bb = ",".join(f"{v}" for v in bbox)
     if shutil.which("overturemaps"):
-        run(["overturemaps", "receive", f"--bbox={bb}", "-f", "geojson",
-             "-o", str(dest), "--type=building"])
+        run(["overturemaps", "download", f"--bbox={bb}", "-f", "geojson",
+             "-t", "building", "-o", str(dest)])
         return dest
     if shutil.which("duckdb"):
         sql = (
@@ -147,6 +216,159 @@ def download_overture(out: pathlib.Path, bbox: tuple[float, float, float, float]
     sys.exit("Instalá el CLI: pip install overturemaps (o duckdb con httpfs).")
 
 
+def _fold_attraction_text(value: object) -> str:
+    """Normaliza texto para comparar categorías (sin acentos, minúsculas)."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return text.strip().lower()
+
+
+def _overture_category_values(props: dict) -> list[str]:
+    """Categorías de un place Overture según el esquema real.
+
+    Orden: `taxonomy.primary`, `taxonomy.hierarchy` (ancestros) y
+    `basic_category`. Se conserva un respaldo para `categories.*` de esquemas
+    previos.
+    """
+    values: list = []
+    taxonomy = props.get("taxonomy")
+    if isinstance(taxonomy, dict):
+        values.append(taxonomy.get("primary"))
+        hierarchy = taxonomy.get("hierarchy")
+        if isinstance(hierarchy, (list, tuple)):
+            values.extend(hierarchy)
+        elif hierarchy:
+            values.append(hierarchy)
+    elif isinstance(taxonomy, str):
+        values.append(taxonomy)
+    values.append(props.get("basic_category"))
+    categories = props.get("categories")
+    if isinstance(categories, dict):
+        values.append(categories.get("primary"))
+        alternate = categories.get("alternate")
+        if isinstance(alternate, (list, tuple)):
+            values.extend(alternate)
+        elif alternate:
+            values.append(alternate)
+    elif isinstance(categories, (list, tuple)):
+        values.extend(categories)
+    elif categories:
+        values.append(categories)
+    return [v for v in values if isinstance(v, str) and v.strip()]
+
+
+def _map_attraction_category(props: dict) -> str | None:
+    """Categoría del plugin para un POI Overture, o None si se descarta.
+
+    Matching por tokens (prefijos) sobre taxonomy.primary/hierarchy y
+    basic_category, en orden de ATTRACTION_CATEGORY_MAP (las reglas
+    específicas como hospital/clinic van antes que health).
+    """
+    for raw in _overture_category_values(props):
+        normalized = _fold_attraction_text(raw)
+        tokens = (
+            normalized.replace(".", " ").replace("_", " ")
+            .replace("-", " ").replace("/", " ").split()
+        )
+        for key, target in ATTRACTION_CATEGORY_MAP.items():
+            if any(token.startswith(key) for token in tokens):
+                return target
+    return None
+
+
+def _attraction_capacity(props: dict) -> float | None:
+    """`capacity` positiva y finita si la fuente la provee; si no, None."""
+    raw = props.get("capacity")
+    if raw is None or isinstance(raw, bool) or str(raw).strip() == "":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(value) and value > 0:
+        return value
+    return None
+
+
+def _is_wgs84_point(geometry: object) -> bool:
+    """Geometría PUNTO con coordenadas numéricas finitas en rango WGS84."""
+    if not isinstance(geometry, dict) or geometry.get("type") != "Point":
+        return False
+    coords = geometry.get("coordinates")
+    if not isinstance(coords, (list, tuple)) or len(coords) < 2:
+        return False
+    try:
+        lon, lat = float(coords[0]), float(coords[1])
+    except (TypeError, ValueError):
+        return False
+    return (math.isfinite(lon) and math.isfinite(lat)
+            and -180.0 <= lon <= 180.0 and -90.0 <= lat <= 90.0)
+
+
+def download_attractors(out: pathlib.Path,
+                        bbox: tuple[float, float, float, float]) -> pathlib.Path:
+    """Atractores (places) de Overture por bbox → GeoJSON filtrado.
+
+    Descarga con el CLI `overturemaps` a `<out>/atractores_rosario.geojson`
+    y lo post-procesa con stdlib: conserva puntos WGS84 de categorías
+    relevantes (`ATTRACTION_CATEGORY_MAP`, fuente taxonomy.primary /
+    taxonomy.hierarchy / basic_category) y deja por Feature solo `category`
+    y, si la fuente la trae válida, `capacity`. Cuenta e imprime descartados.
+    """
+    if not shutil.which("overturemaps"):
+        sys.exit("Instalá el CLI: pip install overturemaps (o duckdb con httpfs).")
+    dest = out / "atractores_rosario.geojson"
+    bb = ",".join(f"{v}" for v in bbox)
+    run(["overturemaps", "download", f"--bbox={bb}", "-f", "geojson",
+         "-t", "place", "-o", str(dest)])
+
+    with dest.open("r", encoding="utf-8") as fh:
+        raw = json.load(fh)
+    raw_features = raw.get("features") if isinstance(raw, dict) else None
+    if not isinstance(raw_features, list):
+        sys.exit(f"GeoJSON de atractores inválido (sin features): {dest}")
+
+    kept: list[dict] = []
+    discarded = 0
+    for feature in raw_features:
+        if not isinstance(feature, dict):
+            discarded += 1
+            continue
+        geometry = feature.get("geometry")
+        props = feature.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+        category = _map_attraction_category(props)
+        if category is None or not _is_wgs84_point(geometry):
+            discarded += 1
+            continue
+        out_props: dict[str, object] = {"category": category}
+        capacity = _attraction_capacity(props)
+        if capacity is not None:
+            out_props["capacity"] = capacity
+        coords = geometry["coordinates"]
+        kept.append({
+            "type": "Feature",
+            "properties": out_props,
+            "geometry": {
+                "type": "Point",
+                "coordinates": [float(coords[0]), float(coords[1])],
+            },
+        })
+
+    result = {"type": "FeatureCollection", "features": kept}
+    tmp = dest.with_name(dest.name + ".tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            json.dump(result, fh, ensure_ascii=False)
+        tmp.replace(dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    print(f"✓ atractores: {len(kept)} POIs relevantes, {discarded} descartados")
+    return dest
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--out", required=True, help="carpeta de salida")
@@ -157,6 +379,7 @@ def main() -> None:
                     help="código INDEC del departamento (LINK prefix)")
     ap.add_argument("--skip-indec", action="store_true")
     ap.add_argument("--skip-overture", action="store_true")
+    ap.add_argument("--skip-attractors", action="store_true")
     args = ap.parse_args()
 
     out = pathlib.Path(args.out)
@@ -172,6 +395,9 @@ def main() -> None:
     if not args.skip_overture:
         dest = download_overture(out, bbox)  # type: ignore
         print("✓ edificios:", dest)
+    if not args.skip_attractors:
+        dest = download_attractors(out, bbox)  # type: ignore
+        print("✓ atractores:", dest)
 
     print("\nPasos siguientes en QGIS:")
     print("  1. Cargar los dos GeoJSON; fijar el CRS del proyecto a EPSG:32720.")
@@ -179,6 +405,8 @@ def main() -> None:
     print("  3. Opcional: «Descargar alturas 3D-GloBFP» y apuntar el campo")
     print("     de alturas al .shp del tile (join por solape, CC BY 4.0).")
     print("  4. Validar el population.xml.gz con MATSim/SimWrapper.")
+    print("  5. Cargar atractores_rosario.geojson… y elegirlo como capa de")
+    print("     atractores en «Generar población…» (campo category).")
 
 
 if __name__ == "__main__":

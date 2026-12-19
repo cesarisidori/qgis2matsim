@@ -545,6 +545,7 @@ class PopulationDialog(QDialog):
         self._restoring_settings = False
         self._updating_fields = False
         self._manual_fields = set()
+        self._last_radios_layer = None
         self.setWindowTitle(ACTION_TITLE)
         self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
@@ -684,6 +685,12 @@ class PopulationDialog(QDialog):
 
         self.radiosCombo.layerChanged.connect(
             self._on_radios_layer_changed)
+        # QgsMapLayerComboBox no emite layerChanged cuando la selección
+        # cambia por setCurrentIndex (verificado en QGIS 3.40): conectar el
+        # índice garantiza el re-anclaje/autocompletado en ese camino.
+        self.radiosCombo.currentIndexChanged.connect(
+            lambda _i: self._on_radios_layer_changed(
+                self.radiosCombo.currentLayer()))
         for widget_name in _ZONE_FIELD_WIDGETS:
             combo = getattr(self, widget_name)
             combo.currentTextChanged.connect(
@@ -694,9 +701,10 @@ class PopulationDialog(QDialog):
         self.buildingsCombo.layerChanged.connect(self.floorsField.setLayer)
         self.poisCombo.layerChanged.connect(self.poiCategoryField.setLayer)
         self.attractorsCombo.layerChanged.connect(
-            self.attractorCategoryField.setLayer)
-        self.attractorsCombo.layerChanged.connect(
-            self.attractorCapacityField.setLayer)
+            self._on_attractors_layer_changed)
+        self.attractorsCombo.currentIndexChanged.connect(
+            lambda _i: self._on_attractors_layer_changed(
+                self.attractorsCombo.currentLayer()))
         self.globfpWidget.fileChanged.connect(self._sync_globfp_checkbox)
         self._restore_settings()
 
@@ -726,8 +734,19 @@ class PopulationDialog(QDialog):
             return
         self._apply_zone_field_suggestions()
 
+    def _on_attractors_layer_changed(self, layer=None):
+        """Re-ancla los combos de campos de atractores a la capa actual."""
+        current = self.attractorsCombo.currentLayer()
+        self.attractorCategoryField.setLayer(current)
+        self.attractorCapacityField.setLayer(current)
+
     def _on_radios_layer_changed(self, layer=None):
         """Re-ancla los combos de campos y autocompleta sugerencias."""
+        if layer is None:
+            layer = self.radiosCombo.currentLayer()
+        if layer is self._last_radios_layer:
+            return  # doble disparo layerChanged + currentIndexChanged
+        self._last_radios_layer = layer
         names = set(layer.fields().names()) if layer is not None else set()
         # Limpiar el flag manual SOLO de combos cuyo campo elegido no existe
         # en la capa nueva (si el campo sí existe, la elección se preserva).

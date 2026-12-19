@@ -566,6 +566,25 @@ def test_run_pipeline_respects_person_presence_proportion(tmp_path):
     assert employed / total == pytest.approx(expected, abs=0.03)
 
 
+def test_run_pipeline_indec_seed_none_reaches_education(tmp_path):
+    """rng=None (diálogo determinista): education debe ser alcanzable."""
+    radios = [
+        _radio("R1", 0.0, 0.0, 40, variables=_indec_radio_vars()),
+        _radio("R2", 10_000.0, 0.0, 20, variables=_indec_radio_vars()),
+    ]
+    result = pl.run_pipeline(_inputs(tmp_path, radios=radios))
+    act_types: list[str] = []
+    with gzip.open(result["population_path"], "rb") as fh:
+        for _event, elem in ET.iterparse(fh, events=("end",)):
+            if elem.tag == "person":
+                for child in elem.iter("activity"):
+                    act_types.append(child.get("type"))
+                elem.clear()
+    assert act_types.count("education") > 0
+    assert act_types.count("work") > 0
+    _check_population_xml(result["population_path"], CRS)
+
+
 def test_run_pipeline_without_indec_variables_keeps_home_only_plans(
         tmp_path, monkeypatch):
     captured = {}

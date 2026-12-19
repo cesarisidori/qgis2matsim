@@ -664,9 +664,13 @@ def degenerate_seed(
       como string, de modo que un `matches` de identidad la re-detecta);
     - `size` miembros, tomado de la primera dimensión de hogar con categoría
       numérica cuyo nombre menciona tamaño ("size"/"tam"), si existe; si no, 1;
-    - un miembro por dimensión de personas: el miembro `j` toma la categoría
-      `j % n` de cada dimensión (reparto uniforme miembro a miembro); con `rng`,
-      un desfasaje aleatorio por hogar y dimensión.
+    - un miembro por dimensión de personas: el miembro `j` de la dimensión `di`
+      toma la categoría `(j + di + desfase) % n` (reparto uniforme con
+      desfasaje por dimensión para evitar correlación perfecta entre dims de
+      personas del mismo tamaño de categorías; el desfasaje de `di` es
+      determinista y por índice de hogar cuando `rng=None` —`hh_index*(di+1)`—
+      y con `rng` cada dimensión recibe además un desfase aleatorio por hogar
+      `rng.randrange(n)`).
 
     Todos los pesos valen 1.0; el IPU los ajusta por zona.
 
@@ -675,11 +679,11 @@ def degenerate_seed(
     (`matches(categoria) == categoria`); se valida antes de usar y un
     incumplimiento es un `ValueError` accionable.
 
-    Limitación documentada: el alternado `j % n` correlaciona las dimensiones
-    de personas (p. ej. `employed`/`is_student` perfectamente correlacionadas);
-    los marginales de dims de personas pueden no alcanzarse con la semilla
-    degenerada (celdas de rango deficiente): el IPU hace mejor esfuerzo con
-    PS-W012.
+    Limitación documentada: aunque el desfasaje por dimensión evita la
+    correlación perfecta entre dims de personas del mismo tamaño de categorías
+    (p. ej. `employed`/`is_student`), la semilla degenerada puede seguir
+    generando celdas de rango deficiente y los marginales de dims de personas
+    pueden no alcanzarse: el IPU hace mejor esfuerzo con PS-W012.
     """
     hh_dims: list[DimensionSpec] = []
     person_dims: list[DimensionSpec] = []
@@ -755,15 +759,29 @@ def degenerate_seed(
         return 1
 
     seed: list[SeedHousehold] = []
-    for combo in itertools.product(*cat_lists):
+    for hh_index, combo in enumerate(itertools.product(*cat_lists)):
         attributes = {d.name: c for d, c in zip(hh_dims, combo)}
         size = size_of(combo)
         members = []
+        # Desfase por dimensión (además de j) para que dos dims de personas
+        # con igual nº de categorías no queden perfectamente correlacionadas.
+        # rng=None: desfase determinista por índice de hogar, con el primer
+        # hogar igual al contrato base (j + di) % n; con rng: desfase
+        # aleatorio por hogar y dimensión.
+        offsets = []
+        for di, d in enumerate(person_dims):
+            n = len(d.categories)
+            if rng is not None:
+                shift = rng.randrange(n)
+                offset = (di + shift) % n
+            else:
+                offset = (di + hh_index * (di + 1)) % n
+            offsets.append(offset)
         for j in range(size):
             attrs: dict[str, str] = {}
-            for d in person_dims:
-                offset = rng.randrange(len(d.categories)) if rng is not None else 0
-                attrs[d.name] = d.categories[(j + offset) % len(d.categories)]
+            for di, d in enumerate(person_dims):
+                n = len(d.categories)
+                attrs[d.name] = d.categories[(j + offsets[di]) % n]
             members.append(SeedPerson(attributes=attrs))
         seed.append(
             SeedHousehold(
