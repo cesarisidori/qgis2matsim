@@ -16,6 +16,8 @@ import pytest
 from matsimkit import Scenario
 from matsimkit.validation import ValidationCtx, run_rules
 from qgis2matsim import population_logic as pl
+from qgis2matsim import population_globfp_reproject as plrep
+from qgis2matsim import population_globfp_source as plsrc
 
 try:
     from fixtures_shp import _box_rings, _tile as _write_tile
@@ -813,7 +815,7 @@ def test_cached_globfp_index_roundtrip(tmp_path, monkeypatch):
         return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                       "https://ndownloader.figshare.com/files/373")]
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", fake_fetch)
     cache_dir = str(tmp_path / "cache")
     index = pl.cached_globfp_index(cache_dir)
     # artículo por artículo (10 pedidos), así `should_cancel` puede cortar
@@ -833,7 +835,7 @@ def test_cached_globfp_index_cancel_between_articles(tmp_path, monkeypatch):
     def fake_fetch(article_ids, timeout=60.0):
         return [_tile(f"{len(_tile('0_0_0_0_0.zip'))}_1.0_2.0_3.0_4.0.zip")]
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", fake_fetch)
     state = {"n": 0}
 
     def cancel():
@@ -1028,7 +1030,7 @@ def test_reproject_globfp_records_should_cancel_periodico(monkeypatch):
         calls["n"] += 1
         return calls["n"] >= 2
 
-    monkeypatch.setattr(pl, "require_backend", lambda: object())
+    monkeypatch.setattr(plrep, "require_backend", lambda: object())
     with pytest.raises(pl.PopulationError,
                        match=pl.POPULATION_CANCELLED_MSG):
         pl.reproject_globfp_records(
@@ -1037,10 +1039,10 @@ def test_reproject_globfp_records_should_cancel_periodico(monkeypatch):
 
 
 def test_prepare_globfp_records_propaga_should_cancel(monkeypatch):
-    monkeypatch.setattr(pl, "is_geographic_crs", lambda crs: False)
-    monkeypatch.setattr(pl, "resolve_globfp_shp", lambda value: value)
+    monkeypatch.setattr(plrep, "is_geographic_crs", lambda crs: False)
+    monkeypatch.setattr(plrep, "resolve_globfp_shp", lambda value: value)
     monkeypatch.setattr(
-        pl, "read_globfp_shapefile",
+        plrep, "read_globfp_shapefile",
         lambda path, height_field="height", notes=None, bbox_wgs84=None: [
             pl.GlobfpRecord("r", None, 9.0)])
     seen = {}
@@ -1050,7 +1052,7 @@ def test_prepare_globfp_records_propaga_should_cancel(monkeypatch):
         seen["should_cancel"] = should_cancel
         return list(records)
 
-    monkeypatch.setattr(pl, "reproject_globfp_records", fake_reproject)
+    monkeypatch.setattr(plrep, "reproject_globfp_records", fake_reproject)
     marker = lambda: False  # noqa: E731
     out = pl.prepare_globfp_records(
         pl.PopulationInputs(crs=CRS, globfp_shp="tile.shp"),
@@ -1443,7 +1445,7 @@ def test_cached_globfp_index_cleans_tmp_on_write_failure(
         return [_tile("373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                       "https://ndownloader.figshare.com/files/373")]
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", fake_fetch)
     if failure == "dump":
         def boom(*_args, **_kwargs):
             raise OSError("disco lleno")
@@ -1550,7 +1552,7 @@ def test_cached_globfp_index_does_not_cache_invalid_remote_index(
     def fake_fetch(article_ids, timeout=60.0):
         return [_tile(tile, "https://evil.example/files/1")]
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", fake_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", fake_fetch)
     cache_dir = tmp_path / "cache"
     with pytest.raises(pl.PopulationError, match="URL de descarga"):
         pl.cached_globfp_index(str(cache_dir))
@@ -1592,7 +1594,7 @@ def test_run_pipeline_passes_scenario_bbox_wgs84_to_globfp_reader(
         seen["bbox"] = kwargs.get("bbox_wgs84")
         return original_read(*args, **kwargs)
 
-    monkeypatch.setattr(pl, "read_globfp_shapefile", spy_read)
+    monkeypatch.setattr(plrep, "read_globfp_shapefile", spy_read)
     result = pl.run_pipeline(
         _globfp_inputs(tmp_path, shp=shp), rng_seed=7)
     bbox = seen["bbox"]
@@ -1879,7 +1881,7 @@ def test_cached_globfp_index_rejects_invalid_cached_url(
     def must_not_fetch(*_args, **_kwargs):
         raise AssertionError("no debió consultar la red con caché inválida")
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", must_not_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", must_not_fetch)
     with pytest.raises(pl.PopulationError, match="URL de descarga"):
         pl.cached_globfp_index(str(cache_dir))
 

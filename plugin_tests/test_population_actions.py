@@ -18,6 +18,7 @@ from qgis.PyQt.QtCore import QVariant
 
 from qgis2matsim import population_actions as pa
 from qgis2matsim import population_logic as pl
+from qgis2matsim import population_globfp_source as plsrc
 
 try:
     from fixtures_shp import _box_rings, _tile as _write_tile
@@ -951,7 +952,7 @@ def test_globfp_download_task_end_to_end(qgis_app, tmp_path, monkeypatch):
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
                 "size": 1}]
 
-    monkeypatch.setattr(pl, "fetch_globfp_index",
+    monkeypatch.setattr(plsrc, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
     calls = []
 
@@ -984,7 +985,7 @@ def test_globfp_download_task_cancellation(qgis_app, tmp_path, monkeypatch):
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
                 "size": 1}]
-    monkeypatch.setattr(pl, "fetch_globfp_index",
+    monkeypatch.setattr(plsrc, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
 
     class CancelledResponse:
@@ -1070,7 +1071,7 @@ def test_globfp_run_fallo_unzip_conserva_tile_preexistente(
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
                 "size": 1}]
-    monkeypatch.setattr(pl, "fetch_globfp_index",
+    monkeypatch.setattr(plsrc, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
     buffer = io.BytesIO()
     with zf.ZipFile(buffer, "w") as archive:
@@ -1168,7 +1169,7 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/59226989",
                 "size": 1}]
-    monkeypatch.setattr(pl, "fetch_globfp_index",
+    monkeypatch.setattr(plsrc, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
     buffer = io.BytesIO()
     with zf.ZipFile(buffer, "w") as archive:
@@ -1620,7 +1621,7 @@ def test_globfp_rejects_bad_url_before_network_and_cached_local(
     def must_not_fetch(*_args, **_kwargs):
         raise AssertionError("no debió consultar la red")
 
-    monkeypatch.setattr(pl, "fetch_globfp_index", must_not_fetch)
+    monkeypatch.setattr(plsrc, "fetch_globfp_index", must_not_fetch)
     task2 = pa.GlobfpDownloadTask(
         (-60.5, -33.7, -60.1, -33.0), str(tmp_path / "out"),
         cache_dir=str(cache_dir))
@@ -1642,7 +1643,7 @@ def test_globfp_download_validates_size_with_tolerance(
     listing = [{"name": "373_-61.25_-33.75_-60.0_-32.5_AR.zip",
                 "download_url": "https://ndownloader.figshare.com/files/1",
                 "size": len(payload) + 50_000}]
-    monkeypatch.setattr(pl, "fetch_globfp_index",
+    monkeypatch.setattr(plsrc, "fetch_globfp_index",
                         lambda ids=None, timeout=60.0: listing)
     monkeypatch.setattr(
         pa, "_open_url",
