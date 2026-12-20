@@ -166,10 +166,11 @@ el mapeo inferido por orden de los 6 ítems de ese patch, no citas del informe.
 Hallazgos derivados de revisión fresca (2026-12-19, HEAD d276dc2; 7/7 con
 evidencia confirmada por segunda revisión). No provienen del informe perdido
 (derivación independiente; pueden o no corresponder a 1.8/2.5/3.6):
-- R1 [concurrencia/rendimiento | RAM pico | S] `metrics_cache` retiene todos
-  los `Building` tras `allocate_population` y anula el `del` del pipeline
-  (population_pipeline.py:204-224 + building_localization.py:293-321; ~400k
-  edificios en Rosario).
+- R1 COMPLETADO (0.11.12): `metrics_cache.clear()` justo antes del
+  `del buildings, enriched, records, apt` (el cache solo sirve a
+  classify+allocate); además el bucle de fuentes ya no liga el último
+  `Building` en la variable del frame. Test falla-antes/pasa-después con
+  weakrefs (tests/test_population_r1_r6.py).
 - R2 [concurrencia | correctitud | S] `is_geographic_crs` (crs.py:252-263) y
   `proj4_for_crs` (osm_import.py:513-524) usan pyproj fuera de `_PYPROJ_LOCK`,
   rompiendo el contrato de crs.py:12-17 (plugin_tests/test_pyproj_lock.py).
@@ -185,10 +186,10 @@ evidencia confirmada por segunda revisión). No provienen del informe perdido
   `Building.source`/`load_buildings_geojson` a `"user"` y `_tag_overture_source`
   robusto a `properties` null/ausente. La restauración cae a `last_shp` →
   `default_globfp_shp`.
-- R6 [correctitud | usabilidad | S] `require_backend()` fuera del `try` en
-  `_scenario_bbox_wgs84` (population_globfp_reproject.py:395):
-  `except NoCrsBackendError` (:495) muerto; sin backend propaga excepción cruda
-  en vez de `PopulationError`; escenario vacío levanta en vez de `None`.
+- R6 COMPLETADO (0.11.12): la obtención del backend quedó dentro del manejo
+  `PopulationError` (helper compartido `_bbox_no_backend_error`, mismo
+  mensaje; los otros dos `require_backend` ya estaban dentro de su try).
+  Escenario vacío → `None` verificado con test (tests/test_population_r1_r6.py).
 - R7 [docs/deuda | S] referencias obsoletas post-0.11.10: building_localization
   :31 y docs/hybrid-population-design.md:483/63 ubican `_crs_gate`/settings en
   módulos equivocados (`_crs_gate` vive en population_pipeline.py:68); skill
