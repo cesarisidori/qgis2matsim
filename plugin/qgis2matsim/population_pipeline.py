@@ -213,12 +213,18 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         f.name: getattr(result.report, f.name)
         for f in dc_fields(result.report)
     }
+    # sin variable de bucle ligada en ESTE frame: quedarse con el último
+    # Building (el ``for building in buildings`` clásico) retiene también
+    # ese pico de RAM hasta el fin de la corrida (R1)
     building_sources: dict[str, int] = {}
-    for building in buildings:
-        building_sources[building.source] = \
-            building_sources.get(building.source, 0) + 1
+    for src in {building.source for building in buildings}:
+        building_sources[src] = building_sources.get(src, 0) + 1
     n_buildings = len(buildings)
     buildings_apt = len(apt)
+    # el caché solo sirve a classify_buildings + allocate_population y
+    # retiene las claves Building (con sus polígonos) ya liberadas: vaciarlo
+    # para no prolongar la vida de ese pico de RAM
+    metrics_cache.clear()
     # referencias muertas tras la asignación: liberar el pico de RAM antes
     # de sintetizar hogares y planes
     del buildings, enriched, records, apt
