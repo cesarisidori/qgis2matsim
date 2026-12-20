@@ -374,6 +374,20 @@ def _emit_progress(progress, pct: int) -> None:
         pass
 
 
+def _bbox_no_backend_error(source: str, exc: NoCrsBackendError) \
+        -> PopulationError:
+    """PopulationError con el mensaje del backend ausente (bbox del escenario).
+
+    Comparte el texto con el handler ``except NoCrsBackendError`` del bloque
+    principal de `_scenario_bbox_wgs84`: la llamada a `require_backend` está
+    ANTES de ese bloque, así que necesita el mismo envoltorio.
+    """
+    return PopulationError(
+        f"3D-GloBFP: no hay backend de CRS para calcular el bbox del "
+        f"escenario en WGS84 desde {source!r} ({exc}); dentro de QGIS el "
+        "backend se registra solo; en la CLI instala pyproj.")
+
+
 def _scenario_bbox_wgs84(radios, crs, buildings=None):
     """Bbox ``(xmin, ymin, xmax, ymax)`` en WGS84 del escenario completo.
 
@@ -392,7 +406,10 @@ def _scenario_bbox_wgs84(radios, crs, buildings=None):
     """
     sp = _shapely_or_raise()
     source = str(crs or "").strip()
-    backend = require_backend()
+    try:
+        backend = require_backend()
+    except NoCrsBackendError as exc:
+        raise _bbox_no_backend_error(source, exc) from exc
     bulk = getattr(backend, "transform_points", None)
     if not callable(bulk):
         bulk = None
@@ -493,10 +510,7 @@ def _scenario_bbox_wgs84(radios, crs, buildings=None):
     except PopulationError:
         raise
     except NoCrsBackendError as exc:
-        raise PopulationError(
-            f"3D-GloBFP: no hay backend de CRS para calcular el bbox del "
-            f"escenario en WGS84 desde {source!r} ({exc}); dentro de QGIS el "
-            "backend se registra solo; en la CLI instala pyproj.") from exc
+        raise _bbox_no_backend_error(source, exc) from exc
     except CrsError as exc:
         raise PopulationError(
             f"3D-GloBFP: no se pudo calcular el bbox del escenario en WGS84 "
