@@ -143,17 +143,25 @@ alta/media):
 
 | ID | Prioridad | Estado |
 |---|---|---|
-| 1.8 | baja | diferido |
-| 2.5 | baja | diferido |
+| 1.8 | baja | diferido · sin descripción disponible (triaje 2026-12-19) |
+| 2.5 | baja | diferido · sin descripción disponible (triaje 2026-12-19) |
 | 3.4 | baja | completado en 0.11.8 (bbox del escenario: unión proyectada + muestreo del perímetro) |
 | 3.5 | baja | completado en 0.11.8 (caché de métricas de edificios por corrida, sin estado global) |
-| 3.6 | baja | diferido |
+| 3.6 | baja | diferido · sin descripción disponible (triaje 2026-12-19) |
 | 4.1 | baja | diferido |
 | 4.2 | baja | completado en 0.11.8 (hardening real de `_unzip`: copia en streaming + validación de destinos) |
 | 4.3 | baja | completado en 0.11.8 (redirecciones HTTP de la descarga GloBFP validadas salto por salto) |
 | 5.2 | baja | completado en 0.11.8 (pulidos: campo source case-insensitive, resumen dinámico, aliases/lock/documentación) |
 | 6.1 | baja | completado en 0.11.8 (validación censal Rosario documentada en docs §10: sin sesgo, sin código) |
-| 6.2 | baja | diferido |
+| 6.2 | baja | diferido · sin descripción disponible (triaje 2026-12-19) |
+
+Triaje (2026-12-19, docs-only): el informe externo que originó esta numeración
+NO está accesible (repo, historial de prompts y sesiones revisados — el plan de
+remediación solo incluyó los hallazgos alta/media 1.1–1.5, 2.1–2.3, 3.1–3.3).
+Para desbloquear 1.8/2.5/3.6/6.2: obtener el informe del revisor externo, o
+re-derivar los hallazgos con una revisión fresca del código actual.
+Nota: las descripciones "completado en 0.11.8" de 3.4/3.5/4.2/4.3/5.2/6.1 son
+el mapeo inferido por orden de los 6 ítems de ese patch, no citas del informe.
 
 Otros tickets conocidos fuera del ciclo:
 - COMPLETADO (0.11.10): `population_logic.py` partido en 7 módulos temáticos
