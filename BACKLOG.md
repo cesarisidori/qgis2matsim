@@ -163,6 +163,45 @@ re-derivar los hallazgos con una revisión fresca del código actual.
 Nota: las descripciones "completado en 0.11.8" de 3.4/3.5/4.2/4.3/5.2/6.1 son
 el mapeo inferido por orden de los 6 ítems de ese patch, no citas del informe.
 
+Hallazgos derivados de revisión fresca (2026-12-19, HEAD d276dc2; 7/7 con
+evidencia confirmada por segunda revisión). No provienen del informe perdido
+(derivación independiente; pueden o no corresponder a 1.8/2.5/3.6):
+- R1 [concurrencia/rendimiento | RAM pico | S] `metrics_cache` retiene todos
+  los `Building` tras `allocate_population` y anula el `del` del pipeline
+  (population_pipeline.py:204-224 + building_localization.py:293-321; ~400k
+  edificios en Rosario).
+- R2 [concurrencia | correctitud | S] `is_geographic_crs` (crs.py:252-263) y
+  `proj4_for_crs` (osm_import.py:513-524) usan pyproj fuera de `_PYPROJ_LOCK`,
+  rompiendo el contrato de crs.py:12-17 (plugin_tests/test_pyproj_lock.py).
+- R3 [concurrencia | estabilidad | M] worker detached tras `unload()`
+  (`set_backend(None)`, mainPlugin.py:504-508) puede construir `PyprojBackend`
+  → `import pyproj` dentro de QGIS para CRS fuera de las tablas rápidas.
+- R4 [licencias | cumplimiento | S] atribución Overture ODbL nunca se emite en
+  el flujo real: `extract_buildings` exige columna `source` que
+  scripts/prepare_rosario_data.py no emite; `_buildings_from_dicts`
+  (population_entities.py:78) default `"overture"` atribuye de más por API.
+- R5 [usabilidad | persistencia | S/M] default `globfp_shp` autocompletado se
+  persiste como manual, pisa `last_shp` y no valida existencia
+  (population_actions.py:944-949,1033): descargar un tile nuevo no cambia el
+  default del diálogo.
+- R6 [correctitud | usabilidad | S] `require_backend()` fuera del `try` en
+  `_scenario_bbox_wgs84` (population_globfp_reproject.py:395):
+  `except NoCrsBackendError` (:495) muerto; sin backend propaga excepción cruda
+  en vez de `PopulationError`; escenario vacío levanta en vez de `None`.
+- R7 [docs/deuda | S] referencias obsoletas post-0.11.10: building_localization
+  :31 y docs/hybrid-population-design.md:483/63 ubican `_crs_gate`/settings en
+  módulos equivocados (`_crs_gate` vive en population_pipeline.py:68); skill
+  local describe caché WeakKeyDictionary y reproyección por registro (hoy dict
+  por corrida y chunks de 50k vértices).
+
+Propuesta de ataque: R4 y R5 (S, usuario visible), R1+R6 (S, RAM/errores),
+R2+R3 (concurrencia), R7 al cierre. 6.2 quedó cerrado como documentado (caveat
+del jar EPSG, confirmado por el propietario).
+Áreas revisadas sin hallazgos: population_globfp_source (URLs/zip-bomb/caché),
+population_inputs/settings, building_heights, population_synth
+(IPU/integerize), activity_assignment (GravityCache/STRtree/streaming),
+population_pipeline (progreso/cancelación/streaming), licencias MIT/GPL.
+
 Otros tickets conocidos fuera del ciclo:
 - COMPLETADO (0.11.10): `population_logic.py` partido en 7 módulos temáticos
   (`population_settings/inputs/ipu/globfp_source/globfp_reproject/entities/pipeline.py`)
