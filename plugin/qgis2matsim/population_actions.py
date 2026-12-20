@@ -147,13 +147,14 @@ def default_globfp_shp(settings) -> str:
 def resolve_default_globfp_shp(saved_shp, last_shp, settings) -> str:
     """Default del tile 3D-GloBFP para el diálogo: prioridad
 
-    ``globfp_shp`` guardada (SOLO si existe en disco) → ``last_shp``
-    (.shp concreto del último tile descargado, si existe) → default
-    resuelto desde ``globfp/last_dir``. Una ruta guardada que ya no
-    existe no pisa el tile nuevo de la última descarga.
+    ``globfp_shp`` guardada (SOLO si existe en disco: .shp o carpeta, el
+    contrato acepta ambas) → ``last_shp`` (.shp concreto del último tile
+    descargado, si existe) → default resuelto desde ``globfp/last_dir``.
+    Una ruta guardada que ya no existe no pisa el tile nuevo de la
+    última descarga.
     """
     saved = str(saved_shp or "")
-    if saved and os.path.isfile(saved):
+    if saved and (os.path.isfile(saved) or os.path.isdir(saved)):
         return saved
     last = str(last_shp or "")
     if last and os.path.isfile(last):
