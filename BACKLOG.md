@@ -176,14 +176,12 @@ evidencia confirmada por segunda revisión). No provienen del informe perdido
 - R3 [concurrencia | estabilidad | M] worker detached tras `unload()`
   (`set_backend(None)`, mainPlugin.py:504-508) puede construir `PyprojBackend`
   → `import pyproj` dentro de QGIS para CRS fuera de las tablas rápidas.
-- R4 [licencias | cumplimiento | S] atribución Overture ODbL nunca se emite en
-  el flujo real: `extract_buildings` exige columna `source` que
-  scripts/prepare_rosario_data.py no emite; `_buildings_from_dicts`
-  (population_entities.py:78) default `"overture"` atribuye de más por API.
-- R5 [usabilidad | persistencia | S/M] default `globfp_shp` autocompletado se
-  persiste como manual, pisa `last_shp` y no valida existencia
-  (population_actions.py:944-949,1033): descargar un tile nuevo no cambia el
-  default del diálogo.
+- R4 RESUELTO (0.11.10+): `prepare_rosario_data.py` emite `source='overture'`
+  (DuckDB: literal en el SELECT; CLI: etiquetado del GeoJSON) y
+  `_buildings_from_dicts` default `"user"`.
+- R5 RESUELTO (0.11.10+): `globfp_shp` solo se persiste si la editó el usuario
+  (`_globfp_shp_edited`); la restauración (`resolve_default_globfp_shp`) exige
+  `isfile` y cae a `last_shp` → `default_globfp_shp`.
 - R6 [correctitud | usabilidad | S] `require_backend()` fuera del `try` en
   `_scenario_bbox_wgs84` (population_globfp_reproject.py:395):
   `except NoCrsBackendError` (:495) muerto; sin backend propaga excepción cruda
