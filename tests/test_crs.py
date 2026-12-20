@@ -139,6 +139,116 @@ def test_is_geographic_crs_vive_en_crs_y_osm_import_reexporta():
     assert crs_mod.is_geographic_crs("") is None
 
 
+# --------------------------------------------------------------------- R2 --
+# PROJ no es thread-safe en QGIS: el bloque pyproj de is_geographic_crs y
+# proj4_for_crs debe correr bajo _PYPROJ_LOCK (igual que PyprojBackend).
+
+
+class _SpyLock:
+    """Lock real que registra el hilo que lo sostiene (sonda de exclusión)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.owner = None
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.owner = threading.get_ident()
+        return self
+
+    def __exit__(self, *exc):
+        self.owner = None
+        self._lock.release()
+        return False
+
+
+def _fake_pyproj_bajo_sonda(monkeypatch, spy, violations, calls):
+    """Fake de ``pyproj`` cuyo ``from_user_input`` exige el lock del hilo.
+
+    Si ``from_user_input`` corre sin que el HILO LLAMANTE sostenga el lock
+    (o sin lock alguno), queda registrado en ``violations``: es la firma del
+    defecto R2. Devuelve un CRS proyectado falso para ambos caminos.
+    """
+    module = types.ModuleType("pyproj")
+
+    class _Obj:
+        is_geographic = False
+        is_projected = True
+
+        def to_proj4(self):
+            return "+proj=merc +units=m +no_defs"
+
+    class _CRS:
+        @staticmethod
+        def from_user_input(text):
+            calls["from_user_input"] += 1
+            if spy.owner != threading.get_ident():
+                violations.append(text)
+            return _Obj()
+
+    module.CRS = _CRS
+    monkeypatch.setitem(sys.modules, "pyproj", module)
+
+
+def test_is_geographic_crs_y_proj4_for_crs_bajo_pyproj_lock(monkeypatch):
+    """R2: from_user_input (crs.py y osm_import.py) solo corre bajo el lock."""
+    from matsimkit import osm_import as osm_mod
+
+    spy = _SpyLock()
+    violations: list[str] = []
+    calls = {"from_user_input": 0}
+    _fake_pyproj_bajo_sonda(monkeypatch, spy, violations, calls)
+    monkeypatch.setattr(crs_mod, "_PYPROJ_LOCK", spy)
+    # raising=False: en el árbol sin el fix (falla-antes) osm_import no
+    # importa _PYPROJ_LOCK y la sonda debe fallar por la VIOLACIÓN, no por
+    # AttributeError del monkeypatch.
+    monkeypatch.setattr(osm_mod, "_PYPROJ_LOCK", spy, raising=False)
+    # EPSG:2056 no pasa por los caminos rápidos (ni geográfico conocido, ni
+    # _KNOWN_PROJ4, ni rangos UTM) ni por osr (backend pyproj → sin osr):
+    # cae al fallback pyproj de cada función.
+    try:
+        assert crs_mod.is_geographic_crs("EPSG:2056") is False
+        assert osm_mod.proj4_for_crs("EPSG:2056").startswith("+proj=merc")
+    finally:
+        crs_mod.set_backend(None)
+    assert calls["from_user_input"] == 2
+    assert violations == [], f"pyproj fuera del lock: {violations!r}"
+
+
+def test_is_geographic_crs_concurrente_con_transform_point():
+    """R2: 2 hilos × 200 llamadas mezcladas, sin excepción ni deadlock."""
+    pytest.importorskip("pyproj", reason="requiere el extra fast (pyproj)")
+    crs_mod.set_backend(None)
+    backend = PyprojBackend()
+    backend.to_wkt("EPSG:2154")  # warm-up, como initGui
+    failures: list[str] = []
+
+    def worker():
+        try:
+            for i in range(200):
+                crs = "EPSG:2154" if i % 2 else "EPSG:2056"
+                crs_mod.is_geographic_crs(crs)
+                lon, lat = backend.transform(650000.0, 6860000.0,
+                                             "EPSG:2154", "EPSG:4326")
+                if not (2.0 <= lon <= 3.5 and 41.0 <= lat <= 52.0):
+                    failures.append(f"transform inesperado: {(lon, lat)!r}")
+        except BaseException as exc:  # noqa: BLE001 - se reporta como fallo
+            failures.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, name=f"r2-{i}")
+               for i in range(2)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert not any(thread.is_alive() for thread in threads), \
+            "deadlock: un hilo quedó esperando el lock"
+        assert failures == []
+    finally:
+        crs_mod.set_backend(None)
+
+
 def test_plausible_wgs84_bordes_inclusivos_y_nan():
     assert crs_mod.plausible_wgs84(-180.0, -90.0)
     assert crs_mod.plausible_wgs84(180.0, 90.0)

@@ -50,6 +50,7 @@ from xml.sax.saxutils import quoteattr
 from .crs import (  # noqa: F401 - re-export histórico de is_geographic_crs
     _GEOGRAPHIC_EPSG,
     _KNOWN_PROJ4,
+    _PYPROJ_LOCK,
     _host_osr,
     is_geographic_crs,
 )
@@ -511,17 +512,20 @@ def proj4_for_crs(crs: str) -> str:
                 f"({exc}). Usa un EPSG UTM (p. ej. EPSG:32631) o EPSG:2154."
             ) from exc
     try:  # fallback de la CLI: pyproj, opcional
-        import pyproj
+        # PROJ no es thread-safe en QGIS: el import y todo el uso del CRS
+        # corren bajo _PYPROJ_LOCK, igual que PyprojBackend (R2 de 0.11.13).
+        with _PYPROJ_LOCK:
+            import pyproj
 
-        obj = pyproj.CRS.from_user_input(text)
-        if obj.is_geographic:
-            raise OsmImportError(
-                f"El CRS '{text}' es geográfico; usa uno proyectado.")
-        if not obj.is_projected:
-            raise OsmImportError(
-                f"El CRS '{text}' no es proyectado; netconvert necesita "
-                "coordenadas en metros (p. ej. EPSG:2154 o EPSG:32631).")
-        proj = obj.to_proj4()
+            obj = pyproj.CRS.from_user_input(text)
+            if obj.is_geographic:
+                raise OsmImportError(
+                    f"El CRS '{text}' es geográfico; usa uno proyectado.")
+            if not obj.is_projected:
+                raise OsmImportError(
+                    f"El CRS '{text}' no es proyectado; netconvert necesita "
+                    "coordenadas en metros (p. ej. EPSG:2154 o EPSG:32631).")
+            proj = obj.to_proj4()
     except OsmImportError:
         raise
     except Exception as exc:  # noqa: BLE001 - mensaje accionable

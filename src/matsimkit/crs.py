@@ -251,13 +251,18 @@ def is_geographic_crs(crs: str) -> bool | None:
     if osr is not None:
         return _osr_is_geographic(osr, text, lock)
     try:  # pyproj es opcional (extra "fast"); backend de la CLI.
-        import pyproj
+        # PROJ no es thread-safe en QGIS: el import y la construcción del CRS
+        # corren bajo _PYPROJ_LOCK, igual que PyprojBackend (R2 de 0.11.13).
+        with _PYPROJ_LOCK:
+            import pyproj
 
-        obj = pyproj.CRS.from_user_input(text)
+            obj = pyproj.CRS.from_user_input(text)
+            geographic = obj.is_geographic
+            projected = obj.is_projected
     except Exception:  # noqa: BLE001 - dependencia opcional o CRS inválido
         return None
-    if obj.is_geographic:
+    if geographic:
         return True
-    if obj.is_projected:
+    if projected:
         return False
     return None
