@@ -136,7 +136,7 @@ class Building:
     polygon: "BaseGeometry"
     height_m: float | None = None
     floors: int | None = None
-    source: str = "overture"        # "overture" | "gba" | "user" | ...
+    source: str = "user"            # "overture" | "gba" | "user" | ...
     num_floors: int | None = None   # Overture: pisos explícitos de la fuente
 
 
@@ -828,6 +828,6 @@ def load_buildings_geojson(path: str) -> list[Building]:
             bid, shape(feat["geometry"]),
             None if height is None else float(height),
             None if floors is None else int(floors),
-            str(props.get("source") or "overture"),
+            str(props.get("source") or "user"),
             None if num_floors is None else int(num_floors)))
     return buildings

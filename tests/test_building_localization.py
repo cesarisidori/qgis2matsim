@@ -357,7 +357,7 @@ def test_load_buildings_geojson(tmp_path):
     bs = load_buildings_geojson(str(path))
     assert [b.bid for b in bs] == ["b1", "b2"]
     assert bs[0].height_m == 12.0 and bs[0].floors is None
-    assert bs[0].source == "overture"          # default
+    assert bs[0].source == "user"              # default: sin source NO se atribuye
     assert bs[1].floors == 4 and bs[1].source == "gba"
     assert floors_of(bs[0]) == 4
 
