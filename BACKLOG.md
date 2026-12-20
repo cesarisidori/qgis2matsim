@@ -171,12 +171,17 @@ evidencia confirmada por segunda revisión). No provienen del informe perdido
   classify+allocate); además el bucle de fuentes ya no liga el último
   `Building` en la variable del frame. Test falla-antes/pasa-después con
   weakrefs (tests/test_population_r1_r6.py).
-- R2 [concurrencia | correctitud | S] `is_geographic_crs` (crs.py:252-263) y
-  `proj4_for_crs` (osm_import.py:513-524) usan pyproj fuera de `_PYPROJ_LOCK`,
-  rompiendo el contrato de crs.py:12-17 (plugin_tests/test_pyproj_lock.py).
-- R3 [concurrencia | estabilidad | M] worker detached tras `unload()`
-  (`set_backend(None)`, mainPlugin.py:504-508) puede construir `PyprojBackend`
-  → `import pyproj` dentro de QGIS para CRS fuera de las tablas rápidas.
+- R2 COMPLETADO (0.11.13, `e9f0d26`): bloque pyproj de `is_geographic_crs` y
+  `proj4_for_crs` bajo `with _PYPROJ_LOCK:` (Lock no reentrante intacto; los 7
+  call-sites verificados fuera de todo lock; OsmImportError liberando el lock
+  al propagarse). Test de rastreo con SpyLock: falla-antes «pyproj fuera del
+  lock», pasa-después (tests/test_crs.py).
+- R3 COMPLETADO (0.11.13, `c606673`): `allow_pyproj_fallback(bool)` en
+  matsimkit.crs (default True: CLI sin cambios); `unload()` la desactiva junto
+  a `set_backend(None)` y `initGui()` la reactiva ANTES de `warmup_pyproj()`
+  (la caída a pyproj con osgeo ausente sigue funcionando al recargar).
+  `get_backend()` con flag False y sin override devuelve None sin construir
+  PyprojBackend (tests/test_crs_fallback.py, centinela de construcción).
 - R4 COMPLETADO (0.11.11): `prepare_rosario_data.py` emite `source='overture'`
   (DuckDB: literal en el SELECT; CLI: etiquetado del GeoJSON) y
   `_buildings_from_dicts` default `"user"`.
