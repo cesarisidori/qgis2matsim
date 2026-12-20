@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -132,6 +133,39 @@ def test_overture_release_por_cli_default_y_override():
     assert custom.overture_release == "2030-01-01.0"
     assert "release/2030-01-01.0" in prepare.overture_s3(
         custom.overture_release)
+
+
+def test_download_overture_sql_emite_source_overture(tmp_path, monkeypatch):
+    """La rama DuckDB selecciona `'overture' AS source`: el reporte de
+    atribución ODbL del pipeline necesita el campo en la capa."""
+    calls = []
+    monkeypatch.setattr(prepare, "run", lambda cmd: calls.append(cmd))
+    monkeypatch.setattr(
+        prepare.shutil, "which",
+        lambda name: "/usr/bin/duckdb" if name == "duckdb" else None)
+    dest = prepare.download_overture(tmp_path, (-60.88, -33.14, -60.60, -32.85))
+    sql = calls[-1][-1]
+    assert "'overture' AS source" in sql
+
+
+def test_tag_overture_source_agrega_source_al_geojson(tmp_path):
+    """El GeoJSON del CLI de Overture queda etiquetado con `source`."""
+    dest = tmp_path / "edificios.geojson"
+    dest.write_text(
+        '{"type": "FeatureCollection", "features": ['
+        '{"type": "Feature", "properties": {"id": "b1"},'
+        ' "geometry": {"type": "Point", "coordinates": [1, 2]}},'
+        '{"type": "Feature", "properties": {"id": "b2", "source": "overture"},'
+        ' "geometry": {"type": "Point", "coordinates": [3, 4]}}]}',
+        encoding="utf-8")
+    prepare._tag_overture_source(dest)
+    data = json.loads(dest.read_text(encoding="utf-8"))
+    assert [f["properties"]["source"] for f in data["features"]] == \
+        ["overture", "overture"]
+
+
+def test_tag_overture_source_sin_archivo_no_falla(tmp_path):
+    prepare._tag_overture_source(tmp_path / "missing.geojson")
 
 
 def test_cli_rechaza_dept_y_bbox_invalidos():

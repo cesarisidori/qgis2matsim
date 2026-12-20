@@ -1959,6 +1959,21 @@ def test_scenario_bbox_wgs84_projected_union_and_perimeter_sampling():
     assert stub.point_calls == 0
 
 
+def test_buildings_from_dicts_default_source_user():
+    """Sin campo ``source`` el edificio es "user": sin fuente conocida NO
+    se atribuye Overture (antes el default era "overture" y atribuía de
+    más en la API directa). `extract_buildings` marca "overture" solo
+    cuando la capa trae ese valor en su campo ``source``."""
+    rows = [
+        {"bid": "b1", "wkt": "POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))",
+         "height_m": None, "floors": None, "source": "overture"},
+        {"bid": "b2", "wkt": "POLYGON((20 0, 30 0, 30 10, 20 10, 20 0))",
+         "height_m": 12.0, "floors": 3},
+    ]
+    buildings = pl._buildings_from_dicts(rows)
+    assert [b.source for b in buildings] == ["overture", "user"]
+
+
 def test_scenario_bbox_wgs84_empty_returns_none():
     pytest.importorskip("shapely")
     import shapely

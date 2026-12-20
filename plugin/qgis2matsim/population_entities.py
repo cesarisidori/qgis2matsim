@@ -60,6 +60,9 @@ def _radios_from_dicts(rows):
 
 
 def _buildings_from_dicts(rows):
+    """Dicts → `Building`. Sin campo ``source`` → ``"user"``: sin fuente
+    conocida NO se atribuye Overture (la capa Overture traerá
+    ``source="overture"`` vía `extract_buildings`)."""
     sp = _shapely_or_raise()
     buildings: list[Building] = []
     for i, row in enumerate(rows):
@@ -75,7 +78,7 @@ def _buildings_from_dicts(rows):
             bid, _from_wkt(sp, wkt, f"El edificio {bid!r}"),
             None if height in (None, "") else float(height),
             None if floors in (None, "") else int(floors),
-            str(row.get("source") or "overture")))
+            str(row.get("source") or "user")))
     return buildings
 
 

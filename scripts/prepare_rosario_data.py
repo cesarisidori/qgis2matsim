@@ -263,6 +263,26 @@ def clip_departamento(shp: pathlib.Path, out: pathlib.Path, dept: str) -> pathli
     return dest
 
 
+def _tag_overture_source(geojson: pathlib.Path) -> None:
+    """Etiqueta cada feature del GeoJSON del CLI con ``source='overture'``.
+
+    Igual que la rama DuckDB (``'overture' AS source``): el reporte de
+    atribución ODbL del pipeline necesita el campo `source` en la capa.
+    """
+    if not geojson.is_file():
+        return
+    data = json.loads(geojson.read_text(encoding="utf-8"))
+    changed = False
+    for feature in data.get("features", []):
+        props = feature.setdefault("properties", {}) or {}
+        if not props.get("source"):
+            props["source"] = "overture"
+            changed = True
+    if changed:
+        geojson.write_text(
+            json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
 def download_overture(out: pathlib.Path,
                       bbox: tuple[float, float, float, float],
                       release: str | None = None) -> pathlib.Path:
@@ -273,12 +293,14 @@ def download_overture(out: pathlib.Path,
     if shutil.which("overturemaps"):
         run(["overturemaps", "download", f"--bbox={bb}", "-f", "geojson",
              "-t", "building", "-o", str(dest)])
+        _tag_overture_source(dest)
         return dest
     if shutil.which("duckdb"):
         s3 = sql_literal(overture_s3(release))
         sql = (
             "INSTALL httpfs; INSTALL spatial; LOAD httpfs; LOAD spatial; "
-            f"COPY (SELECT id, height, num_floors, geometry FROM read_parquet({s3}, "
+            "COPY (SELECT id, height, num_floors, 'overture' AS source, "
+            f"geometry FROM read_parquet({s3}, "
             "filename=true, hive_partitioning=true) "
             f"WHERE bbox.xmin >= {bbox[0]!r} AND bbox.ymin >= {bbox[1]!r} "
             f"AND bbox.xmax <= {bbox[2]!r} AND bbox.ymax <= {bbox[3]!r} "
