@@ -480,7 +480,7 @@ fatal si hay población):
 
 CRS: la función asume metros y **no** transforma; el gate `CRS-001`/`CRS-002`
 (comprobación de magnitud de coordenadas) corre en
-`population_globfp_reproject.py` (fachada: `population_logic.py`)
+`population_pipeline.py` (fachada: `population_logic.py`)
 antes de llamarla. Transformaciones reales vía backend `crs.py`; en H2b el
 tile 3D-GloBFP se reproyecta en el worker (`reproject_globfp_records` usa
 `OsrCrsBackend` con lock: seguro fuera del hilo GUI).
