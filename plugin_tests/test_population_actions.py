@@ -6,6 +6,7 @@ El worker puro ya se prueba en `tests/test_population_logic.py` sin QGIS.
 """
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -326,6 +327,75 @@ def _add_poly(layer, x, y, values, *, width=100.0, height=100.0):
     layer.dataProvider().addFeature(feature)
     layer.updateExtents()
     return feature
+
+
+def test_report_overture_desde_geojson_de_prepare(qgis_app, tmp_path,
+                                                  monkeypatch):
+    """Flujo real R4: los edificios del GeoJSON que prepara
+    `scripts/prepare_rosario_data.py` (features con `source='overture'`)
+    llegan al reporte con la línea «Overture (ODbL)»; sin el tag
+    (properties ausente/None en el GeoJSON) NO se atribuye."""
+    # GeoJSON de entrada estilo CLI de Overture (sin source, properties
+    # {} o null) → el script real lo etiqueta con `_tag_overture_source`
+    import importlib.util
+    import json as _json
+
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "prepare_rosario_data_flow", repo / "scripts" /
+        "prepare_rosario_data.py")
+    prepare = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prepare)
+
+    geojson = {
+        "type": "FeatureCollection", "features": [
+            {"type": "Feature", "id": "b1",
+             "geometry": {"type": "Point", "coordinates": [1, 2]}},
+            {"type": "Feature", "id": "b2", "properties": None,
+             "geometry": {"type": "Point", "coordinates": [3, 4]}},
+        ]}
+    QgsProject.instance().setCrs(
+        QgsCoordinateReferenceSystem("EPSG:32719"))
+
+    def layer_from(sources, name):
+        """Capa de memoria con el campo `source` que sale del GeoJSON."""
+        layer = _layer_with_fields(name, [("source", QVariant.String)])
+        for i, source in enumerate(sources):
+            _add_poly(layer, 10.0 * (i + 1), 10.0, [source], width=12,
+                      height=12)
+        return layer
+    radio = {
+        "zone_id": "R1", "population": 10,
+        "wkt": "POLYGON((0 0, 500 0, 500 500, 0 500, 0 0))",
+    }
+
+    def run_with(rows, out):
+        inputs = pl.PopulationInputs(
+            radios=(radio,), buildings=tuple(rows), crs="EPSG:32719",
+            out_dir=str(out), crs_confirmed=True)
+        return pl.run_pipeline(inputs, rng_seed=None)
+
+    # 1) taggeado: el flujo real (script → extract_buildings) atribuye
+    tagged_path = tmp_path / "tagged.geojson"
+    tagged_path.write_text(_json.dumps(geojson), encoding="utf-8")
+    prepare._tag_overture_source(tagged_path)
+    tagged = [f["properties"].get("source")
+              for f in _json.loads(tagged_path.read_text(
+                  encoding="utf-8"))["features"]]
+    cases = [("tagged", tagged, True), ("raw", [None, None], False)]
+    for label, sources, expect in cases:
+        layer = layer_from(sources, f"bld_{label}_prepare")
+        rows, _ = pa.extract_buildings(layer, height_field="",
+                                       floors_field="")
+        assert rows, label
+        out = tmp_path / f"out_{label}"
+        out.mkdir()
+        dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+        monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+        dialog._show_done(run_with(rows, out))
+        text = (out / "population_report.txt").read_text(encoding="utf-8")
+        assert ("Overture (ODbL)" in text) is expect, label
+        dialog.hide()
 
 
 def test_extract_radios_density_ha_and_km2_generic_layer(qgis_app):
@@ -807,8 +877,7 @@ def test_population_dialog_globfp_settings_round_trip(qgis_app, tmp_path):
         tile_shp = tmp_path / "tile.shp"
         tile_shp.touch()
         dialog.globfpWidget.setFilePath(str(tile_shp))
-        # el usuario eligió el .shp a mano (setFilePath programático no
-        # dispara `fileChanged`; la edición manual sí)
+        # edición manual del .shp (setFilePath dispara `fileChanged`)
         dialog.globfpWidget.fileChanged.emit(str(tile_shp))
         dialog.useGlobfp.setChecked(False)
         dialog._save_settings()
@@ -843,6 +912,10 @@ def test_resolve_default_globfp_shp_priority(tmp_path):
     settings.values[pa.KEY_GLOBFP_LAST_DIR] = str(tmp_path / "tile_B")
     assert pa.resolve_default_globfp_shp(
         "", "", settings) == str(last)
+    # guardada CARPETA existente: se respeta (contrato de `globfp_shp`)
+    assert pa.resolve_default_globfp_shp(
+        str(tmp_path / "tile_A"), "", _FakeSettings()) \
+        == str(tmp_path / "tile_A")
 
 
 def test_globfp_default_despues_de_segunda_descarga(qgis_app, tmp_path):

@@ -164,6 +164,23 @@ def test_tag_overture_source_agrega_source_al_geojson(tmp_path):
         ["overture", "overture"]
 
 
+def test_tag_overture_source_properties_null_o_ausentes(tmp_path):
+    """Features con `properties` null o ausente reciben el tag (el dict
+    no puede quedar huérfano)."""
+    dest = tmp_path / "edificios.geojson"
+    dest.write_text(
+        '{"type": "FeatureCollection", "features": ['
+        '{"type": "Feature", "id": "b1",'
+        ' "geometry": {"type": "Point", "coordinates": [1, 2]}},'
+        '{"type": "Feature", "id": "b2", "properties": null,'
+        ' "geometry": {"type": "Point", "coordinates": [3, 4]}}]}',
+        encoding="utf-8")
+    prepare._tag_overture_source(dest)
+    data = json.loads(dest.read_text(encoding="utf-8"))
+    assert data["features"][0]["properties"]["source"] == "overture"
+    assert data["features"][1]["properties"]["source"] == "overture"
+
+
 def test_tag_overture_source_sin_archivo_no_falla(tmp_path):
     prepare._tag_overture_source(tmp_path / "missing.geojson")
 

@@ -274,7 +274,10 @@ def _tag_overture_source(geojson: pathlib.Path) -> None:
     data = json.loads(geojson.read_text(encoding="utf-8"))
     changed = False
     for feature in data.get("features", []):
-        props = feature.setdefault("properties", {}) or {}
+        props = feature.get("properties")
+        if not isinstance(props, dict):
+            props = {}
+            feature["properties"] = props
         if not props.get("source"):
             props["source"] = "overture"
             changed = True
