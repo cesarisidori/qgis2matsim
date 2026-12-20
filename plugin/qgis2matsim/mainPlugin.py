@@ -202,7 +202,15 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
         # en el hilo GUI, antes de que cualquier QgsTask (import/export/
         # validación/ejecución) use CRS desde un hilo secundario: importar
         # pyproj pip en QGIS son dos PROJ en un proceso y terminaba en
-        # access violation.
+        # access violation. La reactivación del fallback pyproj precede al
+        # warm-up para que su caída a pyproj (osgeo ausente) siga
+        # funcionando tras un unload previo (R3 de 0.11.13).
+        try:
+            from matsimkit.crs import allow_pyproj_fallback
+
+            allow_pyproj_fallback(True)
+        except Exception:  # noqa: BLE001 - initGui nunca propaga
+            pass
         warning = warmup_pyproj()
         if warning:
             QgsMessageLog.logMessage(warning, "QGIS2MATSim", Qgis.Warning)
@@ -500,12 +508,17 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
             self.iface.removeDockWidget(dock)
         self._deactivate_quick_adjust_tool()
         # El plugin es el único inyector del backend osr: al descargar,
-        # matsimkit vuelve a su backend por defecto (pyproj en la CLI). Si
-        # alguien recarga el plugin, initGui() vuelve a registrar osr.
+        # matsimkit vuelve a su backend por defecto (pyproj en la CLI). Pero
+        # el proceso QGIS sigue vivo: un get_backend() tardío (worker
+        # detached, recarga parcial) construiría PyprojBackend = dos runtimes
+        # PROJ en el mismo proceso → access violation. Se desactiva el
+        # fallback y el backend queda None (R3 de 0.11.13). Si alguien
+        # recarga el plugin, initGui() reactiva el fallback y registra osr.
         try:
-            from matsimkit.crs import set_backend
+            from matsimkit.crs import allow_pyproj_fallback, set_backend
 
             set_backend(None)
+            allow_pyproj_fallback(False)
         except Exception:  # noqa: BLE001 - unload nunca propaga
             pass
 

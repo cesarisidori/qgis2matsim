@@ -120,6 +120,26 @@ class PyprojBackend:
 #: evita importar pyproj: dos runtime PROJ en el proceso → access violation).
 _OVERRIDE: CrsBackend | None = None
 
+#: Fallback a pyproj permitido. El anfitrión QGIS lo desactiva en ``unload``:
+#: tras ``set_backend(None)`` el proceso QGIS sigue vivo y un ``get_backend``
+#: tardío (worker detached, recarga parcial de módulos) construiría
+#: ``PyprojBackend`` — dos runtimes PROJ en el mismo proceso. El core y la
+#: CLI nunca lo tocan: el default ``True`` conserva el comportamiento
+#: histórico (ver docstring de :func:`get_backend`).
+_ALLOW_PYPROJ_FALLBACK = True
+
+
+def allow_pyproj_fallback(enabled: bool) -> None:
+    """Activa/desactiva el fallback a pyproj sin backend inyectado.
+
+    Con ``False``, ``get_backend()`` devuelve ``None`` cuando no hay override,
+    sin intentar construir ``PyprojBackend`` (no importa pyproj aunque esté
+    instalado). El plugin de QGIS lo desactiva en ``unload`` y lo reactiva en
+    ``initGui``; el core/CLI no lo llama (default ``True``).
+    """
+    global _ALLOW_PYPROJ_FALLBACK
+    _ALLOW_PYPROJ_FALLBACK = bool(enabled)
+
 
 def set_backend(backend: CrsBackend | None) -> None:
     """Registra el backend que deben usar `get_backend`/`transform_point`.
@@ -127,16 +147,26 @@ def set_backend(backend: CrsBackend | None) -> None:
     Pensado para que un anfitrión con un PROJ ya cargado (el plugin de QGIS
     inyecta ``osr``/GDAL) evite el doble PROJ que provoca el crasheo descrito
     en el docstring del módulo. ``None`` restaura el comportamiento por
-    defecto (pyproj si está instalado).
+    defecto (pyproj si está instalado), salvo que el anfitrión haya
+    desactivado antes el fallback con :func:`allow_pyproj_fallback(False)` —
+    entonces ``get_backend()`` devuelve ``None`` sin importar pyproj, como
+    hace el plugin de QGIS en ``unload``.
     """
     global _OVERRIDE
     _OVERRIDE = backend
 
 
 def get_backend() -> CrsBackend | None:
-    """Backend del anfitrión si lo inyectó; si no, pyproj. None → sin CRS."""
+    """Backend del anfitrión si lo inyectó; si no, pyproj. None → sin CRS.
+
+    Sin override, el fallback a pyproj solo se intenta si el flag está
+    activo (:func:`allow_pyproj_fallback`): desactivado, ``None`` significa
+    "sin backend" en vez de "sin pyproj instalado".
+    """
     if _OVERRIDE is not None:
         return _OVERRIDE
+    if not _ALLOW_PYPROJ_FALLBACK:
+        return None
     try:
         return PyprojBackend()
     except ImportError:
