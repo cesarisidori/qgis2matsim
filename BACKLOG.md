@@ -195,11 +195,13 @@ evidencia confirmada por segunda revisión). No provienen del informe perdido
   `PopulationError` (helper compartido `_bbox_no_backend_error`, mismo
   mensaje; los otros dos `require_backend` ya estaban dentro de su try).
   Escenario vacío → `None` verificado con test (tests/test_population_r1_r6.py).
-- R7 [docs/deuda | S] referencias obsoletas post-0.11.10: building_localization
-  :31 y docs/hybrid-population-design.md:483/63 ubican `_crs_gate`/settings en
-  módulos equivocados (`_crs_gate` vive en population_pipeline.py:68); skill
-  local describe caché WeakKeyDictionary y reproyección por registro (hoy dict
-  por corrida y chunks de 50k vértices).
+- R7 COMPLETADO (0.11.14, `14a7ece`): docstring de building_localization y
+  docs:483 apuntan al gate en population_pipeline.py (fachada) y a la
+  reproyección bulk en el worker; skill actualizada (caché dict local por
+  corrida desde 0.11.8; bulk por chunks). Barrido acotado: 9 menciones
+  revisadas sin cambios (fachada correcta, GUI extrae capas / worker
+  reproyecta el tile, fallbacks per-vértice internos correctos). El docstring
+  viaja en el ZIP → release 0.11.14 (ZIP regenerado y --check OK).
 
 Propuesta de ataque: R4 y R5 (S, usuario visible), R1+R6 (S, RAM/errores),
 R2+R3 (concurrencia), R7 al cierre. 6.2 quedó cerrado como documentado (caveat
