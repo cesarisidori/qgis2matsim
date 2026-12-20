@@ -72,7 +72,17 @@ def test_run_pipeline_does_not_retain_buildings_via_metrics_cache(
     ``resolve_indec_dims``, la primera etapa tras el ``del``)."""
     from qgis2matsim import population_logic as pl
 
-    inputs = _inputs(tmp_path)
+    # fuentes MEZCLADAS: el reporte debe contar por OCURRENCIAS (revisión);
+    # un set de fuentes daría 1 por fuente y pegaría este conteo falso
+    rows = [
+        _building(f"b{i}", 10.0 + i * 40, 10.0, height_m=9.0)
+        for i in range(4)
+    ] + [
+        _building(f"o{i}", 10.0 + (4 + i) * 40, 10.0, height_m=9.0,
+                  source="overture")
+        for i in range(2)
+    ]
+    inputs = _inputs(tmp_path, buildings=rows)
     assert inputs.buildings, "el escenario necesita edificios"
 
     refs: list[weakref.ref] = []
@@ -101,6 +111,10 @@ def test_run_pipeline_does_not_retain_buildings_via_metrics_cache(
 
     result = pl.run_pipeline(inputs, rng_seed=7)
     assert result["population_path"]
+    sources = result["report"]["building_sources"]
+    assert sources == {"user": 4, "overture": 2}, (
+        f"conteo de fuentes por fuente única en vez de por ocurrencias "
+        f"(R1, revisión): {sources!r}")
 
 
 # --------------------------------------------------------------------------- R6

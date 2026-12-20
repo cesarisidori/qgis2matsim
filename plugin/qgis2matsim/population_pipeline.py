@@ -16,6 +16,7 @@ import os
 import random
 import shutil
 import tempfile
+from collections import Counter
 from dataclasses import fields as dc_fields
 
 from matsimkit.activity_assignment import (
@@ -213,12 +214,12 @@ def run_pipeline(inputs, *, rng_seed=None, task=None):
         f.name: getattr(result.report, f.name)
         for f in dc_fields(result.report)
     }
-    # sin variable de bucle ligada en ESTE frame: quedarse con el último
-    # Building (el ``for building in buildings`` clásico) retiene también
-    # ese pico de RAM hasta el fin de la corrida (R1)
-    building_sources: dict[str, int] = {}
-    for src in {building.source for building in buildings}:
-        building_sources[src] = building_sources.get(src, 0) + 1
+    # conteo por OCURRENCIAS (revisión): un set de fuentes contaría 1 por
+    # fuente. Sin variable de bucle ligada en ESTE frame: quedarse con el
+    # último Building (el ``for building in buildings`` clásico) retiene
+    # también ese pico de RAM hasta el fin de la corrida (R1)
+    building_sources: dict[str, int] = dict(
+        Counter(building.source for building in buildings))
     n_buildings = len(buildings)
     buildings_apt = len(apt)
     # el caché solo sirve a classify_buildings + allocate_population y
