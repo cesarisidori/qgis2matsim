@@ -176,12 +176,15 @@ evidencia confirmada por segunda revisión). No provienen del informe perdido
 - R3 [concurrencia | estabilidad | M] worker detached tras `unload()`
   (`set_backend(None)`, mainPlugin.py:504-508) puede construir `PyprojBackend`
   → `import pyproj` dentro de QGIS para CRS fuera de las tablas rápidas.
-- R4 RESUELTO (0.11.10+): `prepare_rosario_data.py` emite `source='overture'`
+- R4 COMPLETADO (0.11.11): `prepare_rosario_data.py` emite `source='overture'`
   (DuckDB: literal en el SELECT; CLI: etiquetado del GeoJSON) y
   `_buildings_from_dicts` default `"user"`.
-- R5 RESUELTO (0.11.10+): `globfp_shp` solo se persiste si la editó el usuario
+- R5 COMPLETADO (0.11.11): `globfp_shp` solo se persiste si la editó el usuario
   (`_globfp_shp_edited`); la restauración (`resolve_default_globfp_shp`) exige
-  `isfile` y cae a `last_shp` → `default_globfp_shp`.
+  `isfile`/`isdir` (la carpeta guardada se respeta); defaults de
+  `Building.source`/`load_buildings_geojson` a `"user"` y `_tag_overture_source`
+  robusto a `properties` null/ausente. La restauración cae a `last_shp` →
+  `default_globfp_shp`.
 - R6 [correctitud | usabilidad | S] `require_backend()` fuera del `try` en
   `_scenario_bbox_wgs84` (population_globfp_reproject.py:395):
   `except NoCrsBackendError` (:495) muerto; sin backend propaga excepción cruda
