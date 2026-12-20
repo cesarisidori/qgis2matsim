@@ -62,6 +62,7 @@ from .population_logic import (
     globfp_tile_for_bbox,
     KEY_GLOBFP_LAST_DIR,
     KEY_GLOBFP_LAST_SHP,
+    KEY_GLOBFP_SHP,
     KEY_USE_GLOBFP,
     POPULATION_MODE_DENSITY_HA,
     POPULATION_MODE_DENSITY_KM2,
@@ -141,6 +142,23 @@ def default_globfp_shp(settings) -> str:
         return resolve_globfp_shp(last)
     except PopulationError:
         return ""
+
+
+def resolve_default_globfp_shp(saved_shp, last_shp, settings) -> str:
+    """Default del tile 3D-GloBFP para el diálogo: prioridad
+
+    ``globfp_shp`` guardada (SOLO si existe en disco) → ``last_shp``
+    (.shp concreto del último tile descargado, si existe) → default
+    resuelto desde ``globfp/last_dir``. Una ruta guardada que ya no
+    existe no pisa el tile nuevo de la última descarga.
+    """
+    saved = str(saved_shp or "")
+    if saved and os.path.isfile(saved):
+        return saved
+    last = str(last_shp or "")
+    if last and os.path.isfile(last):
+        return last
+    return default_globfp_shp(settings)
 
 
 def _plan_mode_counts(population_path):
@@ -625,6 +643,9 @@ class PopulationDialog(QDialog):
         self._restoring_settings = False
         self._updating_fields = False
         self._manual_fields = set()
+        # La ruta del tile 3D-GloBFP solo se persiste si la editó el
+        # usuario en esta sesión (el autocompletado del restore no cuenta).
+        self._globfp_shp_edited = False
         self._last_radios_layer = None
         self._last_attractors_layer = None
         self.setWindowTitle(ACTION_TITLE)
@@ -788,7 +809,8 @@ class PopulationDialog(QDialog):
         self.attractorsCombo.currentIndexChanged.connect(
             lambda _i: self._on_attractors_layer_changed(
                 self.attractorsCombo.currentLayer()))
-        self.globfpWidget.fileChanged.connect(self._sync_globfp_checkbox)
+        self.globfpWidget.fileChanged.connect(
+            self._on_globfp_file_changed)
         self._restore_settings()
 
     # ------------------------------------------------ autocompletado zonas
@@ -913,6 +935,13 @@ class PopulationDialog(QDialog):
                 self._manual_fields.discard(widget_name)
             self._set_auto_field(widget_name, target)
 
+    def _on_globfp_file_changed(self, path=""):
+        """Marca edición manual del tile; el autocompletado no cuenta."""
+        if self._restoring_settings or self._updating_fields:
+            return
+        self._globfp_shp_edited = True
+        self._sync_globfp_checkbox(path)
+
     def _sync_globfp_checkbox(self, path=""):
         """Sin tile elegido la casilla GloBFP no aplica; el widget sigue
         editable para poder seleccionar o descartar la ruta."""
@@ -944,8 +973,8 @@ class PopulationDialog(QDialog):
         last_shp = str(self._settings.value(KEY_GLOBFP_LAST_SHP, "") or "")
         if not (last_shp and os.path.isfile(last_shp)):
             last_shp = ""
-        default_shp = (values.get("globfp_shp") or last_shp
-                       or default_globfp_shp(self._settings))
+        default_shp = resolve_default_globfp_shp(
+            values.get("globfp_shp"), last_shp, self._settings)
         self.globfpWidget.setFilePath(default_shp)
         stored_use = self._settings.value(KEY_USE_GLOBFP, None, type=str)
         if stored_use is None or str(stored_use) == "":
@@ -1030,7 +1059,6 @@ class PopulationDialog(QDialog):
             "seed": self.seedSpin.value(),
             "mode": self.modeCombo.currentText(),
             "output_dir": self.outWidget.filePath(),
-            "globfp_shp": self.globfpWidget.filePath(),
             "use_globfp": self.useGlobfp.isChecked(),
             "zone_field": self.zoneField.currentField(),
             "population_field": self.populationField.currentField(),
@@ -1039,6 +1067,10 @@ class PopulationDialog(QDialog):
             "floors_field": self.floorsField.currentField(),
             "poi_category_field": self.poiCategoryField.currentField(),
         }
+        if self._globfp_shp_edited:
+            # Solo la ruta elegida a mano en esta sesión se persiste; el
+            # autocompletado del default no pisa `globfp_shp`.
+            values["globfp_shp"] = self.globfpWidget.filePath()
         return save_population_settings(self._settings, values)
 
     def _save_settings(self):
@@ -1977,6 +2009,7 @@ __all__ = [
     "PopulationPipelineTask",
     "action_specs",
     "default_globfp_shp",
+    "resolve_default_globfp_shp",
     "extract_attractors",
     "extract_buildings",
     "extract_pois",

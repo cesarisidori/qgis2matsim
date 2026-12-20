@@ -804,7 +804,12 @@ def test_population_dialog_globfp_settings_round_trip(qgis_app, tmp_path):
         dialog.zoneField.setField("id")
         dialog.populationField.setField("pob")
         dialog.seedSpin.setValue(-1)
-        dialog.globfpWidget.setFilePath(str(tmp_path / "tile.shp"))
+        tile_shp = tmp_path / "tile.shp"
+        tile_shp.touch()
+        dialog.globfpWidget.setFilePath(str(tile_shp))
+        # el usuario eligió el .shp a mano (setFilePath programático no
+        # dispara `fileChanged`; la edición manual sí)
+        dialog.globfpWidget.fileChanged.emit(str(tile_shp))
         dialog.useGlobfp.setChecked(False)
         dialog._save_settings()
 
@@ -821,6 +826,70 @@ def test_population_dialog_globfp_settings_round_trip(qgis_app, tmp_path):
         dialog2.hide()
     finally:
         QgsProject.instance().removeMapLayer(layer.id())
+
+
+def test_resolve_default_globfp_shp_priority(tmp_path):
+    """Prioridad pura: guardada existente → last_shp existente → default."""
+    saved = _tile_folder(tmp_path / "tile_A")
+    last = _tile_folder(tmp_path / "tile_B", grid_id="374")
+    assert pa.resolve_default_globfp_shp(
+        str(saved), str(last), _FakeSettings()) == str(saved)
+    # guardada inexistente no pisa el tile de la última descarga
+    assert pa.resolve_default_globfp_shp(
+        str(tmp_path / "borrado" / "tile.shp"), str(last),
+        _FakeSettings()) == str(last)
+    # sin guardada ni last: default desde `last_dir`
+    settings = _FakeSettings()
+    settings.values[pa.KEY_GLOBFP_LAST_DIR] = str(tmp_path / "tile_B")
+    assert pa.resolve_default_globfp_shp(
+        "", "", settings) == str(last)
+
+
+def test_globfp_default_despues_de_segunda_descarga(qgis_app, tmp_path):
+    """Descarga A → guardado automático de la generación → descarga B:
+    el default del diálogo debe reflejar el tile B. Antes, la ruta
+    autocompletada A persistida en `globfp_shp` pisaba `last_shp`."""
+    shp_a = _tile_folder(tmp_path / "a")
+    shp_b = _tile_folder(tmp_path / "b", grid_id="374")
+    settings = _FakeSettings()
+    settings.values[pa.KEY_GLOBFP_LAST_DIR] = str(tmp_path / "a")
+    dialog = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog.globfpWidget.filePath() == str(shp_a)
+    # guardado automático SIN edición manual del widget: `globfp_shp`
+    # no se persiste (el autocompletado no cuenta como elección)
+    dialog._save_settings()
+    assert pl.stored_population_settings(settings)["globfp_shp"] == ""
+    settings.setValue(pa.KEY_GLOBFP_LAST_SHP, str(shp_b))
+    dialog.hide()
+    dialog2 = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog2.globfpWidget.filePath() == str(shp_b)
+    dialog2.hide()
+
+
+def test_globfp_autocompletado_no_marca_edicion(qgis_app, tmp_path):
+    """El autocompletado programático no marca `_globfp_shp_edited` y no
+    persiste `globfp_shp`."""
+    shp = _tile_folder(tmp_path)
+    settings = _FakeSettings()
+    settings.values[pa.KEY_GLOBFP_LAST_DIR] = str(tmp_path)
+    dialog = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog.globfpWidget.filePath() == str(shp)
+    assert not dialog._globfp_shp_edited
+    dialog._save_settings()
+    assert pl.stored_population_settings(settings)["globfp_shp"] == ""
+    dialog.hide()
+
+
+def test_globfp_guardada_inexistente_cae_a_last_shp(qgis_app, tmp_path):
+    """Una ruta guardada que ya no existe no bloquea el default: cae a
+    `last_shp` y, si falta, al default de `last_dir`."""
+    shp_b = _tile_folder(tmp_path / "b", grid_id="374")
+    settings = _FakeSettings()
+    settings.setValue(pa.KEY_GLOBFP_SHP, str(tmp_path / "borrado" / "tile.shp"))
+    settings.setValue(pa.KEY_GLOBFP_LAST_SHP, str(shp_b))
+    dialog = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog.globfpWidget.filePath() == str(shp_b)
+    dialog.hide()
 
 
 def test_population_dialog_globfp_checked_without_shp_rejects(qgis_app):
@@ -1199,7 +1268,9 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
     (target / "tile_999" / "otro.shp").touch()
     assert pa.default_globfp_shp(settings) == ""
 
-    # selección manual guardada: pisa al last_shp del último tile
+    # selección manual guardada (si EXISTE en disco): pisa al last_shp
+    # del último tile; una guardada inexistente cae a `last_shp`
+    (tmp_path / "viejo.shp").touch()
     dialog = pa.PopulationDialog(None, None, settings=settings)
     assert dialog.globfpWidget.filePath() == str(tmp_path / "viejo.shp")
     assert dialog.useGlobfp.isChecked()
@@ -1211,6 +1282,11 @@ def test_globfp_download_persists_last_shp_as_dialog_default(
     assert dialog2.useGlobfp.isChecked()
     assert dialog2.useGlobfp.isEnabled()
     dialog2.hide()
+    # guardada inexistente: no pisa al tile de la última descarga
+    settings.values[pl.KEY_GLOBFP_SHP] = str(tmp_path / "borrado" / "t.shp")
+    dialog3 = pa.PopulationDialog(None, None, settings=settings)
+    assert dialog3.globfpWidget.filePath() == last_shp
+    dialog3.hide()
 
 
 # --------------------------------------------------------------------------- #
