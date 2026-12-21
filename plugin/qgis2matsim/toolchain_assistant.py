@@ -27,7 +27,7 @@ Una sola superficie para las dependencias externas del plugin:
 - **Eqasim**: lanzador genérico. AQUÍ solo se guardan la carpeta del
   repositorio, el comando editable y la ruta OPCIONAL del ejecutable `uv`
   (`KEY_EQASIM_DIR`/`KEY_EQASIM_COMMAND`/`KEY_EQASIM_UV`);
-  «Generar Escenario con Eqasim…» los usa tal cual. El plugin no genera
+  «Lanzar pipeline Eqasim (externo)…» los usa tal cual. El plugin no genera
   población ni toca el pipeline del usuario.
 - **SimWrapper**: estado del paquete pip `simwrapper` e instalación asíncrona
   con el pip del Python de QGIS (`QProcess` + log en vivo + timeout). El
@@ -436,8 +436,9 @@ class ToolchainAssistantDialog(QDialog):
         self.eqasimCommandEdit.setObjectName("eqasimCommandEdit")
         self.eqasimCommandEdit.setPlaceholderText(DEFAULT_EQASIM_COMMAND)
         self.eqasimCommandEdit.setToolTip(
-            "Comando que «Generar Escenario con Eqasim…» ejecutará tal cual "
-            "en la carpeta de Eqasim. Editable: uv run -m synpp config.yml, "
+            "Comando que «Lanzar pipeline Eqasim (externo)…» ejecutará "
+            "tal cual en la carpeta de Eqasim. Editable: uv run -m synpp "
+            "config.yml, "
             "conda run -n eqasim python -m synpp config.yml, etc. El plugin "
             "no inyecta la carpeta de salida: si quieres que tu pipeline "
             "escriba allí, indícalo en el comando o en tu configuración.")

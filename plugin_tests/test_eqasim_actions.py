@@ -895,7 +895,7 @@ def test_action_specs_y_dialog_attrs(qgis_app):
     specs = eqasim_actions.action_specs(plugin)
     assert len(specs) == 1
     spec = specs[0]
-    assert spec["title"] == "Generar Escenario con Eqasim…"
+    assert spec["title"] == "Lanzar pipeline Eqasim (externo)…"
     assert spec["object_name"] == "qgis2matsimEqasimGenerate"
     assert spec["checkable"] is False
     assert spec["slot"].__self__ is plugin

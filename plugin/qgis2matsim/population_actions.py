@@ -2,9 +2,9 @@
 
 Dos acciones en el submenú «Datos» (patrón `eqasim_actions.py`):
 
-1. «Generar población MATSim…»: diálogo de insumos (radios, edificios, POIs,
-   OD, CRS-001, salida). La EXTRACCIÓN de capas QGIS ocurre AQUÍ, en el hilo
-   GUI, ANTES del worker: geometrías a WKT ya reproyectadas al CRS del
+1. «Generar población (flujo propio)…»: diálogo de insumos (radios, edificios,
+   POIs, OD, CRS-001, salida). La EXTRACCIÓN de capas QGIS ocurre AQUÍ, en el
+   hilo GUI, ANTES del worker: geometrías a WKT ya reproyectadas al CRS del
    proyecto, campos a valores planos. El worker
    (`population_logic.run_pipeline`, datos puros) corre vía
    `TaskHost._submit_task` (retiene la tarea en `_ACTIVE_TASKS` hasta
@@ -85,7 +85,7 @@ POPULATION_ACTION = "qgis2matsimPopulationGenerate"
 GLOBFP_ACTION = "qgis2matsimGlobfpDownload"
 
 #: Título exacto de las acciones y submenú donde se registran («Datos»).
-ACTION_TITLE = "Generar población MATSim…"
+ACTION_TITLE = "Generar población (flujo propio)…"
 GLOBFP_TITLE = "Descargar alturas 3D-GloBFP…"
 ACTION_GROUP = "Datos"
 
@@ -652,6 +652,14 @@ class PopulationDialog(QDialog):
         self.setWindowTitle(ACTION_TITLE)
         self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
+        intro = QLabel(
+            "Genera population.xml.gz en la carpeta que elijas (flujo propio "
+            "del plugin: radios → edificios → IPU → destinos). El escenario "
+            "NO se importa solo: al terminar, impórtalo con «Importar "
+            "MATSim…».")
+        intro.setObjectName("populationIntroLabel")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
 
         form = QFormLayout()
         # --- radios
@@ -1230,17 +1238,26 @@ class PopulationDialog(QDialog):
         self.done(result)
 
     def done(self, result):
-        """Éxito: resumen COMPLETO + reporte .txt junto a la salida (GUI)."""
+        """Éxito: reporte .txt SIEMPRE; resumen solo si el diálogo vive."""
+        lines, warnings, report_written = self._write_report_txt(result)
         if self._closed:
-            return  # el diálogo ya no existe para el usuario: solo el .txt
+            return  # el .txt ya está escrito; el resumen exige C++ vivo
         try:
-            self._show_done(result)
+            self._show_done(result, lines, warnings, report_written)
         except RuntimeError:
             pass  # C++ del diálogo ya borrado: el .txt igual se escribió
         finally:
             self._task_done()
 
-    def _show_done(self, result):
+    def _write_report_txt(self, result):
+        """Arma el reporte y escribe population_report.txt junto a la salida.
+
+        Se llama SIEMPRE que la generación termina bien, incluso si el
+        usuario ya cerró el diálogo (carrera de cierre sobre el callback):
+        el .txt es la evidencia que sobrevive a la GUI. Un fallo de
+        escritura se reporta en el log de QGIS y devuelve written=False sin
+        interrumpir el resumen.
+        """
         report = result.get("report", {}) if isinstance(result, dict) else {}
         counts = report.get("counts", {}) or {}
         allocation = report.get("allocation", {}) or {}
@@ -1311,16 +1328,25 @@ class PopulationDialog(QDialog):
         if warnings:
             lines.extend(f"- {w}" for w in warnings)
         self.result_summary = result
-        report_written = False
         out_dir = os.path.dirname(population_path)
+        report_written = False
         if out_dir:
             try:
                 with open(os.path.join(out_dir, "population_report.txt"),
                           "w", encoding="utf-8") as fh:
                     fh.write("\n".join(lines) + "\n")
                 report_written = True
-            except OSError:
-                pass
+            except OSError as exc:
+                QgsMessageLog.logMessage(
+                    f"No se pudo escribir population_report.txt en "
+                    f"{out_dir}: {exc}", LOG_TAG, Qgis.Warning)
+        return lines, warnings, report_written
+
+    def _show_done(self, result, lines=None, warnings=None,
+                   report_written=None):
+        """Resumen COMPLETO en QMessageBox (hilo GUI)."""
+        if lines is None:
+            lines, warnings, report_written = self._write_report_txt(result)
         box = QMessageBox(self)
         box.setIcon(standard_icon("Information"))
         box.setWindowTitle(ACTION_TITLE)

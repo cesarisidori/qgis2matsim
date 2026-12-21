@@ -2092,3 +2092,84 @@ def test_show_done_report_lists_extra_activities_and_modes(
     assert "leisure=2" in text
     assert "walk=2, car=1, pt=3" in text
     dialog.hide()
+
+
+def _done_result(tmp_path, subdir="out_done"):
+    """Resultado dict liviano (sin correr el pipeline) para `done()`."""
+    out = tmp_path / subdir
+    out.mkdir()
+    return {
+        "population_path": str(out / "population.xml.gz"),
+        "report": {
+            "counts": {"plans": 1, "radios": 1, "buildings_apt": 1,
+                       "households": 1, "persons": 1, "od_rows": 0},
+            "allocation": {},
+            "warnings": ["un aviso"],
+        },
+    }
+
+
+def test_done_writes_report_even_when_dialog_closed(
+        qgis_app, tmp_path, monkeypatch):
+    """Regresión: `done()` escribe population_report.txt aunque el diálogo
+    ya esté cerrado (carrera de cierre sobre el callback); en ese caso NO
+    se crea ningún QMessageBox."""
+    result = _done_result(tmp_path)
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    _FakeMessageBox.last = None
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    dialog._closed = True
+    dialog.done(result)
+    out = Path(result["population_path"]).parent
+    assert (out / "population_report.txt").exists()
+    assert _FakeMessageBox.last is None
+
+
+def test_done_logs_failed_report_write(qgis_app, tmp_path, monkeypatch):
+    """Regresión: el OSError al escribir el reporte se reporta en el log de
+    QGIS (no se traga en silencio) y el resumen igual se muestra, sin
+    referenciar el reporte que no existe."""
+    bloqueo = tmp_path / "no_carpeta"
+    bloqueo.write_text("un archivo donde iría la carpeta", encoding="utf-8")
+    result = _done_result(tmp_path)
+    result["population_path"] = str(
+        bloqueo / "population.xml.gz")
+    log = []
+    monkeypatch.setattr(pa.QgsMessageLog, "logMessage",
+                        lambda msg, tag, level: log.append(msg))
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    monkeypatch.setattr(pa, "QMessageBox", _FakeMessageBox)
+    dialog.done(result)
+    assert len(log) == 1 and "population_report.txt" in log[0]
+    box = _FakeMessageBox.last
+    assert box is not None and box.executed
+    assert "Avisos: 1" in box.text
+    assert "ver population_report.txt" not in box.text
+    dialog.hide()
+
+
+def test_population_dialog_intro_label(qgis_app):
+    """El diálogo declara de entrada qué produce y que NO auto-importa."""
+    dialog = pa.PopulationDialog(None, None, settings=_FakeSettings())
+    intro = dialog.findChild(pa.QLabel, "populationIntroLabel")
+    assert intro is not None
+    texto = intro.text()
+    assert "population.xml.gz" in texto
+    assert "Importar MATSim" in texto
+    dialog.hide()
+
+
+def test_population_action_title():
+    """El título del menú distingue el flujo propio del lanzador Eqasim."""
+
+    class Plugin:
+        def _open_population_generate(self, _checked=False):
+            pass
+
+        def _open_globfp_download(self, _checked=False):
+            pass
+
+    specs = pa.action_specs(Plugin())
+    assert specs[0]["title"] == "Generar población (flujo propio)…"
+    assert specs[0]["object_name"] == "qgis2matsimPopulationGenerate"
+    assert pa.ACTION_TITLE == "Generar población (flujo propio)…"

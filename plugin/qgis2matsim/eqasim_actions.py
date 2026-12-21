@@ -1,4 +1,4 @@
-"""Acción «Generar Escenario con Eqasim…» (Hito 11): lanzador genérico.
+"""Acción «Lanzar pipeline Eqasim (externo)…» (Hito 11): lanzador genérico.
 
 El plugin NO sabe generar población. Este módulo solo:
 
@@ -56,7 +56,7 @@ from .toolchain_logic import (DEFAULT_EQASIM_COMMAND,
 EQASIM_ACTION = "qgis2matsimEqasimGenerate"
 
 #: Título exacto de la acción y submenú donde se registra («Datos»).
-ACTION_TITLE = "Generar Escenario con Eqasim…"
+ACTION_TITLE = "Lanzar pipeline Eqasim (externo)…"
 ACTION_GROUP = "Datos"
 
 #: Atributos de diálogo que `unload()` debe liberar (el diálogo expone
