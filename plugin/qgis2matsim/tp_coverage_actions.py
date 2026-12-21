@@ -262,6 +262,7 @@ class TpCoverageActions:
 def create_tp_coverage_dialog(iface):
     """Diálogo programático con los 4 combos y el buffer."""
     from qgis.core import QgsMapLayerProxyModel
+    from qgis.gui import QgsMapLayerComboBox
     from qgis.PyQt.QtWidgets import (QComboBox, QDialog, QDialogButtonBox,
                                      QFormLayout, QLabel, QVBoxLayout)
 
@@ -276,13 +277,13 @@ def create_tp_coverage_dialog(iface):
                 "al área). El resultado es una tabla nueva; no modifica la "
                 "capa de líneas.", self))
             form = QFormLayout()
-            self.linesCombo = QComboBox(self)
+            self.linesCombo = QgsMapLayerComboBox(self)
             self.linesCombo.setFilters(
                 QgsMapLayerProxyModel.Filter.LineLayer)
             form.addRow("Capa de líneas de TP", self.linesCombo)
             self.lineFieldCombo = QComboBox(self)
             form.addRow("Campo id de línea", self.lineFieldCombo)
-            self.zonesCombo = QComboBox(self)
+            self.zonesCombo = QgsMapLayerComboBox(self)
             self.zonesCombo.setFilters(
                 QgsMapLayerProxyModel.Filter.PolygonLayer)
             form.addRow("Capa de población (polígonos)", self.zonesCombo)
