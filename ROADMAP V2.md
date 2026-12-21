@@ -14,7 +14,7 @@ Este documento registra ideas, mejoras de UX y funcionalidades avanzadas inspira
 - [ ] **Generador de Escenario Base**: Un botón en QGIS que ejecute el pipeline de Eqasim (Python) para generar `network.xml`, `population.xml` y `facilities.xml` a partir de datos de censo, matrices OD y uso de suelo.
 
 ## 🎨 2. Mejoras de Interfaz y UX (Inspirado en 02TODLab)
-- [ ] **Load Demo District (Cargar Escenario de Prueba)** (EN CURSO): Un botón que cargue automáticamente el escenario `equil` de MATSim (o uno propio preempaquetado) para que el usuario pueda probar el flujo completo sin buscar archivos en su disco.
+- [x] **Load Demo District (Cargar Escenario de Prueba)**: el menú «Datos → Cargar escenario de demostración…» carga el escenario `demo_berlin/` incluido con el plugin (equil trasladado a Berlín: red 15/23, población 100 agentes, conteos de 24 h y vehicles; ~96 KB, viaja en el ZIP). Flujo completo verificado: importar → cargar conteos → validar (solo findings `info`) → simular (exit 0) → cargar resultados → «Ver Calibración» (los 5 links con GEH < 5, con la muestra al 100 %).
 - [x] **Proveedor de Processing**: Registrar las funciones clave (Importar, Exportar, Validar, Comparar escenarios A vs B) como algoritmos en la Caja de Herramientas de QGIS (`plugin/qgis2matsim/processing_provider.py`), para que usuarios avanzados puedan usarlas en scripts o en el Modelador Gráfico.
 - [x] **Generador de Reportes HTML**: Un botón para exportar un informe de calibración autocontenido (HTML) con tablas de GEH, gráficos de barras (observado vs simulado) y capturas del mapa (`plugin/qgis2matsim/report_logic.py`, `reporte de calibración`).
 

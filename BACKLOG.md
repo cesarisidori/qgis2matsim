@@ -4,6 +4,20 @@ Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
 del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 `ROADMAP.md` / `ROADMAP V2.md`.
 
+## Demo District (resuelto, evidencia 2026-12-21)
+
+- **Ítem**: «Cargar Escenario de Prueba» ya está implementado como acción
+  `qgis2matsimLoadDemo` («Datos → Cargar escenario de demostración…»,
+  `plugin/qgis2matsim/project_actions.py`). El escenario `demo_berlin/`
+  (~96 KB) viaja como datos del plugin en el ZIP; 7 tests en
+  `plugin_tests/test_demo_scenario.py`. Verificado en vivo sobre QGIS 3.44:
+  import → conteos (120 filas snappeadas a la red) → validación (24 findings
+  `info`) → simulación con el config del demo (exit 0, 15 nodos/23
+  links/100 agentes) → cargar resultados (23 links, 201 viajes) → «Ver
+  Calibración»: los 5 links con GEH < 5 (con muestra 100 %; con muestra
+  1 % persistida de otra sesión los volúmenes escalan ×100 y el GEH sale
+  alto: es comportamiento esperado, no bug).
+
 ## Simulación y config (F3)
 
 - **Sincronización de modos**: los modos presentes en los planes pero
