@@ -4,6 +4,19 @@ Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
 del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 `ROADMAP.md` / `ROADMAP V2.md`.
 
+## Hover de GEH (resuelto, evidencia 2026-12-21)
+
+- **Ítem**: Map Tip nativo de QGIS sobre la capa de red calibrada
+  (`counts_logic.geh_map_tip_expression` puro + `counts_layers.enable_geh_map_tips`,
+  activado por `apply_geh_style` y apagado por `restore_previous_style`).
+  Versión 0.11.15 (viaja en el ZIP). Evidencia en vivo (QGIS 3.44.7,
+  calibración real del demo): `MATSim links` con join de la tabla GEH →
+  `showMapTips=True`, expresión válida y evaluación idéntica a la tabla:
+  link «1» → «GEH: 1,26 · Simulado: 100 · Observado: 113»; link «3» (sin
+  conteo) → «GEH: — · Simulado: — · Observado: —» sin romper el tooltip.
+  Nota de locale: `format_number` respeta el locale de QGIS (coma decimal
+  en es); el separador «·» evita ambigüedad.
+
 ## Demo District (resuelto, evidencia 2026-12-21)
 
 - **Ítem**: «Cargar Escenario de Prueba» ya está implementado como acción

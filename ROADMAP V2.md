@@ -19,7 +19,7 @@ Este documento registra ideas, mejoras de UX y funcionalidades avanzadas inspira
 - [x] **Generador de Reportes HTML**: Un botón para exportar un informe de calibración autocontenido (HTML) con tablas de GEH, gráficos de barras (observado vs simulado) y capturas del mapa (`plugin/qgis2matsim/report_logic.py`, `reporte de calibración`).
 
 ## 📊 3. Análisis y Calibración Avanzada
-- [ ] **Mapa de Calor de GEH**: Refinar la simbología actual para que muestre el valor exacto del GEH al pasar el ratón por encima del link.
+- [x] **Mapa de Calor de GEH**: además del mapa de calor por reglas, al pasar el ratón por un link calibrado el canvas muestra el Map Tip nativo de QGIS con GEH, volumen simulado y observado (los mismos valores que la tabla «Calibración GEH»; links sin GEH muestran «—»). Lógica pura en `counts_logic.geh_map_tip_expression`, wiring en `counts_layers.enable_geh_map_tips` (se activa con el estilo GEH y «Restaurar» lo apaga).
 - [x] **Editor de Atributos en Mapa**: Edición de capacidad/velocidad/modos de un link reflejada en el XML al exportar. NOTA: se entrega vía sesión de edición + «Quick Adjust» (tabla 24 h, `panel_quick_adjust.py`), no con doble clic sobre el mapa.
 - [x] **Integración con SimWrapper**: Generación automática de los archivos `viz-*.yaml` tras la simulación (red verificada; los paneles de trips/events dependen de los CSV que produce el contrib de SimWrapper) y servidor HTTP local verificado contra el cliente real simwrapper.app.
 
