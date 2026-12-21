@@ -39,6 +39,26 @@ def _touch(path: Path) -> Path:
     return path
 
 
+# ------------------------------------------------------- map tip de GEH
+
+
+def test_geh_map_tip_expression_contiene_los_tres_valores():
+    expr = counts_logic.geh_map_tip_expression()
+    assert 'GEH: ' in expr
+    assert 'Simulado: ' in expr
+    assert 'Observado: ' in expr
+    # mismo fallback diario/horario que el renderer del mapa de calor
+    assert counts_logic.GEH_VALUE_EXPRESSION in expr
+    # los campos que une join_geh_layer a la red
+    for field in ('"geh"', '"geh_max_hora"', '"modelado"', '"observado"'):
+        assert field in expr
+
+
+def test_geh_map_tip_expression_es_determinista():
+    assert (counts_logic.geh_map_tip_expression()
+            == counts_logic.geh_map_tip_expression())
+
+
 # --------------------------------------------------------------- búsqueda
 
 

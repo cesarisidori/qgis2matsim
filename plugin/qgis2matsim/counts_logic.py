@@ -958,6 +958,35 @@ def format_calibration_message(summary: dict, volume_source: str,
     return text
 
 
+#: Expresión del valor de GEH: diario o, si no hay, el peor horario. Es la
+#: misma que usa el renderer del mapa de calor (`counts_layers` la reutiliza).
+GEH_VALUE_EXPRESSION = 'coalesce("geh", "geh_max_hora")'
+
+#: Tooltip nativo de QGIS (Map Tips) para un link calibrado: GEH, volumen
+#: simulado y observado. `coalesce`/`format_number` garantizan que un link
+#: sin GEH (sin join o sin conteo) muestra «—» en vez de romper el tooltip
+#: con NULL. Sin QGIS: es solo texto que QGIS evalúa.
+GEH_MAP_TIP_SENTINEL = "—"
+
+
+def geh_map_tip_expression() -> str:
+    """Expresión QGIS del Map Tip de calibración.
+
+    Los tres datos salen de los campos que `join_geh_layer` une a la red
+    (``geh``/``geh_max_hora``/``modelado``/``observado``); el GEH usa el
+    mismo fallback horario que pinta el mapa de calor.
+    """
+    def _shown(field: str, decimals: int) -> str:
+        return (f"coalesce(format_number({field}, {decimals}), "
+                f"'{GEH_MAP_TIP_SENTINEL}')")
+
+    geh = _shown(GEH_VALUE_EXPRESSION, 2)
+    sim = _shown('"modelado"', 0)
+    obs = _shown('"observado"', 0)
+    return (f"concat('GEH: ', {geh}, ' · Simulado: ', {sim}, "
+            f"' · Observado: ', {obs})")
+
+
 def load_volumes(path: str, mode: str | None = None):
     """Volúmenes simulados con el lector de matsimkit (eventos incluidos)."""
     from matsimkit.calibration import read_link_volumes

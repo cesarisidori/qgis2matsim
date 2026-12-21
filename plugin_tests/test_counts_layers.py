@@ -363,3 +363,82 @@ def test_coercion_int8_e_integer64():
     assert counts_layers.link_id_spec(big, "id", rows) == ("int8", int)
     normal = QgsVectorLayer("LineString?field=id:integer", "normal", "memory")
     assert counts_layers.link_id_spec(normal, "id", rows) == ("integer", int)
+
+
+# ------------------------------------------------------- hover (Map Tips)
+
+
+def _calibrated_network(project):
+    """Red con tabla GEH unida y estilo de calibración aplicado."""
+    from qgis2matsim import counts_layers
+
+    network = _line_layer()
+    project.addMapLayer(network)
+    table = counts_layers.build_geh_table(
+        project, [
+            {"link_id": "l1", "observado": 113.0, "modelado": 100.0,
+             "geh": 1.2649110640673518, "geh_max_hora": None},
+        ], network, "id")
+    assert counts_layers.join_geh_layer(network, table, "id") is True
+    counts_layers.apply_geh_style(network)
+    return network
+
+
+def _evaluate_display_expression(layer, feature):
+    from qgis.core import QgsExpression, QgsExpressionContext
+
+    expression = QgsExpression(layer.displayExpression())
+    assert expression.isValid(), expression.parserErrorString()
+    context = QgsExpressionContext()
+    context.setFeature(feature)
+    return expression.evaluate(context)
+
+
+def test_map_tip_se_activa_con_el_estilo_geh(project, qgis_app):
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
+    from qgis.core import QgsExpression
+    from qgis2matsim import counts_layers
+
+    network = _calibrated_network(project)
+    assert network.displayExpression() == counts_layers.geh_map_tip_expression()
+    assert network.customProperty(
+        counts_layers.MAP_TIPS_PROPERTY) is True
+    assert QgsExpression(network.displayExpression()).isValid()
+
+
+def test_map_tip_coincide_con_la_tabla_de_calibracion(project, qgis_app):
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
+    from qgis2matsim import counts_layers
+
+    network = _calibrated_network(project)
+    feature = next(network.getFeatures("\"id\" = 'l1'"))
+    # mismos valores que la tabla «Calibración GEH»: obs 113, sim 100
+    assert _evaluate_display_expression(network, feature) == (
+        "GEH: 1.26 · Simulado: 100 · Observado: 113")
+
+
+def test_map_tip_sin_geh_muestra_sentinel_y_no_rompe(project, qgis_app):
+    """Red calibrada SIN join: el tooltip muestra «—», nunca NULL ni traceback."""
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
+    from qgis2matsim import counts_layers
+
+    network = _line_layer()
+    project.addMapLayer(network)
+    counts_layers.apply_geh_style(network)  # sin join: la red no trae campos GEH
+    assert network.displayExpression() == counts_layers.geh_map_tip_expression()
+    feature = next(network.getFeatures("\"id\" = 'l2'"))
+    assert _evaluate_display_expression(network, feature) == (
+        "GEH: — · Simulado: — · Observado: —")
+
+
+def test_restaurar_apaga_el_map_tip(project, qgis_app):
+    pytest.importorskip("qgis.core", reason="requiere QGIS/PyQGIS instalado")
+    from qgis2matsim import counts_layers
+
+    network = _calibrated_network(project)
+    assert counts_layers.restore_previous_style(network) is True
+    assert network.customProperty(
+        counts_layers.MAP_TIPS_PROPERTY) is False
+    # QGIS normaliza una expresión vacía al campo de visualización ('"id"'):
+    # lo que apaga el hover es showMapTips=False; la expresión ya no es la del GEH.
+    assert network.displayExpression() != counts_layers.geh_map_tip_expression()

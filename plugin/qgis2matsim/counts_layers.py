@@ -36,10 +36,12 @@ from qgis.PyQt.QtGui import QColor
 
 try:  # dentro del paquete del plugin
     from .counts_logic import (CalibrationWorkError, canonical_link_id,
-                               counts_link_field, detect_counts_schema)
+                               counts_link_field, detect_counts_schema,
+                               geh_map_tip_expression)
 except ImportError:  # pruebas: módulo suelto con el directorio del plugin en sys.path
     from counts_logic import (CalibrationWorkError, canonical_link_id,
-                              counts_link_field, detect_counts_schema)
+                              counts_link_field, detect_counts_schema,
+                              geh_map_tip_expression)
 
 #: Umbrales estándar del GEH, espejo de `matsimkit.calibration` (el plugin
 #: arranca aunque matsimkit no esté instalado; los tests comprueban la igualdad).
@@ -700,6 +702,27 @@ def build_geh_renderer(layer):
     return QgsRuleBasedRenderer(root)
 
 
+#: Propiedad por capa de QGIS que activa el hover (Map Tips) en el canvas.
+MAP_TIPS_PROPERTY = "showMapTips"
+
+
+def enable_geh_map_tips(layer) -> None:
+    """Activa el tooltip nativo de QGIS con GEH/simulado/observado.
+
+    La expresión la evalúa el canvas en cada hover sobre la capa de red con
+    la tabla de calibración unida (`join_geh_layer`); usa el mismo fallback
+    diario/horario que el mapa de calor y muestra «—» en links sin GEH.
+    """
+    layer.setDisplayExpression(geh_map_tip_expression())
+    layer.setCustomProperty(MAP_TIPS_PROPERTY, True)
+
+
+def disable_geh_map_tips(layer) -> None:
+    """Apaga el tooltip de calibración (lo usa «Restaurar»)."""
+    layer.setDisplayExpression("")
+    layer.setCustomProperty(MAP_TIPS_PROPERTY, False)
+
+
 def apply_geh_style(layer) -> None:
     """Aplica el mapa de calor sin pisar nunca el estilo original guardado.
 
@@ -716,6 +739,7 @@ def apply_geh_style(layer) -> None:
     manager = layer.styleManager()
     if layer.customProperty(GEH_STYLE_PROPERTY):
         layer.setRenderer(build_geh_renderer(layer))
+        enable_geh_map_tips(layer)
         layer.triggerRepaint()
         return
     if PREV_STYLE_NAME in manager.styles():
@@ -727,6 +751,7 @@ def apply_geh_style(layer) -> None:
     manager.setCurrentStyle(GEH_STYLE_NAME)
     layer.setCustomProperty(GEH_STYLE_PROPERTY, True)
     layer.setRenderer(build_geh_renderer(layer))
+    enable_geh_map_tips(layer)
     layer.triggerRepaint()
 
 
@@ -751,6 +776,7 @@ def restore_previous_style(layer) -> bool:
     manager.setCurrentStyle(RESTORED_STYLE_NAME)
     if GEH_STYLE_NAME in manager.styles():
         manager.removeStyle(GEH_STYLE_NAME)
+    disable_geh_map_tips(layer)
     layer.setCustomProperty(GEH_STYLE_PROPERTY, False)
     layer.triggerRepaint()
     return True
