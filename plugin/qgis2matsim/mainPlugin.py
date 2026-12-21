@@ -49,6 +49,8 @@ from .population_actions import (DIALOG_ATTRS as POPULATION_DIALOG_ATTRS,
                                  action_specs as population_action_specs)
 from .import_logic import warmup_pyproj
 from .isochrones_actions import ISOCHRONE_ACTION, IsochroneActions
+from .tp_coverage_actions import (TP_COVERAGE_ACTION, TP_COVERAGE_TITLE,
+                                  TpCoverageActions)
 from .network_edits import NetworkEdits
 from .network_edits_tools import NetworkEditsTools
 from .network_tools_actions import NetworkToolsActions
@@ -107,7 +109,7 @@ MENU_GROUPS = (
                POPULATION_ACTION, GLOBFP_ACTION, EXPORT_ACTION)),
     ("Análisis", (VALIDATE_ACTION, COUNTS_ACTION, EXPORT_COUNTS_ACTION,
                   CALIBRATE_ACTION, REPORT_ACTION, ISOCHRONE_ACTION,
-                  LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
+                  TP_COVERAGE_ACTION, LOAD_RESULTS_ACTION, SIMWRAPPER_ACTION)),
     ("Simulación", (RUN_ACTION, TOOLCHAIN_ASSISTANT_ACTION)),
     ("Edición", (EDIT_ACTION, BULK_EDIT_ACTION, SPLIT_ACTION, MOVE_NODE_ACTION,
                  BIDIRECTIONAL_ACTION, REVERSE_LINK_ACTION,
@@ -121,7 +123,7 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
                    PopulationActions,
                    TransitActions, ChangesetsActions, ResultsActions,
                    NetworkEdits, NetworkEditsTools, CalibrationActions,
-                   IsochroneActions):
+                   IsochroneActions, TpCoverageActions):
     """Ciclo de vida del plugin: alta de GUI en initGui y limpieza en unload.
 
     `TaskHost` aporta `_submit_task`/`_run_background`; los demás mixins, los
@@ -286,6 +288,12 @@ class MatsimPlugin(TaskHost, SimWrapperActions, NetworkToolsActions, BulkEditAct
                 "Calcular Isócrona…",
                 ISOCHRONE_ACTION,
                 self._open_isochrone,
+                icon_path,
+            ),
+            self._create_action(
+                TP_COVERAGE_TITLE,
+                TP_COVERAGE_ACTION,
+                self._open_tp_coverage,
                 icon_path,
             ),
             self._create_action(
