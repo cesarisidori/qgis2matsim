@@ -4,6 +4,34 @@ Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
 del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 `ROADMAP.md` / `ROADMAP V2.md`.
 
+## Renombres de menú + reporte de población (resuelto, evidencia 2026-12-21)
+
+- **Ticket**: revisión de menús «Generar Escenario con Eqasim…» vs «Generar
+  población MATSim…» (0.11.17, commit `d1a588a`). Revisión con
+  code-reviewer: flujos INDEPENDIENTES — `eqasim_actions` no importa de
+  `population_*` ni al revés; Eqasim es lanzador externo (comando tal cual,
+  default `uv run -m synpp config.yml`; persiste `KEY_JAR`/`KEY_MAIN_CLASS`
+  y abre la importación precargada solo si exit 0 y hay `config.xml`), el
+  flujo de población es propio (H2b→H2→IPU→hogares→H3→H1,
+  `population.xml.gz` + reporte, sin auto-importar). Ambos convergen solo en
+  el pipeline de importación, y ahí por código únicamente Eqasim.
+- **Renombres**: «Lanzar pipeline Eqasim (externo)…» y «Generar población
+  (flujo propio)…» (asistente y tooltips alineados). Nota introductoria en
+  el diálogo de población (`populationIntroLabel`): genera `population.xml.gz`
+  y NO se importa solo.
+- **Fix del reporte** (`population_actions.py`): `done()` escribe
+  `population_report.txt` aunque el diálogo ya esté cerrado (carrera de
+  cierre sobre el callback: antes lo saltaba) y el `OSError` al escribirlo
+  se reporta en el log de QGIS (antes `pass` silencioso). Tests de
+  regresión: reporte con diálogo cerrado sin `QMessageBox`; fallo de
+  escritura logueado; nota y títulos.
+- **Evidencia en vivo (QGIS 3.40.10, recarga MCP desde el repo)**: menú
+  «Datos» muestra los dos títulos nuevos; el diálogo de población trae la
+  nota y el título nuevo; `done()` con `_closed=True` escribe el
+  `population_report.txt` y el `OSError` con carpeta inválida queda en el
+  log (tag «QGIS2MATSim/población»). 172 tests del ciclo en verde (QGIS
+  4.0.0); ZIP `dist/qgis2matsim-0.11.17.zip` regenerado y `--check` OK.
+
 ## Cobertura de TP (resuelto, evidencia 2026-12-21)
 
 - **Ítem**: «Cobertura de TP…» (menú «Análisis», versión 0.11.16): buffer
@@ -123,7 +151,15 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   streaming puro. (`docs/notas-f4.md`)
 
 
-## Edición de facilities (F5.2, solicitado 2026-12-11)
+## Edición de facilities (F5.2, solicitado 2026-12-11) — ENTREGADO en 0.10.26
+
+- **Nota (2026-12-21)**: esta sección quedó obsoleta — el Camino 2 se
+  entregó en 0.10.26 (changelog en `metadata.txt`): journal completo de
+  facilities (`add_facility`/`delete_facility`/`move_facility` + replay y
+  undo R0 byte-idéntico, incluidos los hijos `<activity>`;
+  `src/matsimkit/journal_ops.py:395-506`) y la capa «MATSim facilities» en
+  el flujo de registro (`edit_logic.MANDATORY_FIELDS` tiene `mk_facilities`).
+  Se conserva como registro histórico de la decisión; NO es deuda pendiente.
 
 - **DECISIÓN (2026-12-11)**: se adopta el **Camino 2** (journal completo de
   facilities, sin el atajo del exportador). Queda postergado hasta cerrar el
