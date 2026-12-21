@@ -4,6 +4,33 @@ Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
 del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 `ROADMAP.md` / `ROADMAP V2.md`.
 
+## Cobertura de TP (resuelto, evidencia 2026-12-21)
+
+- **Ítem**: «Cobertura de TP…» (menú «Análisis», versión 0.11.16): buffer
+  400/500 m sobre una capa de líneas del proyecto + intersección con una
+  capa de polígonos de población (reparto proporcional al área); resultado
+  por línea + agregado (unión de buffers) en la capa de memoria «Cobertura
+  TP». Lógica pura con shapely en `tp_coverage_logic.py` (decisión del plan:
+  capa virtual SQL descartada — el proyecto y el plugin no usan
+  `QgsVirtualLayer` y la lógica pura es testeable sin QGIS; el SQL espacial
+  quedó como CONTRASTE, no como implementación). Cálculo en `QgsTask`
+  (TaskHost). No modifica la capa de líneas: si ya trae `pob_servida`, el
+  aviso lo declara y el resultado va en capa nueva.
+- **Evidencia en vivo (QGIS 3.44.7, proyecto PTV Lines Aguascalientes,
+  densidad_aguascalientes.gpkg)**: Lineas (3 líneas, EPSG:6362) ×
+  Poblacion_original (11.632 AGEBs, POBTOT suma 864.184, min 0). Resultado:
+  @400 m L1 17.262.5 / L2 19.139.6 / L3 17.771.0, TOTAL 48.656.3;
+  @500 m L1 23.209.2 / L2 25.863.5 / L3 22.764.0, TOTAL 61.336.6.
+  Contraste: SQL espacial con ST_Buffer/ST_Intersection/ST_Area sobre las
+  mismas capas dio L1 17.266 @400 m y 23.214 @500 m (diferencia < 0.03 %,
+  redondeos de GEOS); el valor manual previo del usuario (16.075) es
+  consistente con buffer ≈400 m proporcional. `pob_servida` de `Lineas`
+  intacta (16075) tras ambas corridas.
+- **Bug corregido en vivo**: los combos de capa del diálogo usaban
+  `QComboBox.setFilters` (no existe): el diálogo quedaba medio construido y
+  la acción daba error; ahora usan `qgis.gui.QgsMapLayerComboBox` con
+  filtros Line/Polygon (commit separado, sin tests nuevos: es wiring Qt).
+
 ## Hover de GEH (resuelto, evidencia 2026-12-21)
 
 - **Ítem**: Map Tip nativo de QGIS sobre la capa de red calibrada
