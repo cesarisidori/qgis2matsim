@@ -51,6 +51,8 @@ jobs:
           python-version: "3.12"
       - name: Instalar (núcleo stdlib)
         run: python -m pip install -e ".[dev]"
+      - name: Instalar shapely (Cobertura de TP la usa en la lógica pura)
+        run: python -m pip install shapely
       - name: pytest lógica del plugin
         run: python -m pytest -q plugin_tests
       - name: Empaquetar plugin (ZIP determinista)
