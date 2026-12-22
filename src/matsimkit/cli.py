@@ -11,6 +11,7 @@ import sqlite3
 import sys
 
 import matsimkit
+from .static_assign import StaticAssignError
 from .session import Scenario, ExportBlocked
 from .validation import (exit_code, findings_to_json, findings_to_sarif, findings_to_text,
                          load_overrides, run_rules, ValidationCtx)
@@ -234,6 +235,34 @@ def cmd_doctor(args) -> int:
     return 0 if ok else 3
 
 
+def cmd_assign(args) -> int:
+    """Asignación estática (F4.4): valida la entrada y corre aequilibrae."""
+    try:
+        from .static_assign import run_from_source
+
+        summary = run_from_source(
+            args.gpkg or args.dir or args.file, gpkg=bool(args.gpkg),
+            crs=args.crs, od_csv=args.od, out_csv=args.out,
+            purpose=args.purpose, algorithm=args.algorithm,
+            iterations=args.iterations, cores=args.cores)
+    except StaticAssignError as exc:
+        print(f"ASIGNACIÓN RECHAZADA: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR I/O: {exc}", file=sys.stderr)
+        return 3
+    unassigned = summary.get("unassigned") or 0.0
+    if unassigned > 0:
+        print(f"AVISO: {unassigned:.0f} viajes sin asignar (OD inalcanzable)",
+              file=sys.stderr)
+    link_count = summary["links"]
+    pair_count = summary["pairs"]
+    demand = summary["demand"]
+    out_path = summary["out_csv"]
+    print(f"asignación estática ({args.algorithm}): {link_count} links · "
+          f"{pair_count} pares OD · demanda {demand:.0f} → {out_path}")
+    return 0
+
 def cmd_run(args) -> int:
     print("matsimkit run: NO implementado en F1 — corresponde a la Fase F4 "
           "(ejecución de MATSim por subproceso).", file=sys.stderr)
@@ -273,6 +302,20 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--eqasim-dir", help="directorio de eqasim-france")
     pd.set_defaults(fn=cmd_doctor)
 
+    pa = sub.add_parser("assign",
+                        help="asignación estática de flujos (F4.4, aequilibrae)")
+    _add_source_args(pa, allow_gpkg=True)
+    pa.add_argument("--od", required=True,
+                    help="CSV de OD largo (zona_origen;zona_destino;proposito;viajes)")
+    pa.add_argument("--out", required=True, help="CSV de cargas (link,vol_car)")
+    pa.add_argument("--purpose", default="work",
+                    help="propósito a asignar (v1: work/trabajo/empleo)")
+    pa.add_argument("--algorithm", default="all-or-nothing",
+                    choices=("all-or-nothing", "msa", "fw", "bfw"))
+    pa.add_argument("--iterations", type=int, default=20,
+                    help="iteraciones para msa/fw/bfw (default 20)")
+    pa.add_argument("--cores", type=int, default=1)
+    pa.set_defaults(fn=cmd_assign)
     pr = sub.add_parser("run", help="ejecuta MATSim (stub F4)")
     pr.set_defaults(fn=cmd_run)
     return p

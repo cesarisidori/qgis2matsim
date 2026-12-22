@@ -148,14 +148,17 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   en el DTD, `<link refId>` en facility y `<activity>` en population_v5; con
   validación DTD real de MATSim estos fixtures fallarían.
   (`docs/auditoria-f1.md`)
-- **Asignación estática (F4.4)**: evaluación de **aequilibrae 2.0.0**
-  completada (2026-12-22, ver `docs/notas-f4.md` §9): prototipo sobre el
-  demo y benchmarks favorables (10k nodos/50k OD: AoN 11 s, BPR+MSA 10 it
-  ~30 s); la salida es la misma forma que `output_links.csv`, así que la
-  calibración/V/C/GEH se reusa sin cambios. Restricciones con mitigación:
-  Python ≥3.11/pandas ≥3 → import perezoso + ejecución por subproceso
-  (extra `matsimkit[assign]`); licencia MIT + atribución. DECISIÓN:
-  adoptar como motor; pendiente implementar el módulo. (`docs/notas-f4.md`)
+- **Asignación estática (F4.4) — IMPLEMENTADO el módulo (2026-12-22)**:
+  `src/matsimkit/static_assign.py` + comando `matsimkit assign` (GPKG/XML +
+  OD largo → CSV `link,vol_car` con ids MATSim, listo para la calibración
+  existente). Motor **aequilibrae 2.0** (evaluación en `docs/notas-f4.md`
+  §9: 10k nodos/50k OD → AoN 11 s, BPR+MSA ~30 s) en el extra
+  `matsimkit[assign]`, con import perezoso y validación de entrada ANTES del
+  motor; el plugin lo lanzará por SUBPROCESO (exige py ≥3.11/pandas ≥3,
+  incompatible con el proceso de QGIS). Sanity e2e demo: demanda 920 →
+  link "1"=800, "2"=300. 13 tests (`tests/test_static_assign.py`, 2 de
+  motor con importorskip); núcleo 1079 passed. PENDIENTE: acción de menú
+  «Análisis» en el plugin por subproceso + carga del CSV de cargas.
 
 ## Calibración (F4)
 

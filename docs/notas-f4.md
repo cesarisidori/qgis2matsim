@@ -374,3 +374,30 @@ diseño: (1) extra `assign` en `pyproject.toml`; (2) `matsimkit/static_assign.py
 CSV de cargas con columnas `link, vol_car`); (3) acción de menú «Análisis» en
 el plugin que lo lanza por subproceso y luego reusa la pipeline de calibración
 existente. Queda como decisión de diseño confirmada; pendiente implementar.
+
+### 9.1 Implementación (2026-12-22)
+
+Entregado el módulo según el diseño de §9: `src/matsimkit/static_assign.py`
+(`links_rows_from_gpkg`/`links_rows_from_scenario` → validación de entrada →
+`run_static_assign` con import perezoso del motor) y el comando
+`matsimkit assign` en la CLI (`--gpkg|--dir|--file`, `--od`, `--out`,
+`--purpose`, `--algorithm all-or-nothing|msa|fw|bfw`, `--iterations`,
+`--cores`); extra `matsimkit[assign]` en `pyproject.toml`. Decisiones de la
+implementación:
+
+- El id MATSim del link puede no ser numérico: se mapea a un id interno
+  secuencial para aequilibrae y el CSV de salida conserva el MATSim en el
+  ORDEN de la red (join directo con la pipeline de calibración).
+- Los ids de zona del CSV de OD se convierten a entero estricto (error
+  accionable) y se VALIDAN contra los nodos de la red antes de tocar el
+  motor: la validación no requiere aequilibrae (patrón del front del plugin:
+  `matsimkit assign ...` por subproceso; exit 2 con mensaje accionable).
+- AoN corre con `max_iterations=1` (exigencia de aequilibrae 2.0).
+- `unassigned_demand` del motor se reporta como AVISO en stderr.
+- Tests: `tests/test_static_assign.py` — 13 (2 de motor con
+  `pytest.importorskip("aequilibrae")`); suite núcleo 1079 passed.
+- Sanity e2e (demo Berlín vía CLI, OD 1→11/1→13/11→1): demanda 920 → link
+  "1"=800, link "2"=300, sentidos inversos 0. Verificado.
+
+Pendiente: acción de menú «Análisis» en el plugin que lance
+`python -m matsimkit.cli assign` por subproceso y cargue el CSV de cargas.
