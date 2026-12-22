@@ -4,6 +4,25 @@ Deuda técnica y limitaciones conocidas, consolidadas de las notas de fase y
 del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
 `ROADMAP.md` / `ROADMAP V2.md`.
 
+## Validación externa contra Baviera (MiD / eqasim-Bavaria) — piloto completo (2026-12-22)
+
+- **Ticket**: preparar datos de Baviera y comparar el generador propio contra
+  referencias externas. **Universalidad confirmada**: el flujo completo
+  corrió con datos alemanes SIN cambios de código (105 Gemeinden del área de
+  München × 826.023 edificios Overture → 1.239.710 hogares EXACTOS del Zensus
+  y 2.431.758 personas = Σ(tamaño×hogares) con residuo 0.002 %; 7 zonas con
+  IPU de mejor esfuerzo, residual ≤ 0.4 %). Informe completo con tablas de
+  contraste, fuentes/licencias y receta reproducible: `docs/bavaria_validation.md`.
+- **Refinamientos derivados** (no bugs, sesgos estructurales): (1) incorporar
+  la Pendlerstatistik 2022 (Gemeinde↔Gemeinde) como matriz OD del plugin —
+  la mediana del viaje al trabajo gravitario salió 15,4 km vs 7,8 km (MiD);
+  (2) zonas más finas para el umbral walk de 2 km (99,8 % car con zonas
+  Gemeinde de 20 km de lado); (3) modos pt/bici/pasajero para comparar Modal
+  Split contra MiD; (4) dimensión de edad en el IPU (los Regionaltabellen ya
+  traen clases de edad por Gemeinde). Comparación directa contra el output de
+  eqasim-Bavaria: diferida (su pipeline no publica outputs y exige 8 datasets
+  manuales + corrida de horas; receta en su docs/population.md).
+
 ## Renombres de menú + reporte de población (resuelto, evidencia 2026-12-21)
 
 - **Ticket**: revisión de menús «Generar Escenario con Eqasim…» vs «Generar
