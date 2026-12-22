@@ -309,7 +309,7 @@ acciones, 7 entradas de menú, 7 iconos y el ciclo de vida. matsimkit pasa a
 - Con 24 h de conteo y eventos con tráfico >24 h, el GEH diario incluye el bin
   de overflow (hora 25) que el conteo no puede contener: sesgo conocido,
   documentado y testeado; el GEH horario sí se limita a 1..24.
-- Asignación estática (F4.4) sigue pendiente.
+- Asignación estática (F4.4) pendiente de implementación; evaluación de aequilibrae (2026-12-22) favorable — ver §9.
 - Memoria de poblaciones: liberar el árbol tras materializar el GPKG reduce la
   memoria RETENIDA (444→46 MB medidos); el pico del parseo (~×13 el XML,
   dominado por `parse_file`) se evita con el streaming persona-a-persona
@@ -322,3 +322,55 @@ acciones, 7 entradas de menú, 7 iconos y el ciclo de vida. matsimkit pasa a
   0.10.16 cada grupo `volumes` de una location es su propia estación por modo
   (comparación por modo contra `output_links.csv`; ver la decisión de lectura
   v2 al principio de este documento).
+
+## 9. Evaluación aequilibrae para la asignación estática (F4.4, 2026-12-22)
+
+Motor candidato según nota del propietario (2026-12-16): **aequilibrae 2.0.0**
+(PyPI, MIT + cláusula de atribución). Prototipo y benchmark corridos en venv
+aislado (`/tmp/f44/proto_aequilibrae.py`, `bench_aequilibrae.py`), Python
+3.12.3, sin QGIS.
+
+**Ajuste al problema** (confirmado con corrida real):
+
+- Acepta una red arbitraria como DataFrame (`link_id, a_node, b_node,
+  direction, capacity, length, free_flow_time`): la red MATSim del GPKG se
+  mapea 1:1 — un link dirigido por fila con `direction=1` (verificado en el
+  demo), costo = `length/freespeed`.
+- Demanda: `AequilibraeMatrix.from_df` desde el CSV largo del plugin
+  (`zona_origen/zona_destino/proposito/viajes`) filtrado a `work`, con
+  zonas = nodos (o agregación a centroides si hay zonas multi-nodo).
+- Asignación: `TrafficAssignment` con algoritmos `all-or-nothing`, `msa`,
+  `fw`, `bfw` y VDFs BPR/BPR2/Conical/INRETS/Akcelik; salida = cargas por
+  link (`car_ab/_ba/_tot` + PCE) — la MISMA forma que `output_links.csv`
+  (`link, vol_car`), así que «Ver Calibración», V/C (`vc_logic`) y GEH se
+  reutilizan SIN cambios. Reporta demanda no asignada (OD inalcanzable).
+- **Precisión del prototipo**: red demo Berlín (15 nodos/23 links), demanda
+  sintética 12 pares desde el nodo 1, AoN: carga link "1" = 1181 = demanda
+  total EXACTA (topología estrella: todo sale por ese link).
+- **Escala** (grid sintético): 1024 nodos/3968 links/5k OD → graph 0.01 s,
+  AoN 0.11 s, BPR+MSA 10 it 0.26 s. 10000 nodos/39600 links/50k OD → graph
+  0.05 s, AoN 11.1 s, BPR+MSA 10 it ~30 s. Cumple el objetivo «rápido sin
+  lanzar la simulación completa» con margen enorme.
+
+**Restricciones** (todas con mitigación en el diseño propuesto):
+
+- Python ≥ 3.11 + pandas ≥ 3.0 + numpy ≥ 2.4.6 (matsimkit mantiene base
+  3.10; el Python de QGIS puede ser 3.9–3.12): NO debe importarse dentro del
+  proceso del plugin. Mitigación: extra `matsimkit[assign]` con
+  `aequilibrae>=2.0`, módulo con import perezoso y error accionable, y
+  ejecución por SUBPROCESO (patrón ya usado por el runner MATSim).
+- Dependencias pesadas (geopandas, pyogrio, rtree, h5py, openmatrix,
+  pyarrow, scipy): solo viven en el entorno extra; el ZIP del plugin no
+  cambia de tamaño.
+- Licencia MIT compatible con GPL-2 del plugin; la cláusula adicional exige
+  citar aequilibrae en la documentación de lo desarrollado con él → se
+  cita en la nota de la acción de análisis y aquí.
+- Semántica: es una asignación macroscópica estática (BPR/FW), no el
+  equilibrio dinámico de MATSim — se declara en la UI del módulo.
+
+**Decisión recomendada**: adoptar aequilibrae como motor de F4.4 con este
+diseño: (1) extra `assign` en `pyproject.toml`; (2) `matsimkit/static_assign.py`
+(GPKG sesión + OD CSV → DataFrame links → Network/Graph → TrafficAssignment →
+CSV de cargas con columnas `link, vol_car`); (3) acción de menú «Análisis» en
+el plugin que lo lanza por subproceso y luego reusa la pipeline de calibración
+existente. Queda como decisión de diseño confirmada; pendiente implementar.
