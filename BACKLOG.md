@@ -129,11 +129,13 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   `http://localhost:<puerto>` puede requerir aceptar el aviso de
   Local Network Access del navegador, y SimWrapper no abre `file://`
   arbitrario. (`docs/notas-f3.md`)
-- **Compatibilidad con MATSim real**: el DoD «MATSim parsea sin warnings
-  nuevos» se aproxima con reparseo propio y diff canónico R2; el parseo con
-  JAR real (`matsimkit doctor --matsim-jar`) sigue `[SUPUESTO]`, y el clone
-  de referencia no tiene el tag `2026.0` verificado localmente.
-  (`docs/notas-f1.md`)
+- **Compatibilidad con MATSim real (VERIFICADO 2026-12-22)**: el DoD
+  «MATSim parsea sin warnings nuevos» ya no es `[SUPUESTO]`: fat jar con
+  org.matsim **2026.0** (pom.properties del clone `matsim-example-project`,
+  Java 25 / jshell) parsea el export de `examples/demo_berlin` sin NINGÚN
+  warning, tanto R0 (verbatim) como R2 (con `edit_attr` de capacity). Queda
+  como formalidad el checkout del tag `2026.0` (shallow clone sin red); la
+  versión del jar ya es la de referencia. (`docs/notas-f1.md`)
 - **PT-002 falsos negativos**: un par de paradas consecutivas admite rutas
   alternativas cuando hay bypass entre `to(link_prev)` y
   `from(link_actual)`; y un stop sin `linkRefId` resoluble se omite sin
@@ -215,8 +217,15 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   altas desde 0.9.3 (`Scenario.add_node`/`add_link`), corte de links desde
   0.9.5 (`Scenario.delete_link`/`split_link`) y borrado de nodos usados con
   recableo en cascada + undo R0 (Hito 1 del dictamen del Revisor,
-  `delete_node`). Lo que sigue pendiente es el recableo manual de links
-  hacia un nodo distinto (reconectar sin borrar).
+  `delete_node`). El recableo manual de un extremo hacia otro nodo
+  (reconectar sin borrar) quedó ENTREGADO en 0.10.19 (`reconnect_link` en
+  `src/matsimkit/journal_ops.py`: recalcula la length sobre la geometría
+  nueva y lanza error si produciría un self-loop o si el link ya conecta
+  esos nodos; acción «Recablear extremo de link» en el plugin, tests de
+  núcleo + wiring en `tests/test_edit_session.py` y
+  `plugin_tests/test_edit_flow.py`). Registro pendiente: la pasada manual
+  con QGIS abierto (clic en link → clic en nodo destino, undo, facilities
+  referenciadas) aún no tiene evidencia en vivo.
 - Corte de link (F5.4) ENTREGADO en 0.9.5 (nota histórica): acción «Dividir
   link en un punto» (menú Edición) parte un link existente en dos mitades
   sobre un nodo nuevo en el punto del clic (o un nodo interior a ≤1 m; los

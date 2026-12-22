@@ -96,14 +96,19 @@ Fuentes citadas:
 
 Sin jar en CI/F1: la validación "MATSim parsea sin warnings nuevos" se aproxima
 con (a) reparseo con nuestro expat del export y (b) comparación canónica R2.
-`[SUPUESTO]` parseo con jar real pendiente F4 (doctor localiza `--matsim-jar`).
+`[SUPUESTO]` → VERIFICADO (2026-12-22, Linux): fat jar con org.matsim **2026.0**
+(pom.properties del clone `matsim-example-project`, Java 25 / jshell) parsea el
+export completo de `examples/demo_berlin` (R0 verbatim Y R2 con edición:
+`edit_attr` capacity del link "1") sin NINGÚN warning: network 15 nodos/23
+links, population 100 personas, vehicles, counts 5 estaciones, config_v2.
+DoD cumplido; queda el checkout del tag (shallow clone sin red) como formalidad.
 
 ## Pendientes F2/F4
 
 - F2: plugin QGIS (qgis_adapter inyecta QgsCoordinateTransform; undo/redo desde
   mk_journal; edición population/PT completa).
-- F4: run real por subproceso, verificación con jar MATSim 2026.0,
-  checkout/tag de referencia.
+- F4: run real por subproceso (el parseo con jar MATSim 2026.0 ya está
+  verificado, 2026-12-22), checkout/tag de referencia.
 
 ## Cierre F1 (2026-11-13)
 
