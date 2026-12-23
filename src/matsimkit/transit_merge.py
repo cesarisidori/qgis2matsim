@@ -224,13 +224,23 @@ def _new_transit_route_node(row: dict, departures: list[dict]) -> MNode:
     _append_child(node, MNode("transportMode", text=mode), "\n      ")
     stops = []
     if isinstance(profile, list):
-        for entry in profile:
-            if not isinstance(entry, dict) or entry.get("refId") in (None, ""):
-                continue
-            stops.append(MNode("stop", {
+        entries = [entry for entry in profile
+                   if isinstance(entry, dict) and entry.get("refId") not in (None, "")]
+        for index, entry in enumerate(entries):
+            attrs = {
                 "refId": str(entry["refId"]),
                 "departureOffset": str(entry.get("departureOffset") or "00:00:00"),
-            }))
+            }
+            # MATSim exige arrivalOffset en la ÚLTIMA parada (el validador
+            # marca "The last stop does not contain any arrival offset" y el
+            # DTD lo declara opcional): si el plan no lo trae (plans legacy
+            # previos al fix), se escribe igual a su departureOffset — el
+            # vehículo llega y termina el servicio ahí.
+            if index == len(entries) - 1 and not entry.get("arrivalOffset"):
+                attrs["arrivalOffset"] = attrs["departureOffset"]
+            elif entry.get("arrivalOffset"):
+                attrs["arrivalOffset"] = str(entry["arrivalOffset"])
+            stops.append(MNode("stop", attrs))
     _append_child(node, _container_node("routeProfile", stops,
                                         "\n        ", "\n      "),
                   "\n      ")

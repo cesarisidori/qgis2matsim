@@ -214,10 +214,15 @@ class TransitPanel:
                 raise TransitPanelError(
                     f"offsets debe traer {len(stop_ids)} valor(es) (uno por "
                     f"parada), recibidos {len(offsets)}.")
-            return [{"refId": stop_id,
-                     "departureOffset": format_departure_time(
-                         parse_departure_time(value))}
-                    for stop_id, value in zip(stop_ids, offsets)]
+            profile = [{"refId": stop_id,
+                        "departureOffset": format_departure_time(
+                            parse_departure_time(value))}
+                       for stop_id, value in zip(stop_ids, offsets)]
+            if profile:
+                # MATSim exige arrivalOffset en la ÚLTIMA parada del
+                # routeProfile: el vehículo llega y termina el servicio ahí.
+                profile[-1]["arrivalOffset"] = profile[-1]["departureOffset"]
+            return profile
 
         positions = {link_id: index
                      for index, link_id in enumerate(route_links)}
@@ -242,6 +247,9 @@ class TransitPanel:
             profile.append({"refId": stop_id,
                             "departureOffset": format_departure_time(elapsed)})
             previous = position
+        if profile:
+            # MATSim exige arrivalOffset en la ÚLTIMA parada del routeProfile.
+            profile[-1]["arrivalOffset"] = profile[-1]["departureOffset"]
         return profile
 
     # ---------------------------------------------------------- departures

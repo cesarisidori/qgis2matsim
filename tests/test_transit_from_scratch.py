@@ -130,6 +130,47 @@ def test_export_crea_transit_schedule_valido_desde_cero(project, tmp_path):
         f"veh_L10_R10_{index}" for index in range(1, 6)]
 
 
+def test_export_route_profile_ultima_parada_con_arrival_offset(project, tmp_path):
+    """MATSim exige arrivalOffset en la última parada del routeProfile: sin
+    él el validador oficial marca «The last stop does not contain any
+    arrival offset». El plan nuevo lo emite y, para un plan LEGACY guardado
+    sin el atributo, el export lo añade igual a su departureOffset."""
+    _save_plan(project)
+    out = tmp_path / "out"
+    payload = _export(project, out)
+    doc = load_file(str(out / "transitSchedule.xml"))
+    route_node = next(
+        route for _, route in doc.routes() if route.id == "R10")
+    stops = route_node.node.find("routeProfile").find_all("stop")
+    assert [s.get("arrivalOffset") for s in stops] == [
+        None, None, "00:00:20"]
+
+    # plan LEGACY: attrs guardados SIN arrivalOffset (transit_merge repone).
+    import json as _json
+    conn = storage.open_gpkg(project.gpkg_path)
+    try:
+        attrs = _json.loads(conn.execute(
+            "SELECT attrs_json FROM mk_transit_routes WHERE id='R10'"
+        ).fetchone()[0])
+        for entry in attrs["route_profile"]:
+            entry.pop("arrivalOffset", None)
+        conn.execute(
+            "UPDATE mk_transit_routes SET attrs_json=? WHERE id='R10'",
+            (_json.dumps(attrs, ensure_ascii=False),))
+        conn.commit()
+    finally:
+        conn.close()
+    out_legacy = tmp_path / "legacy"
+    _export(project, out_legacy)
+    doc_legacy = load_file(str(out_legacy / "transitSchedule.xml"))
+    stops_legacy = next(
+        route for _, route in doc_legacy.routes()
+        if route.id == "R10").node.find("routeProfile").find_all("stop")
+    assert [(s.get("departureOffset"), s.get("arrivalOffset"))
+            for s in stops_legacy] == [
+        ("00:00:00", None), ("00:00:10", None), ("00:00:20", "00:00:20")]
+
+
 def test_export_filtrado_a_transit_schedule_crea_el_archivo(project, tmp_path):
     _save_plan(project)
     out = tmp_path / "solo_transit"

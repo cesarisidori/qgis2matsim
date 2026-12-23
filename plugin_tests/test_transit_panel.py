@@ -51,8 +51,23 @@ def test_route_profile_acumula_costes_entre_paradas():
     panel.set_stops(["s1", "s2"])
     assert panel.route_profile == [
         {"refId": "s1", "departureOffset": "00:00:00"},
-        {"refId": "s2", "departureOffset": "00:00:20"},
+        {"refId": "s2", "departureOffset": "00:00:20",
+         "arrivalOffset": "00:00:20"},
     ]
+
+
+def test_route_profile_ultima_parada_con_arrival_offset():
+    """MATSim exige arrivalOffset en la ÚLTIMA parada del routeProfile: el
+    validador oficial marca «The last stop does not contain any arrival
+    offset» y el schedule no es válido para simulación sin él."""
+    panel = _panel()
+    panel.set_stops(["s1", "s2"])
+    assert panel.route_profile[-1]["arrivalOffset"] == "00:00:20"
+    assert panel.route_profile[0].get("arrivalOffset") is None
+
+    panel2 = _panel()
+    panel2.set_stops(["s1", "s2"], offsets=["00:00:00", "00:01:30"])
+    assert panel2.route_profile[-1]["arrivalOffset"] == "00:01:30"
 
 
 def test_offsets_explicitos_y_formato_de_hora():
@@ -60,7 +75,8 @@ def test_offsets_explicitos_y_formato_de_hora():
     panel.set_stops(["s1", "s2"], offsets=["00:00:00", "00:01:30"])
     assert panel.route_profile == [
         {"refId": "s1", "departureOffset": "00:00:00"},
-        {"refId": "s2", "departureOffset": "00:01:30"},
+        {"refId": "s2", "departureOffset": "00:01:30",
+         "arrivalOffset": "00:01:30"},
     ]
 
 
@@ -70,7 +86,8 @@ def test_offsets_en_segundos_enteros():
     panel.set_stops(["s1", "s2"], offsets=[0, 120])
     assert panel.route_profile == [
         {"refId": "s1", "departureOffset": "00:00:00"},
-        {"refId": "s2", "departureOffset": "00:02:00"},
+        {"refId": "s2", "departureOffset": "00:02:00",
+         "arrivalOffset": "00:02:00"},
     ]
 
 
@@ -78,7 +95,8 @@ def test_una_sola_parada_y_paradas_sobre_el_mismo_link():
     panel = _panel()
     assert panel.set_stops(["s1"]) == ["a"]
     assert panel.route_profile == [{"refId": "s1",
-                                    "departureOffset": "00:00:00"}]
+                                    "departureOffset": "00:00:00",
+                                    "arrivalOffset": "00:00:00"}]
     # s1 y s3 comparten secuencia parcial: se deduplica el empalme
     assert panel.set_stops(["s1", "s3"]) == ["a", "x", "y"]
 
