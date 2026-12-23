@@ -426,6 +426,22 @@ class JournalOpsMixin:
         pre_max = self.conn.execute(
             "SELECT COALESCE(MAX(gid), 0) FROM mk_journal").fetchone()[0]
         fac_doc = self.docs.get("facilities")
+        # El replay del journal de facilities está DIFERIDO al export
+        # (session.edit_session); esta ronda resuelve `known` y las
+        # coords/base contra el doc fresco. Reaplicar acá las entradas de
+        # facilities en orden gid deja el doc en el MISMO estado que el
+        # export aplicará: una segunda ronda sobre una facility que solo
+        # existe en el journal (alta de una ronda previa) deja de fallar
+        # con «no existe en el escenario». Las entradas que no aplican se
+        # ignoran con su motivo, igual que `replay_journal`.
+        if isinstance(fac_doc, TypedDoc) and fac_doc.format == "facilities":
+            for entry in storage.journal_read(self.conn):
+                if entry["entity_type"] != "facility":
+                    continue
+                try:
+                    self._replay_entry(entry)
+                except Exception:  # noqa: BLE001 - tolerante como replay_journal
+                    pass
         known: set[str] = ({entity.id for entity in fac_doc.facilities}
                            if isinstance(fac_doc, TypedDoc)
                            and fac_doc.format == "facilities" else set())

@@ -155,6 +155,56 @@ def test_register_facility_edits_altas_movimientos_y_bajas(tmp_path, fx):
     assert (out1 / "facilities.xml").read_bytes() == before_bytes
 
 
+def test_register_facility_edits_dos_rondas_sobre_facility_nueva(tmp_path, fx):
+    """Regresión del hallazgo en vivo (02588c4): una SEGUNDA ronda que
+    toca una facility que SOLO existe en el journal (alta de la ronda 1)
+    debe registrar, no fallar con «no existe en el escenario» — el doc de
+    facilities en `edit_session` está sin replay (diferido al export), así
+    que la rama de registro lo reaplica al empezar."""
+    gpkg = _gpkg(tmp_path, fx)
+    out0 = tmp_path / "out0"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out0)]) == 0
+    original = (out0 / "facilities.xml").read_bytes()
+
+    # ronda 1: alta de f_new
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.register_network_edits({
+            "table": "mk_facilities",
+            "creates": [{"facility_id": "f_new",
+                         "attrs": {"x": "5.0", "y": "6.0", "linkId": "l1"}}],
+        })
+        assert result == {"failed": [], "node_altas": [], "processed": 1}
+    finally:
+        sc.close()
+
+    # ronda 2 (sesión REABIERTA): edición y baja de f_new
+    sc = Scenario.edit_session(gpkg)
+    try:
+        result = sc.register_network_edits({
+            "table": "mk_facilities",
+            "edits": [{"facility_id": "f_new", "attr": "capacity",
+                       "value": "7"}],
+            "deletes": [{"facility_id": "f_new"}],
+        })
+        assert result == {"failed": [], "node_altas": [], "processed": 2}
+        ids = {entity.id for entity in sc.docs["facilities"].facilities}
+        assert "f_new" not in ids
+    finally:
+        sc.close()
+
+    # undo de TODO el journal: vuelve al original byte-idéntico (R0)
+    sc = Scenario.edit_session(gpkg)
+    try:
+        reverted = sc.undo_group("edit")
+        assert reverted["reverted"] == 3 and reverted["skipped"] == []
+    finally:
+        sc.close()
+    out1 = tmp_path / "out1"
+    assert main(["export", "--gpkg", gpkg, "--out-dir", str(out1)]) == 0
+    assert (out1 / "facilities.xml").read_bytes() == original
+
+
 def test_register_facility_edits_fallo_revierte_todo(tmp_path, fx):
     """Un alta inválida aborta el lote COMPLETO: nada queda journalizado."""
     gpkg = _gpkg(tmp_path, fx)
