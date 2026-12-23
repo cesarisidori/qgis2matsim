@@ -159,6 +159,33 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   link "1"=800, "2"=300. 13 tests (`tests/test_static_assign.py`, 2 de
   motor con importorskip); núcleo 1079 passed.
 
+- **Recableo manual de links (F5.2) — EVIDENCIA EN VIVO (2026-12-23)**: la
+  deuda de registro quedó saldada: pasada manual completa en QGIS 3.44.7 vía
+  MCP sobre el demo Berlín (GPKG de sesión, 23 links). «Recablear link
+  (extremo a otro nodo)» activado con `action.trigger()`, y los DOS clics
+  reales inyectados como eventos de ratón nativos al viewport del canvas
+  (press+release con `QMouseEvent`, cadena completa Qt → `QgsMapTool`).
+  Flujo observado: mensaje del tool («clic sobre el link CERCA del extremo…
+  luego el nodo destino… Esc») → primer clic cerca del extremo `to` del
+  link «1» → «Link marcado provisionalmente» → segundo clic sobre el nodo
+  «12» → pushSuccess «Link '1' recableado: 1→12 con length 20000». Estado
+  del GPKG verificado fuera de QGIS: `mk_links` (1→12, length 20000,
+  geometría `LineString(786300 5828000, 806300 5828000)` reconstruida);
+  journal con UNA entrada `edit/link '1'` con before/after exactos (`to`
+  2→12, `length` '10000.00'→'20000'). Facilities: el demo no tiene
+  facilities sobre el link 1 (y el recableo no borra el link — las
+  referencias quedan válidas por diseño; el aviso de confirmación de
+  facilities no aplica a esta operación, solo al corte y la bidireccional).
+  «Deshacer ediciones de red» (acción real) → «Deshechas 1 cambio(s) del
+  journal»; `mk_links` y geometría restaurados (1→2, 10000). Export
+  posterior: con edición en el historial re-serializa el archivo (R2) —
+  diff SOLO de estilo self-close (` />` vs `/>`), nodos y links
+  canónicamente IDÉNTICOS (verificado con comparación de atributos);
+  sin edición, `matsimkit export` del GPKG fresco es byte-idéntico al
+  `demo_berlin/network.xml` (R0 verificado en vivo). El ítem F5.2 de
+  recableo manual queda COMPLETADO de punta a punta. Observación menor,
+  no bug: tras undo el flag "edited" persiste y el export toma el camino de
+  re-serialización (diferencia cosmética, sin cambios de contenido).
 - **Asignación estática (F4.4) — COMPLETADO de punta a punta (2026-12-23,
   0.11.18)**: cerrado el PENDIENTE de UI. Acción de menú «Asignación
   estática…» en «Análisis» (`plugin/qgis2matsim/static_assign_actions.py` +
