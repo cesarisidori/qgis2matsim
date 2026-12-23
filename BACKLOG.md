@@ -282,6 +282,22 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   «Deshechas 2 cambio(s)» y `matsimkit export --formats facilities`
   BYTE-IDÉNTICO al `facilities.xml` original. El hallazgo queda cerrado.
 
+- **Validación Baviera — OD Pendlerstatistik 2022 (2026-12-23)**: la
+  integración NO requiere código nuevo: el insumo OD ya es contrato del
+  plugin (`PopulationInputs.od_csv`/`mode`, `load_od_matrix`). Documentado
+  en `docs/bavaria_validation.md` §9: fuente (Regionaldatenbank EVAS 12211
+  / GENESIS 12211-0001, licencia amtliche Statistik), receta de conversión
+  (AGS→ARS-12, formato largo con propósito `work`, flujo intra-Gemeinde
+  excluido porque es distancia intra-zona no observada) y cómo pasarlo en
+  `run_munich.py`. Mecanismo verificado end to end en vivo vía MCP
+  (misma corrida con y sin `od_csv` sobre insumos locales: la mediana de
+  distancia al trabajo obedeció a la OD y hogares/personas quedaron
+  invariantes). **La re-corrida del piloto de 105 Gemeinden sigue
+  BLOQUEADA por datos**: los assets están en `C:\Cesar\…\bavaria_validation\`
+  (máquina Windows), no en el entorno Linux de esta verificación; retomar
+  copiando la carpeta o corriendo en Windows y contrastando con
+  `analyze_output.py`.
+
 ## Calibración (F4)
 
 - **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`

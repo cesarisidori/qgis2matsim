@@ -118,6 +118,46 @@ sus distribuciones se validan contra los MISMOs marginales de Zensus (su
    admite dims nuevas si se amplía `INDEC_DIMS_SPEC` con dim de edad (Zensus
    2022 Regionaltabellen ya trae clases de edad por Gemeinde).
 
+## 9. OD Pendlerstatistik 2022 (destinos de trabajo; integración y estado)
+
+**Fuente**: *Pendlerstatistik 2022*, Bayerisches Landesamt für Statistik,
+publicada en la **Regionaldatenbank Deutschland (EVAS 12211)** y en
+GENESIS-Online (tabla 12211-0001). Flujos Wohnort→Arbeitsort por Gemeinde.
+**Licencia**: amtliche Statistik libre con atribución (misma familia que el
+Zensus 2022 ya usado). Descarga CSV con cuenta gratuita en
+`regionalstatistik.de` / `genesis.destatis.de`.
+
+**Integración: cero código en el generador.** El insumo OD ya es parte del
+contrato del plugin (`PopulationInputs.od_csv` + `mode="auto"/"od"`,
+`population_inputs.py`; `population_pipeline.py` la carga con
+`load_od_matrix`): la conversión es data-prep externo, igual que lo fue el
+Zensus → marginales:
+
+1. CSV del Pendlerstatistik (AGS/Gemeindekennziffer 8 dígitos) → ARS-12
+   (mismo mapeo VG250↔ARS-12 de `build_bavaria_zones.py`; las fusiones
+   post-15.05.2022 sin match se agregan al municipio vigente o se descartan
+   con aviso — 2.056/2.221 matchean).
+2. Filas `Wohnort;Arbeitsort;viajes` → formato largo del plugin
+   `zona_origen;zona_destino;proposito;viajes` con propósito `work`
+   (sinónimos aceptados: `work/trabajo/empleo`). Se excluye el flujo
+   intra-Gemeinde (`origen==destino`): el plugin lo trata como distancia
+   intra-zona (H3), que es justamente lo que la OD no observa.
+3. En `run_munich.py`: `PopulationInputs(od_csv=..., mode="od")` (o
+   `mode="auto"` para fallback gravitario si el CSV falta).
+
+**Impacto esperado en el contraste (§5)**: la OD fija el destino real
+observado, así que la mediana al trabajo debería bajar de 15,4 km hacia el
+7,8 km de MiD; el gravitario queda solo para el residuo sin OD. La
+asignación de destinos educativos sigue gravitaria (no hay OD escolar).
+
+**Estado (2026-12-23)**: insumo soportado y verificado el mecanismo end to
+end en vivo (ver BACKLOG); la **re-corrida del piloto de 105 Gemeinden
+está BLOQUEADA por datos**: los assets del piloto (zonas con marginales
+Zensus, 826.023 edificios Overture, `run_munich.py`) viven en
+`C:\Cesar\00_PROYECTOS_GIT\bavaria_validation\` (máquina Windows) y no en
+el entorno donde se hizo esta verificación. Retomar copiando esa carpeta
+(o corriendo en la Windows y contrastando con `analyze_output.py`).
+
 ## 8. Reproducción
 
 Scripts en `bavaria_validation/` (fuera del repo): `build_bavaria_zones.py`,
