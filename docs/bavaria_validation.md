@@ -145,6 +145,22 @@ Zensus → marginales:
 3. En `run_munich.py`: `PopulationInputs(od_csv=..., mode="od")` (o
    `mode="auto"` para fallback gravitario si el CSV falta).
 
+**Mecanismo verificado en vivo vía MCP (QGIS 3.44.7, mini-prueba 2026-12-23)**:
+misma corrida del `run_pipeline` con y sin `od_csv` sobre 5 zonas lineales a
+10 km (EPSG:32720, 2.000 hab/800 hogares por zona, insumos idénticos y misma
+semilla):
+
+| Corrida | Personas | Legs trabajo | Mediana dist. trabajo |
+|---|---|---|---|
+| Sin OD (gravitario d0=5 km) | 10.000 | 6.250 | **10,7 km** (dominado por la zona vecina a 10 km — el mismo sesgo estructural de Baviera) |
+| Con OD (todo el trabajo → zona a 40 km) | 10.000 | 6.250 | **20,7 km** (teórico 20 km con orígenes uniformes: 40/30/20/10/0) |
+
+Hogares (4.000) y personas (10.000) INVARIANTES entre corridas; la mediana
+obedeció a la OD (10,7 → 20,7 km). Nota del fixture: con marginales
+simplificados la dimensión `hh_size` cayó al default uniforme (1-4) — aviso
+del pipeline; irrelevante para el mecanismo (mismos insumos en ambas
+corridas, totales invariantes).
+
 **Impacto esperado en el contraste (§5)**: la OD fija el destino real
 observado, así que la mediana al trabajo debería bajar de 15,4 km hacia el
 7,8 km de MiD; el gravitario queda solo para el residuo sin OD. La

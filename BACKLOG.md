@@ -290,9 +290,12 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   (AGS→ARS-12, formato largo con propósito `work`, flujo intra-Gemeinde
   excluido porque es distancia intra-zona no observada) y cómo pasarlo en
   `run_munich.py`. Mecanismo verificado end to end en vivo vía MCP
-  (misma corrida con y sin `od_csv` sobre insumos locales: la mediana de
-  distancia al trabajo obedeció a la OD y hogares/personas quedaron
-  invariantes). **La re-corrida del piloto de 105 Gemeinden sigue
+  (misma corrida con y sin `od_csv` sobre 5 zonas locales a 10 km, EPSG:32720,
+  mismos insumos y semilla): mediana de distancia al trabajo **10,7 km
+  (gravitario, dominado por la zona vecina — el mismo sesgo de Baviera) →
+  20,7 km con OD** (teórico 20 km, todo el trabajo hacia la zona a 40 km);
+  hogares (4.000), personas (10.000) y legs de trabajo (6.250) INVARIANTES
+  entre corridas. **La re-corrida del piloto de 105 Gemeinden sigue
   BLOQUEADA por datos**: los assets están en `C:\Cesar\…\bavaria_validation\`
   (máquina Windows), no en el entorno Linux de esta verificación; retomar
   copiando la carpeta o corriendo en Windows y contrastando con
