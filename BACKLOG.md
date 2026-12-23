@@ -265,6 +265,22 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   `edit_session` aplicar también el replay de facilities (o en
   `_register_facility_edits` repasar el journal de facilities antes de
   resolver `known`), con test de regresión de dos rondas.
+  **CORREGIDO (2026-12-23, b6ab1a1)**: `_register_facility_edits` reaplica
+  al empezar las entradas `facility` del journal en orden `gid`
+  (tolerante, como `replay_journal`), dejando el doc en el MISMO estado
+  que el export aplicará; `edit_session` queda intacto (el replay de
+  facilities sigue diferido al export por diseño). Test de regresión
+  `test_register_facility_edits_dos_rondas_sobre_facility_nueva`
+  (alta en ronda 1 → edición+baja en ronda 2 con sesiones reabiertas):
+  falla antes / pasa después; `undo_group` completo restaura
+  `facilities.xml` byte-idéntico. **Verificación en vivo vía MCP
+  (QGIS 3.44.7)**: ronda 1 alta de «f_new» (buffer de edición + «Registrar
+  ediciones de red») → «Registradas 1 alta(s)…», tabla y capa confirmadas;
+  ronda 2 baja de «f_new» (solo existe en el journal) → «Registradas …
+  1 baja(s)» — el caso que fallaba antes del fix; journal con before/after
+  coherentes (el `before` de la baja = el `after` del alta); «Deshacer» →
+  «Deshechas 2 cambio(s)» y `matsimkit export --formats facilities`
+  BYTE-IDÉNTICO al `facilities.xml` original. El hallazgo queda cerrado.
 
 ## Calibración (F4)
 
