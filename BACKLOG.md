@@ -301,6 +301,39 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   copiando la carpeta o corriendo en Windows y contrastando con
   `analyze_output.py`.
 
+- **Editor TP — verificación en vivo con MATSim 2026.0 (2026-12-23)**: pasada
+  completa editor → export → validador oficial → simulación corta en
+  /tmp/tplive (proyecto real de `project_setup`, red de 3 links l1-l3
+  car,pt, 3 paradas con linkRefId). El camino de escritura del editor
+  (`read_transit_inputs` + `TransitPanel` + `write_transit_plan`, el mismo
+  que llama el dock) creó la línea «L10»/ruta «R10» (3 paradas, offsets
+  acumulados 00:00/00:10/00:20, 5 salidas 06:00-07:30 con
+  `vehicleRefId=veh_L10_R10_N`, «auto») y el export por CLI creó el
+  transitSchedule.xml desde cero con la estructura del DTD v2. **BUG
+  encontrado y corregido (cb4b4d1)**: la última parada del routeProfile
+  salía SIN `arrivalOffset` — el DTD lo declara opcional pero MATSim lo
+  exige (el validador oficial marcaba «The last stop does not contain any
+  arrival offset», Schedule is NOT valid, no simulable). Fix:
+  `transit_merge.py` lo repone si falta (= departureOffset del final, el
+  vehículo termina el servicio ahí; cubre planes legacy ya guardados) y
+  `transit_panel._profile` lo emite en ambas ramas (offsets explícitos y
+  calculados). Tests de regresión: panel y export (plan nuevo + plan
+  legacy sin el atributo), falla antes / pasa después. Suites: núcleo 1083
+  passed, plugin_tests 1153 passed. **Evidencia post-fix**: re-export con
+  el plan legacy → `arrivalOffset="00:00:20"` en s3 y
+  **`Schedule appears valid!`** de `TransitScheduleValidator` con red real
+  (rutas de red, contención de paradas y offsets verificados); simulación
+  corta (`useTransit=true`, Java 25, MATSim 2026.0): 5 servicios completos
+  (5× TransitDriverStarts, 15 VehicleArrives/DepartsAtFacility = 5 × 3
+  paradas, buses l1→l3 en 22 s), SIN errores de schedule ni excepciones.
+  Release: 0.11.19 (el fix toca el ZIP), ZIP regenerado y verificado con
+  `package_plugin.py --check`. Nota del harness (no es del plugin):
+  project_setup crea un network.xml vacío (scaffold) — la red real vive en
+  el GPKG; para el validador/simulación se construyó la red a mano. La
+  verificación fue por CLI (export con `--gpkg`, que pasa la conexión al
+  merge de sesión): un `Scenario.export` manual SIN conexión no fusiona el
+  transit del GPKG (contrato documentado).
+
 ## Calibración (F4)
 
 - **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`
