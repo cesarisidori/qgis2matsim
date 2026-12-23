@@ -201,6 +201,23 @@ def test_motor_ausente_error_instalar(tmp_path, monkeypatch):
         run_static_assign(_link_rows(), str(od), str(tmp_path / "out.csv"))
 
 
+def test_cli_od_invalido_devuelve_2(tmp_path, fx, monkeypatch):
+    """Contrato de la CLI: demanda inválida (cabecera/dialecto) es exit 2,
+    no 3 — la UI clasifica con mensajes accionables por exit code."""
+    import matsimkit.cli as cli
+    from matsimkit.session import Scenario
+
+    gpkg = tmp_path / "sesion.gpkg"
+    Scenario.load(str(fx / "scenario_min"), out_gpkg=str(gpkg),
+                  crs="EPSG:2154")
+    od = tmp_path / "od_mala.csv"
+    od.write_text("foo;bar;baz;qux\n1;2;trabajo;10\n", encoding="utf-8")
+    argv = cli.build_parser().parse_args(
+        ["assign", "--gpkg", str(gpkg), "--od", str(od),
+         "--out", str(tmp_path / "out.csv")])
+    assert cli.cmd_assign(argv) == 2
+
+
 def test_modulo_no_importa_aequilibrae_al_importarse():
     import matsimkit.static_assign  # noqa: F401
 

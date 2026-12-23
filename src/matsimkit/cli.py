@@ -248,6 +248,11 @@ def cmd_assign(args) -> int:
     except StaticAssignError as exc:
         print(f"ASIGNACIÓN RECHAZADA: {exc}", file=sys.stderr)
         return 2
+    except ValueError as exc:
+        # Demanda inválida (load_od_matrix: dialecto, cabecera, viajes) es
+        # VALIDACIÓN de la entrada, no I/O: mismo trato que StaticAssignError.
+        print(f"ASIGNACIÓN RECHAZADA: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR I/O: {exc}", file=sys.stderr)
         return 3

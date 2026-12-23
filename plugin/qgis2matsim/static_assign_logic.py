@@ -58,7 +58,7 @@ def build_assign_command(python_exe: str, source: str, *, is_gpkg: bool,
     if algorithm not in ALGORITHMS:
         raise ValueError(f"algoritmo '{algorithm}' no soportado; use uno de "
                          f"{', '.join(ALGORITHMS)}.")
-    return [exe, "-m", "matsimkit", "assign",
+    return [exe, "-m", "matsimkit.cli", "assign",
             "--gpkg" if is_gpkg else "--file", src,
             "--od", od,
             "--out", out,

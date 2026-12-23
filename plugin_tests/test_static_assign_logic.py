@@ -27,7 +27,7 @@ def test_build_assign_command_gpkg_completo():
         "/opt/py311/bin/python", "/tmp/sesion.gpkg", is_gpkg=True,
         od_csv="/tmp/od.csv", out_csv="/tmp/cargas.csv", purpose="work",
         algorithm="msa", iterations=40, cores=4)
-    assert argv == ["/opt/py311/bin/python", "-m", "matsimkit", "assign",
+    assert argv == ["/opt/py311/bin/python", "-m", "matsimkit.cli", "assign",
                     "--gpkg", "/tmp/sesion.gpkg",
                     "--od", "/tmp/od.csv", "--out", "/tmp/cargas.csv",
                     "--purpose", "work", "--algorithm", "msa",
