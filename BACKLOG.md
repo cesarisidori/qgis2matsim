@@ -229,6 +229,43 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   en el plugin ni en el núcleo. Suites tras la investigación: núcleo 1081
   passed, plugin_tests 1152 passed.
 
+- **Journal de facilities (Camino 2, 0.10.26) — EVIDENCIA EN VIVO + HALLAZGO
+  (2026-12-23)**: pasada manual completa en QGIS 3.44.7 vía MCP sobre una
+  sesión con facilities (demo Berlín + facilities.xml con 3 facilities, 2
+  con actividades). Ediciones a mano en la capa «MATSim facilities» con el
+  buffer ABIERTO (así lo exige el flujo: con el buffer ya confirmado el
+  registro avisa «no está en edición» y no registra): alta «f_new» (x/y +
+  geometría + link_id «12»), movida de «f1» (x 790000→791000, x/y y
+  geometría), «attrs_json» sucio en «f2» y baja de «f3» (con actividad
+  `<shop>` en el XML). «Registrar ediciones de red» (acción real) →
+  «Registradas 1 alta(s), 0 cambio(s), 1 movimiento(s) y 1 baja(s) en el
+  journal… Rechazos: attrs_json: campo de proyección de la capa, no del
+  escenario» — el rechazo con motivo funciona en vivo. Journal verificado:
+  3 entradas `facility` con before/after exactos. **Replay del export
+  verificado** (`matsimkit export --formats facilities`): f1 en la posición
+  nueva, f_new presente (x="800000"), f3 ausente, f2 con su `<activity
+  type="work">` intacto. «Deshacer ediciones de red» → «Deshechas 4
+  cambio(s)» y el export resultante es canónicamente IDÉNTICO al
+  `facilities.xml` original (ids, atributos, orden y actividades), con las
+  entradas inversas journalizadas para redo (R0 en vivo). El aviso de
+  «actividad(es) de la población» en la baja NO se disparó porque el demo
+  no tiene actividades que referencien facilities (condición exacta del
+  test `test_registrar_facilities_baja_avisa_referencias`, que pasa).
+  **HALLAZGO (bug real, reproducible)**: una segunda ronda de registro
+  sobre una facility que SOLO existe en el journal (alta de una ronda
+  anterior) falla con «f_new: la facility no existe en el escenario para
+  borrar» y no registra nada (fail-safe). Causa:
+  `session.edit_session` difiere el replay del journal de facilities al
+  export (comentario en `session.py:303-305`), y `_register_facility_edits`
+  (`journal_ops.py`) usa `self.docs["facilities"]` SIN replay; los tests de
+  0.10.26 nunca registraron dos rondas sobre la misma facility nueva.
+  Impacto: errores accionables (no corrompe el journal: todo la ronda
+  falla o se registra con before coherente para undo), pero bloquea el
+  flujo alta→baja/movida en dos rondas. FIX propuesto (ticket de bug): en
+  `edit_session` aplicar también el replay de facilities (o en
+  `_register_facility_edits` repasar el journal de facilities antes de
+  resolver `known`), con test de regresión de dos rondas.
+
 ## Calibración (F4)
 
 - **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`
