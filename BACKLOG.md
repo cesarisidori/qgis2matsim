@@ -183,6 +183,25 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   instalación; ruta de error zona desconocida (999) → exit 2 con detalle
   accionable. Suites: núcleo 1081 passed, plugin_tests 1151 passed.
 
+- **F4.4, investigación del RecursionError reportado (2026-12-23)**: los 4
+  «maximum recursion depth exceeded» del log de la prueba en vivo eran del
+  **arnés de prueba MCP**, no del plugin: el script parcheaba el atributo de
+  módulo `create_static_assign_dialog` con una función que volvía a llamar al
+  MISMO atributo parcheado (recursión infinita de Python, traceback
+  apuntando al `<qgis_mcp execute_code>` de la línea del parche, no a
+  `static_assign_actions.py`); el handler genérico de la acción lo capturó
+  y lo presentó como error inesperado (comportamiento correcto). Descartada
+  recursión en el plugin: la cadena real de señales
+  `QDialogButtonBox.accepted` → `accept()` (valida) → `super().accept()` no
+  recursa (el `accepted` que emite `QDialog.done()` es la señal del DIÁLOGO,
+  no la del button box) — verificado en vivo con el clic nativo del botón
+  Aceptar (result Accepted, sin error) y fijado con test de regresión
+  `plugin_tests/test_clic_real_en_ok_no_recursa` en
+  `test_static_assign_wiring.py` (clic real con input válido: acepta sin
+  aviso; con out que pisa el OD: avisa y no cierra). Sin cambios de código
+  en el plugin ni en el núcleo. Suites tras la investigación: núcleo 1081
+  passed, plugin_tests 1152 passed.
+
 ## Calibración (F4)
 
 - **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`
