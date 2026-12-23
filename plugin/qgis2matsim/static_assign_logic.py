@@ -9,10 +9,12 @@ El motor vive en `matsimkit/static_assign.py` y corre por SUBPROCESO (CLI
 from __future__ import annotations
 
 import os
+import re
 
 __all__ = ["ALGORITHMS", "ASSIGN_LAYER_NAME", "ALGORITHM_LABELS",
            "build_assign_command", "classify_exit",
-           "format_assign_summary", "gpkg_path_from_layer_source"]
+           "format_assign_summary", "gpkg_path_from_layer_source",
+           "parse_cli_output", "read_loads_csv"]
 
 
 ASSIGN_LAYER_NAME = "Cargas estáticas"
@@ -97,6 +99,79 @@ def classify_exit(code: int | None, stderr: str) -> tuple[str, str]:
             "Error de I/O en la asignación (exit 3) sin detalle en stderr."))
     return ("crash", detail or (
         f"matsimkit assign terminó con exit code {code} inesperado."))
+
+
+def parse_cli_output(stdout: str, stderr: str) -> tuple[dict, list[str]]:
+    """`(summary, warnings)` de la salida de `matsimkit assign`.
+
+    La CLI imprime una única línea de resumen
+    ``asignación estática (<algoritmo>): N links · M pares OD · demanda D →
+    <out_csv>`` y sus avisos por stderr (``AVISO: …``). Si no se puede
+    parsear el resumen (cambio de la CLI), `summary` queda en `{}`: la
+    acción cae a un resumen genérico en vez de fallar la carga del CSV.
+    """
+    summary: dict = {}
+    pattern = re.compile(
+        r"asignación estática\s*(?:\((?P<algorithm>[^)]+)\))?:\s*"
+        r"(?P<links>\d+) links · (?P<pairs>\d+) pares OD · "
+        r"demanda (?P<demand>[0-9.eE+-]+)(?:\s*→\s*(?P<out_csv>\S+))?")
+    match = pattern.search(stdout or "")
+    if match:
+        summary = match.groupdict()
+        for key, cast in (("links", int), ("pairs", int), ("demand", float)):
+            try:
+                summary[key] = cast(summary[key])
+            except (TypeError, ValueError):
+                summary[key] = 0
+        if summary["algorithm"] is None:
+            summary["algorithm"] = ""
+    warnings = [line.strip()[len("AVISO:"):].strip()
+                for line in (stderr or "").splitlines()
+                if line.strip().startswith("AVISO:")]
+    return summary, warnings
+
+
+def read_loads_csv(out_csv: str) -> list[tuple[str, float]]:
+    """Filas `(link, vol_car)` del CSV de cargas del motor.
+
+    Tolerante al dialecto (`,` o `;`, el que detecte `csv.Sniffer`) porque el
+    CSV es la salida del subproceso, no lo que escribe la GUI. Error
+    accionable (ValueError) si falta el archivo, la cabecera o algún valor
+    numérico; no se tragan filas en silencio.
+    """
+    import csv
+
+    if not os.path.isfile(out_csv):
+        raise ValueError(f"el CSV de cargas no existe: {out_csv}")
+    with open(out_csv, encoding="utf-8", newline="") as fh:
+        sample = fh.read(4096)
+        fh.seek(0)
+        if not sample.strip():
+            raise ValueError(f"el CSV de cargas está vacío: {out_csv}")
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;")
+        except csv.Error:
+            dialect = csv.excel
+        reader = csv.DictReader(fh, dialect=dialect)
+        headers = {h.strip().lower() for h in (reader.fieldnames or [])}
+        if not {"link", "vol_car"} <= headers:
+            raise ValueError(
+                f"el CSV de cargas {out_csv} no tiene la forma "
+                "«link,vol_car»: no se puede cargar como capa.")
+        rows = []
+        for number, row in enumerate(reader, 2):
+            link = (row.get("link") or "").strip()
+            raw = (row.get("vol_car") or "").strip().replace(",", ".")
+            try:
+                vol = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"{out_csv} línea {number}: vol_car '{raw}' no es "
+                    "numérico.") from None
+            rows.append((link, vol))
+    if not rows:
+        raise ValueError(f"el CSV de cargas no tiene filas: {out_csv}")
+    return rows
 
 
 def format_assign_summary(summary: dict, *, algorithm: str = "",

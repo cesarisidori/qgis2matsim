@@ -154,6 +154,90 @@ def test_format_assign_summary_avisos_de_stderr_capped():
     assert text.count("AVISO: aviso") == 3
 
 
+# ---------------------------------------------------------------- parse_cli_output
+
+
+def test_parse_cli_output_linea_real_de_la_cli():
+    stdout = ("asignación estática (msa): 12 links · 3 pares OD · "
+              "demanda 100 → /tmp/cargas.csv")
+    stderr = "AVISO: 2 viajes sin asignar (OD inalcanzable)"
+    summary, warnings = slog.parse_cli_output(stdout, stderr)
+    assert summary["algorithm"] == "msa"
+    assert summary["links"] == 12
+    assert summary["pairs"] == 3
+    assert summary["demand"] == 100.0
+    assert summary["out_csv"] == "/tmp/cargas.csv"
+    assert warnings == ["2 viajes sin asignar (OD inalcanzable)"]
+
+
+def test_parse_cli_output_sin_linea_de_resumen_da_dict_vacio():
+    summary, warnings = slog.parse_cli_output("otra salida", "")
+    assert summary == {}
+    assert warnings == []
+
+
+def test_read_loads_csv_forma_estandar(tmp_path):
+    import csv
+
+    out = tmp_path / "cargas.csv"
+    with open(out, "w", encoding="utf-8", newline="") as fh:
+        csv.writer(fh).writerows(
+            [["link", "vol_car"], ["1", "800"], ["2", "0.5"]])
+    rows = slog.read_loads_csv(str(out))
+    assert rows == [("1", 800.0), ("2", 0.5)]
+
+
+def test_read_loads_csv_dialecto_punto_y_coma(tmp_path):
+    out = tmp_path / "cargas.csv"
+    out.write_text("link;vol_car\n1;12,5\n2;0\n", encoding="utf-8")
+    assert slog.read_loads_csv(str(out)) == [("1", 12.5), ("2", 0.0)]
+
+
+def test_read_loads_csv_errores_accionables(tmp_path):
+    missing = tmp_path / "no.csv"
+    try:
+        slog.read_loads_csv(str(missing))
+    except ValueError as exc:
+        assert "no existe" in str(exc)
+    else:
+        raise AssertionError("aceptó archivo inexistente")
+    vacio = tmp_path / "vacio.csv"
+    vacio.write_text("", encoding="utf-8")
+    try:
+        slog.read_loads_csv(str(vacio))
+    except ValueError as exc:
+        assert "vacío" in str(exc)
+    else:
+        raise AssertionError("aceptó CSV vacío")
+    mala = tmp_path / "mala.csv"
+    mala.write_text("link,vol_car\n1,x\n", encoding="utf-8")
+    try:
+        slog.read_loads_csv(str(mala))
+    except ValueError as exc:
+        assert "línea 2" in str(exc) and "numérico" in str(exc)
+    else:
+        raise AssertionError("aceptó vol_car no numérico")
+    otro = tmp_path / "otro.csv"
+    otro.write_text("foo,bar\n1,2\n", encoding="utf-8")
+    try:
+        slog.read_loads_csv(str(otro))
+    except ValueError as exc:
+        assert "link,vol_car" in str(exc)
+    else:
+        raise AssertionError("aceptó cabecera ajena")
+
+
+def test_parse_cli_output_sin_algoritmo():
+    stdout = ("asignación estática: 5 links · 1 pares OD · demanda 10 "
+              "→ o.csv")
+    summary, _ = slog.parse_cli_output(stdout, "")
+    assert summary["algorithm"] == ""
+    assert summary["links"] == 5
+
+
+# ---------------------------------------------------------------- format_assign_summary
+
+
 def test_algoritmos_coinciden_con_la_cli():
     # Fuente única con la CLI: `matsimkit/static_assign.py::_ALGORITHMS`.
     import matsimkit.static_assign as core
