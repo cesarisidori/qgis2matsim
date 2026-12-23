@@ -157,8 +157,31 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   motor; el plugin lo lanzará por SUBPROCESO (exige py ≥3.11/pandas ≥3,
   incompatible con el proceso de QGIS). Sanity e2e demo: demanda 920 →
   link "1"=800, "2"=300. 13 tests (`tests/test_static_assign.py`, 2 de
-  motor con importorskip); núcleo 1079 passed. PENDIENTE: acción de menú
-  «Análisis» en el plugin por subproceso + carga del CSV de cargas.
+  motor con importorskip); núcleo 1079 passed.
+
+- **Asignación estática (F4.4) — COMPLETADO de punta a punta (2026-12-23,
+  0.11.18)**: cerrado el PENDIENTE de UI. Acción de menú «Asignación
+  estática…» en «Análisis» (`plugin/qgis2matsim/static_assign_actions.py` +
+  lógica pura `static_assign_logic.py`, 21 tests + 3 de wiring con PyQGIS):
+  diálogo con fuente de red (capa de sesión mk_links o GPKG/XML), CSV de OD,
+  propósito, algoritmo (AoN/BPR+MSA/FW/BFW), iteraciones, cores, CSV de
+  salida e intérprete Python con `matsimkit[assign]` (default el de QGIS,
+  persistido en `QGIS2MATSim/assign/python`; aequilibrae exige py ≥3.11 →
+  venv aparte). Lanza `python -m matsimkit.cli assign` por `subprocess.run`
+  dentro de `TaskHost._run_background` (sin GUI en el worker, limpia
+  PYTHONHOME/PYTHONPATH heredados de QGIS). Errores accionables por exit
+  code: 2 validación (incluye «aequilibrae no instalado → pip install
+  "matsimkit[assign]"» y zonas no numéricas), 3 I/O, resto crash; detalle
+  completo al log QGIS2MATSim. El CSV `link,vol_car` se carga como capa de
+  memoria «Cargas estáticas» (link, vol_car) y resumen en messageBar (links,
+  pares OD, demanda, avisos de viajes sin asignar); no se une a mk_links.
+  Fix núcleo: `cmd_assign` clasifica demanda inválida como exit 2 (era 3).
+  **Prueba en vivo vía MCP (QGIS 3.44.7, demo Berlín, 23 links, 4 pares OD,
+  demanda 2800, BPR+MSA con venv matsimkit[assign])**: capa «Cargas
+  estáticas» cargada con 23 features y volúmenes correctos (link 1=2800,
+  link 4=1200); ruta de error sin aequilibrae → exit 2 con mensaje de
+  instalación; ruta de error zona desconocida (999) → exit 2 con detalle
+  accionable. Suites: núcleo 1081 passed, plugin_tests 1151 passed.
 
 ## Calibración (F4)
 

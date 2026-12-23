@@ -19,6 +19,17 @@ Este documento registra ideas, mejoras de UX y funcionalidades avanzadas inspira
 - [x] **Generador de Reportes HTML**: Un botón para exportar un informe de calibración autocontenido (HTML) con tablas de GEH, gráficos de barras (observado vs simulado) y capturas del mapa (`plugin/qgis2matsim/report_logic.py`, `reporte de calibración`).
 
 ## 📊 3. Análisis y Calibración Avanzada
+- [x] **Asignación Estática de Flujos (F4.4)**: «Asignación estática…» en el
+  menú «Análisis»: carga rápida de red SIN simulación MATSim completa. Motor
+  aequilibrae 2.0 (`matsimkit[assign]`) lanzado por subproceso (`python -m
+  matsimkit.cli assign`, nunca importado dentro del proceso de QGIS: exige
+  py ≥3.11/pandas ≥3). Diálogo con fuente de red (capa de sesión o
+  GPKG/XML), CSV de OD, propósito, algoritmo (AoN/BPR+MSA/FW/BFW),
+  iteraciones, cores, salida e intérprete Python configurable. Resultado:
+  capa «Cargas estáticas» (link, vol_car, forma compatible con la
+  calibración existente) y resumen en la barra. Verificado en vivo vía MCP
+  (QGIS 3.44.7, demo Berlín: 23 links, demanda 2800, BPR+MSA con venv).
+  Limitación v1 declarada: zonas = ids numéricos de nodo, propósito trabajo.
 - [x] **Análisis de Cobertura de TP (idea PTV Lines)**: «Cobertura de TP…» en el menú «Análisis»: buffer 400/500 m sobre las líneas de transporte del proyecto intersectado con la capa de población (p. ej. radios/AGEBs con POBTOT), reparto proporcional al área, resultado por línea + agregado (unión de buffers, sin doble conteo) en la capa «Cobertura TP» y resumen en la barra de mensajes. Lógica pura con shapely (`tp_coverage_logic.py`); el cálculo corre en `QgsTask`. Verificado en vivo con el proyecto PTV Lines Aguascalientes (3 líneas × 11.632 AGEBs, EPSG:6362): L1 @400 m = 17.262 / @500 m = 23.209, consistente con el contraste SQL espacial (17.266 / 23.214) y con el valor manual del usuario (16.075 con su método).
 - [x] **Mapa de Calor de GEH**: además del mapa de calor por reglas, al pasar el ratón por un link calibrado el canvas muestra el Map Tip nativo de QGIS con GEH, volumen simulado y observado (los mismos valores que la tabla «Calibración GEH»; links sin GEH muestran «—»). Lógica pura en `counts_logic.geh_map_tip_expression`, wiring en `counts_layers.enable_geh_map_tips` (se activa con el estilo GEH y «Restaurar» lo apaga).
 - [x] **Editor de Atributos en Mapa**: Edición de capacidad/velocidad/modos de un link reflejada en el XML al exportar. NOTA: se entrega vía sesión de edición + «Quick Adjust» (tabla 24 h, `panel_quick_adjust.py`), no con doble clic sobre el mapa.
