@@ -33,7 +33,7 @@ import json
 import sqlite3
 from typing import Any
 
-from .io.xmlmini import MNode
+from .io.xmlmini import MNode, _serialize_elem
 from .model import Entity, TransitScheduleDoc
 
 # ------------------------------------------------------- export de transit
@@ -55,7 +55,11 @@ from .model import Entity, TransitScheduleDoc
 # R0/R1/R2: el journal de red no cambia (las altas de transit NO son
 # undoables: su fuente es la tabla, no ``mk_journal``); el undo/redo y el
 # replay de link/node siguen intactos. El merge es idempotente: solo agrega
-# ids ausentes del árbol, así exportar dos veces no duplica.
+# ids ausentes del árbol, así exportar dos veces no duplica. Las rutas con
+# autoría del editor (``attrs_json`` con ``route_profile``) se ACTUALIZAN
+# in-place si su contenido difiere (paradas del profile, horarios y
+# salidas, incluidas las bajas de ``mk_departures``); las importadas sin
+# ``route_profile`` quedan intactas salvo salidas nuevas.
 
 #: Claves del stop donde el XML/GPKG declaran el link de la parada.
 _STOP_LINK_KEYS = ("linkRefId", "linkrefid", "link_ref_id", "link_id", "link")
@@ -271,17 +275,13 @@ def _new_departure_node(row: dict) -> MNode:
     return MNode("departure", attrs)
 
 
-def _new_stop_node(row: dict) -> MNode | None:
-    """``<stopFacility>`` desde una fila de ``mk_stops`` (id obligatorio).
+def _stop_attrs(row: dict) -> dict[str, str]:
+    """Atributos XML de ``<stopFacility>`` desde una fila de ``mk_stops``.
 
-    El DTD solo admite los atributos de ``_STOP_XML_ATTRS`` y exige ``x``/``y``:
-    las claves extra de ``attrs_json`` van al hijo ``<attributes>`` (con
-    ``class``) y un stop nuevo sin coordenadas es error accionable, no un XML
-    inválido.
+    El DTD solo admite los atributos de ``_STOP_XML_ATTRS`` y exige ``x``/``y``;
+    un stop sin coordenadas es error accionable, no un XML inválido.
     """
     stop_id = str(row.get("id") or "").strip()
-    if not stop_id:
-        return None
     extra = _json_object(row.get("attrs_json"))
     attrs: dict[str, str] = {"id": stop_id}
     for key in ("x", "y"):
@@ -290,7 +290,7 @@ def _new_stop_node(row: dict) -> MNode | None:
             value = extra.get(key)
         if value is None or str(value).strip() == "":
             raise ValueError(
-                f"la parada nueva '{stop_id}' no declara '{key}' en mk_stops: "
+                f"la parada '{stop_id}' no declara '{key}' en mk_stops: "
                 "MATSim exige x/y en <stopFacility>. Corrige la parada (o "
                 "quítala del GPKG) antes de exportar.")
         attrs[key] = str(value).strip()
@@ -308,6 +308,38 @@ def _new_stop_node(row: dict) -> MNode | None:
     name = str(row.get("name") or extra.get("name") or "").strip()
     if name:
         attrs["name"] = name
+    return attrs
+
+
+def _update_stop_node(node: MNode, row: dict) -> bool:
+    """Actualiza in-place los atributos que el GPKG conoce; ``True`` si cambió.
+
+    El GPKG manda SOLO para los atributos que declara (id/x/y/name/linkRefId/
+    isBlocking): los extras del XML original (hijos ``<attributes>`` u otros
+    atributos) no se tocan, y un atributo que el GPKG no declara no se borra.
+    """
+    changed = False
+    for key, value in _stop_attrs(row).items():
+        if key == "id":
+            continue
+        if node.get(key) != value:
+            node.set_attr(key, value)
+            changed = True
+    return changed
+
+
+def _new_stop_node(row: dict) -> MNode | None:
+    """``<stopFacility>`` desde una fila de ``mk_stops`` (id obligatorio).
+
+    Las claves extra de ``attrs_json`` van al hijo ``<attributes>`` (con
+    ``class``) y un stop nuevo sin coordenadas es error accionable, no un XML
+    inválido.
+    """
+    stop_id = str(row.get("id") or "").strip()
+    if not stop_id:
+        return None
+    extra = _json_object(row.get("attrs_json"))
+    attrs = _stop_attrs(row)
     node = MNode("stopFacility", attrs)
     leftovers = {key: value for key, value in sorted(extra.items())
                  if key not in _STOP_RESERVED and value is not None}
@@ -326,21 +358,28 @@ def _merge_stops(doc: TransitScheduleDoc, rows: list[dict]) -> bool:
     ``(attributes?, transitStops?, minimalTransferTimes?, transitLine*)``: tras
     ``<attributes>`` y antes de ``<minimalTransferTimes>``/``<transitLine>``.
     Las paradas originales conservan sus atributos: solo se añade lo que no
-    existe por id (comparado sin espacios).
+    existe por id (comparado sin espacios), y el GPKG actualiza in-place los
+    atributos que declara de una parada ya presente.
     """
+    changed = False
     existing = {str(stop_id).strip() for stop_id in doc.stops}
     new_nodes: list[MNode] = []
     for row in rows:
         stop_id = str(row.get("id") or "").strip()
-        if not stop_id or stop_id in existing:
+        if not stop_id:
+            continue
+        holder_node = doc.stops.get(stop_id)
+        if holder_node is not None:
+            # Parada ya presente en el XML: el GPKG actualiza solo los
+            # atributos que declara (x/y/name/linkRefId/isBlocking).
+            if _update_stop_node(holder_node.node, row):
+                changed = True
             continue
         node = _new_stop_node(row)
         if node is None:
             continue
         existing.add(node.attrs["id"])
         new_nodes.append(node)
-    if not new_nodes:
-        return False
     holder = doc.root.find("transitStops")
     if holder is None:
         holder = _container_node("transitStops", new_nodes, "\n    ", "\n  ")
@@ -357,7 +396,7 @@ def _merge_stops(doc: TransitScheduleDoc, rows: list[dict]) -> bool:
             _append_child(holder, node, inner)
     for node in new_nodes:
         doc.stops[node.attrs["id"]] = Entity(node, node.attrs["id"])
-    return True
+    return changed or bool(new_nodes)
 
 
 def new_transit_schedule_doc(name: str = "transitSchedule.xml") -> TransitScheduleDoc:
@@ -436,17 +475,68 @@ def _merge_transit_entities(doc: TransitScheduleDoc, lines: list[dict],
         known_routes[(line_id, route_id)] = route_node
         changed = True
 
+    def update_route(line_id: str, route_id: str, row: dict) -> bool:
+        """Reconstruye la ruta del editor y la trasplanta in-place.
+
+        ``True`` solo si el contenido canónico difiere (re-export no-op). El
+        GPKG manda: refleja paradas/horarios del profile, altas, CAMBIOS y
+        BAJAS de ``mk_departures`` (la reconstrucción sale de las filas).
+        """
+        route_node = known_routes[(line_id, route_id)]
+        rebuilt = _new_transit_route_node(
+            row, departures_by_route.get((line_id, route_id), []))
+        if _serialize_elem(route_node) == _serialize_elem(rebuilt):
+            return False
+        route_node.attrs = rebuilt.attrs
+        route_node.text = rebuilt.text
+        route_node.children = rebuilt.children
+        return True
+
+    def update_line(line_id: str, entity: Entity, row: dict) -> bool:
+        """``name`` y ``<attributes>`` de la línea desde mk_transit_lines.
+
+        Solo se llama cuando la línea trae una ruta con autoría del editor:
+        la fila del GPKG manda para lo que declara, y lo que no declara
+        (``attrs_json`` vacío) no toca los ``<attributes>`` del XML original.
+        """
+        changed = False
+        name = str(row.get("name") or "").strip()
+        if name and entity.node.get("name") != name:
+            entity.node.set_attr("name", name)
+            changed = True
+        extra = _json_object(row.get("attrs_json"))
+        if extra:
+            rebuilt = _attributes_node(extra, "\n      ", "\n    ")
+            existing = entity.node.find("attributes")
+            if existing is None:
+                _append_child(entity.node, rebuilt, entity.node.text or "\n    ")
+                changed = True
+            elif _serialize_elem(existing) != _serialize_elem(rebuilt):
+                existing.attrs = rebuilt.attrs
+                existing.text = rebuilt.text
+                existing.children = rebuilt.children
+                changed = True
+        return changed
+
     for row in lines:
         line_id = str(row.get("id") or "").strip()
         if not line_id:
             continue
-        pending = [route for route in routes_by_line.get(line_id, [])
-                   if (line_id, str(route.get("id") or "").strip())
-                   not in known_routes]
+        pending = []
+        line_touched = False
+        for route in routes_by_line.get(line_id, []):
+            route_id = str(route.get("id") or "").strip()
+            if (line_id, route_id) not in known_routes:
+                pending.append(route)
+            elif _json_object(route.get("attrs_json")).get("route_profile"):
+                if update_route(line_id, route_id, route):
+                    line_touched = True
         entity = line_entities.get(line_id)
         if entity is not None:
             for route in pending:
                 append_route(line_id, entity.node, route)
+            if line_touched and update_line(line_id, entity, row):
+                changed = True
             continue
         if not pending:
             # Una línea sin transitRoute no describe servicio: no se inventa.

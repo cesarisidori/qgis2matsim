@@ -7,6 +7,7 @@ el editor guarda líneas/rutas/salidas en ``mk_transit_*`` y las paradas en
 y el resultado debe parsearse con el lector de matsimkit.
 """
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -427,3 +428,145 @@ def test_rutas_huerfanas_no_crean_un_transit_schedule(tmp_path):
         assert build_transit_schedule_doc(conn) is None
     finally:
         conn.close()
+def _import_scenario_min(tmp_path):
+    """Escenario con transitSchedule original importado a un GPKG de sesión."""
+    src = (Path(__file__).resolve().parents[1]
+           / "tests" / "fixtures" / "scenario_min")
+    gpkg = tmp_path / "sesion.gpkg"
+    imported = Scenario.load(str(src), out_gpkg=str(gpkg), crs="EPSG:2154")
+    imported.close()
+    return src, gpkg
+
+
+def _edit_existing_route(gpkg, *, line_id="L1", route_id="R1",
+                         line_name="linea 1 editada"):
+    """Guarda una versión editada de la ruta existente vía el editor real."""
+    links, stops = transit_actions.read_transit_inputs(gpkg)
+    panel = transit_panel.TransitPanel(links, stops)
+    assert panel.set_stops(["s1", "s2", "s3"]) == ["l1", "l2", "l3"]
+    panel.add_departures_bands(
+        [("06:00", "07:00", 20)], id_prefix="L1_R1_", vehicle_id_scheme="auto")
+    return transit_actions.write_transit_plan(
+        gpkg, panel.plan(line_id, route_id, line_name=line_name))
+
+
+def _export_imported(src, gpkg, out_dir):
+    conn = storage.open_gpkg(str(gpkg))
+    try:
+        scenario = Scenario.load(str(src), crs="EPSG:2154", journal=str(gpkg))
+        try:
+            return scenario.export(str(out_dir), conn=conn)
+        finally:
+            scenario.close()
+    finally:
+        conn.close()
+
+
+def test_ruta_existente_editada_se_actualiza_en_el_export(tmp_path):
+    """Merge de existentes: la ruta con autoría del editor reemplaza a la
+    original (profile/horarios/salidas, incluidas bajas) sin duplicar."""
+    src, gpkg = _import_scenario_min(tmp_path)
+    summary = _edit_existing_route(gpkg)
+    assert summary["warnings"], "el editor avisa que la línea ya existe"
+
+    out = tmp_path / "out"
+    _export_imported(src, gpkg, out)
+    path = out / "transit_schedule.xml"
+    doc = load_file(str(path))
+    assert [line.id for line in doc.lines] == ["L1"]
+    line = doc.lines[0]
+    assert line.node.get("name") == "linea 1 editada"
+    routes = list(line.node.find_all("transitRoute"))
+    assert [r.get("id") for r in routes] == ["R1"]  # sin duplicados
+    route_node = routes[0]
+    # el esperado sale de la fila que el editor guardó (offsets calculados
+    # por el panel sobre la red), no de constantes del test
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        (attrs_raw,) = conn.execute(
+            "SELECT attrs_json FROM mk_transit_routes WHERE id='R1'").fetchone()
+    finally:
+        conn.close()
+    expected = [(e["refId"], e["departureOffset"])
+                for e in json.loads(attrs_raw)["route_profile"]]
+    profile = [(n.get("refId"), n.get("departureOffset"))
+               for n in route_node.find("routeProfile").find_all("stop")]
+    assert profile == expected
+    departures = doc.departures(route_node)
+    assert [d.node.get("departureTime") for d in departures] == [
+        "06:00:00", "06:20:00", "06:40:00"]
+    assert [d.node.get("id") for d in departures] == [
+        "L1_R1_1", "L1_R1_2", "L1_R1_3"]
+    # las salidas originales d1/d2 desaparecen (bajas propagadas desde GPKG)
+    assert {d.node.get("id") for d in departures}.isdisjoint({"d1", "d2"})
+
+    # re-export: el merge es no-op, bytes idénticos (idempotencia R0-R2)
+    out2 = tmp_path / "out2"
+    _export_imported(src, gpkg, out2)
+    assert (out2 / "transit_schedule.xml").read_bytes() == path.read_bytes()
+
+    # baja posterior de una salida en el editor (GPKG) se propaga al XML
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        conn.execute(
+            "DELETE FROM mk_departures WHERE id='L1_R1_3'")
+        conn.commit()
+    finally:
+        conn.close()
+    out3 = tmp_path / "out3"
+    _export_imported(src, gpkg, out3)
+    doc3 = load_file(str(out3 / "transit_schedule.xml"))
+    route3 = next(route for _, route in doc3.routes() if route.id == "R1")
+    assert [d.node.get("id") for d in doc3.departures(route3.node)] == [
+        "L1_R1_1", "L1_R1_2"]
+
+
+def test_ruta_importada_sin_edicion_del_editor_queda_intacta(tmp_path):
+    """Una ruta del XML sin attrs_json.route_profile NO se toca: solo se
+    añaden salidas ausentes (comportamiento previo, sin regresiones)."""
+    src, gpkg = _import_scenario_min(tmp_path)
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        conn.execute(
+            "INSERT INTO mk_departures(id, route_id, line_id, "
+            "departure_time, attrs_json) VALUES ('d9', 'R1', 'L1',"
+            " '07:00:00', '{}')")
+        conn.commit()
+    finally:
+        conn.close()
+    out = tmp_path / "out"
+    _export_imported(src, gpkg, out)
+    doc = load_file(str(out / "transit_schedule.xml"))
+    line = next(line for line in doc.lines if line.id == "L1")
+    assert line.node.get("name") == "linea 1"  # original intacta
+    route_node = next(r for r in line.node.find_all("transitRoute")
+                      if r.get("id") == "R1")
+    profile = [n.get("departureOffset")
+               for n in route_node.find("routeProfile").find_all("stop")]
+    assert profile == ["00:00:00", "00:02:00", "00:05:00"]  # original intacta
+    times = [d.node.get("departureTime")
+             for d in doc.departures(route_node)]
+    assert times == ["06:00:00", "06:10:00", "07:00:00"]
+    assert [d.node.get("id") for d in doc.departures(route_node)] == [
+        "d1", "d2", "d9"]
+
+
+def test_parada_existente_actualiza_atributos_del_gpkg(tmp_path):
+    """mk_stops manda para los atributos que declara; los extras del XML
+    original (isBlocking) no se tocan."""
+    src, gpkg = _import_scenario_min(tmp_path)
+    conn = sqlite3.connect(str(gpkg))
+    try:
+        conn.execute(
+            "UPDATE mk_stops SET y=205.5, name='Origen movida' WHERE id='s1'")
+        conn.commit()
+    finally:
+        conn.close()
+    out = tmp_path / "out"
+    _export_imported(src, gpkg, out)
+    doc = load_file(str(out / "transit_schedule.xml"))
+    node = doc.stops["s1"].node
+    assert node.get("y") == "205.5"
+    assert node.get("name") == "Origen movida"
+    assert node.get("isBlocking") == "false"  # extra del original intacto
+    assert node.get("linkRefId") == "l1"

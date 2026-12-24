@@ -170,8 +170,8 @@ def test_write_transit_plan_avisa_al_reutilizar_id_original(tmp_path, gpkg):
         gpkg, panel.plan("L1", "R1"))
 
     joined = " | ".join(summary["warnings"])
-    assert "TransitLine 'L1'" in joined and "NO se actualiza" in joined
-    assert "transitRoute 'R1'" in joined
+    assert "TransitLine 'L1'" in joined and "se ACTUALIZA" in joined
+    assert "transitRoute 'R1'" in joined and "se ACTUALIZA" in joined
 
     # Con ids nuevos no hay avisos.
     summary_new = transit_actions.write_transit_plan(

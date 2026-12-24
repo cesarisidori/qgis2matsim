@@ -293,14 +293,14 @@ def write_transit_plan(gpkg: str, plan: dict) -> dict:
         if line_id in original_lines:
             warnings.append(
                 f"la TransitLine '{line_id}' ya existe en el transitSchedule "
-                "original: al exportar NO se actualiza (el merge solo añade "
-                "ids nuevos); usa otro id si quieres que la versión editada "
-                "aparezca en el XML.")
+                "original: al exportar se ACTUALIZA (la versión editada "
+                "reemplaza la original en el XML).")
         if route_id in original_routes.get(line_id, set()):
             warnings.append(
                 f"la transitRoute '{route_id}' ya existe en la línea "
-                f"'{line_id}' del transitSchedule original: al exportar NO se "
-                "actualiza (el merge solo añade ids nuevos).")
+                f"'{line_id}' del transitSchedule original: al exportar se "
+                "ACTUALIZA (la versión editada reemplaza la original en el "
+                "XML).")
         other_lines = sorted(
             other for other, routes in session_routes.items()
             if other != line_id and route_id in routes)
