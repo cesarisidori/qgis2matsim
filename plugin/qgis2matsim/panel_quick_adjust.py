@@ -2,16 +2,17 @@
 
 El dock permite ajustar ``capacity``, ``freespeed``, ``permlanes`` y ``modes``
 del link seleccionado en «Resultados»/«Calibración GEH» contra la red de
-sesión (``mk_links``). La partición del Hito 3.2 deja este módulo como
-orquestación y pintado:
+sesión (``mk_links``). Este módulo queda como orquestación y pintado tras el
+split de la deuda de publicación:
 
 - ``quick_adjust_logic`` — lógica pura: escape ``_quoted``, unidades, avisos y
   registro atómico del link en el journal con ``Scenario.edit_session``.
 - ``quick_adjust_data`` — lectura de capas QGIS (link, red, calibración,
   conteos horarios, zoom).
 - ``quick_adjust_edits`` — mixin de aplicación/registro (buffer + journal).
-- ``linkstats_logic`` — perfil horario 24 h observado vs simulado leído de
-  ``linkstats.txt`` (o eventos pequeños) con la lectura de matsimkit.
+- ``quick_adjust_hourly`` — mixin de volúmenes/GEH diario-horario y perfil
+  24 h de ``linkstats.txt`` (o eventos pequeños) con la lectura de matsimkit.
+- ``quick_adjust_speed`` — mixin del control de freespeed km/h ↔ m/s.
 
 Se conserva el flujo de dos pasos («Aplicar cambios» deja el buffer de QGIS
 sin confirmar; «Registrar ediciones de red» del plugin journaliza) y se añade
@@ -22,27 +23,26 @@ un candado: los valores se aplican igual y MATSim/la validación deciden.
 
 import os
 
-from qgis.core import (Qgis, QgsMessageLog, QgsProject, QgsSettings,
-                       QgsVectorLayer)
+from qgis.core import Qgis, QgsMessageLog, QgsProject, QgsSettings, QgsVectorLayer
 from qgis.PyQt import uic
-from qgis.PyQt.QtGui import QColor
-from qgis.PyQt.QtWidgets import QDockWidget, QTableWidgetItem
+from qgis.PyQt.QtWidgets import QDockWidget
 
-from . import linkstats_logic
 from . import quick_adjust_data as layer_data
 from . import quick_adjust_logic as logic
-from .counts_layers import GEH_ACCEPTABLE, GEH_GOOD
 from .counts_logic import load_sample_percentage, save_sample_percentage
 from .edit_logic import layer_gpkg_path
-from .quick_adjust_logic import (  # re-export de la API histórica del panel
-    DEFAULT_SAMPLE_PERCENTAGE, HOURLY_GEH_HINT, KMH_PER_MS, MAX_CAPACITY,
-    MAX_PERMLANES, SAMPLE_PERCENTAGES, SPEED_UNIT_KMH, SPEED_UNIT_MS,
-    VOLUME_UNIT_DAILY, VOLUME_UNIT_HOURLY, _quoted, calculate_geh,
-    hourly_volume_fields, kmh_to_ms, ms_to_kmh, nearest_sample_percentage,
-    scaled_simulated_volume, speed_in_unit, speed_to_layer)
 from .quick_adjust_edits import QuickAdjustEdits
-from .qt_compat import ALIGN_RIGHT, ALIGN_VCENTER
-from .runner import KEY_RUN_OUTPUT
+from .quick_adjust_hourly import QuickAdjustHourly
+from .quick_adjust_logic import (
+    DEFAULT_SAMPLE_PERCENTAGE,
+    MAX_CAPACITY,
+    MAX_PERMLANES,
+    SAMPLE_PERCENTAGES,
+    SPEED_UNIT_KMH,
+    calculate_geh,
+    nearest_sample_percentage,
+)
+from .quick_adjust_speed import QuickAdjustSpeed
 
 LOG_TAG = "QGIS2MATSim"
 
@@ -57,7 +57,8 @@ FORM_CLASS, _ = uic.loadUiType(
 HOURLY_HEADERS = ("Hora", "Observado", "Simulado", "GEH")
 
 
-class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
+class QuickAdjustmentPanel(QuickAdjustEdits, QuickAdjustHourly,
+                           QuickAdjustSpeed, QDockWidget, FORM_CLASS):
     """Panel de ajuste rápido para links de la red de resultados."""
 
     def __init__(self, iface, parent=None):
@@ -372,296 +373,6 @@ class QuickAdjustmentPanel(QuickAdjustEdits, QDockWidget, FORM_CLASS):
             return float(value)
         except (TypeError, ValueError):
             return None
-
-    # ------------------------------------------------------- volúmenes y horas
-
-    def _daily_total(self):
-        """Total diario disponible: fila ``hora=0`` de «Conteos» o calibración."""
-        if self._counts_daily is not None:
-            return self._counts_daily
-        return self._observed_daily
-
-    def _counts_status(self, link_id: str) -> str:
-        """Resumen del conteo del link para el log y el status del panel."""
-        if self._counts_hourly:
-            hour_1 = self._counts_hourly.get(1)
-            first = "—" if hour_1 is None else f"{hour_1:.0f}"
-            text = (f"Conteo de {link_id}: {len(self._counts_hourly)} h; "
-                    f"hora 1 = {first}")
-            total = self._daily_total()
-            if total is None:
-                return f"{text}; sin total diario"
-            return f"{text}; total diario = {total:.0f}"
-        if self._counts_daily is not None:
-            return (f"Conteo de {link_id}: total diario = "
-                    f"{self._counts_daily:.0f} (sin desglose horario)")
-        return ""
-
-    def _render_volumes(self):
-        """Pinta observado, simulado y GEH según el modo diario u horario."""
-        hourly_mode = (self.chkModoHorario.isChecked()
-                       and bool(self._counts_hourly))
-        hour = int(self.spinHora.value())
-
-        if hourly_mode:
-            observed = self._counts_hourly.get(hour)
-            simulated_hour = self._simulated_hourly.get(hour)
-            if simulated_hour is None:
-                # linkstats es la fuente horaria de la corrida cuando la capa
-                # no materializó vol_<h>.
-                simulated_hour = self._linkstats_hourly.get(hour)
-        else:
-            # Diario: si la calibración no trae observado, cae al total de la
-            # capa «Conteos» (fila hora=0) antes de mostrar «sin conteo».
-            observed = self._daily_total()
-            simulated_hour = None
-
-        if observed is None:
-            self.lblVolumenObservado.setText(
-                "— (sin conteo a esa hora)" if hourly_mode
-                else "— (sin conteo)")
-        else:
-            unit = VOLUME_UNIT_HOURLY if hourly_mode else VOLUME_UNIT_DAILY
-            self.lblVolumenObservado.setText(f"{observed:.0f} {unit}")
-
-        # El simulado se muestra ya escalado a la demanda real (×100/%),
-        # comparable con el observado y coherente con el GEH de abajo.
-        percentage = self._current_sample_percentage()
-        if simulated_hour is not None:
-            scaled = scaled_simulated_volume(simulated_hour, percentage)
-            self.lblVolumenSimulado.setText(
-                f"{scaled:.0f} {VOLUME_UNIT_HOURLY}")
-        elif self._simulated_daily is not None:
-            scaled = scaled_simulated_volume(self._simulated_daily, percentage)
-            self.lblVolumenSimulado.setText(
-                f"{scaled:.0f} {VOLUME_UNIT_DAILY}")
-        else:
-            self.lblVolumenSimulado.setText("—")
-
-        if hourly_mode:
-            geh = (self._calculate_geh(simulated_hour, observed)
-                   if simulated_hour is not None else None)
-        else:
-            geh = self._calculate_geh(self._simulated_daily, observed)
-        self._set_geh_display(geh)
-
-        if hourly_mode and self._geh_max_hora is not None:
-            self.lblGehMaxHora.setText(
-                f"{self._geh_max_hora:.2f} (peor hora)")
-        else:
-            self.lblGehMaxHora.setText("—")
-
-        status = self._status_base
-        if hourly_mode:
-            if simulated_hour is None:
-                status = f"{status} · {HOURLY_GEH_HINT}" if status \
-                    else HOURLY_GEH_HINT
-            elif observed is None:
-                status = (f"{status} · sin conteo observado de la hora "
-                          f"{hour}") if status else \
-                    f"Sin conteo observado de la hora {hour}"
-            else:
-                status = (f"{status} · GEH de la hora {hour}") if status \
-                    else f"GEH de la hora {hour}"
-        self._show_status(status)
-
-    def _set_geh_display(self, geh):
-        """Pinta el GEH (número coloreado o «—» sin estilo)."""
-        if geh is not None:
-            self.lblGEH.setText(f"{geh:.2f}")
-            self._style_geh_label(geh)
-        else:
-            self.lblGEH.setText("—")
-            self.lblGEH.setStyleSheet(
-                "font-family: monospace; font-size: 14px; "
-                "font-weight: bold; color: #000000;")
-
-    def _set_hourly_controls(self, available: bool):
-        """Habilita el modo horario solo si el link trae horas en «Conteos»."""
-        self.chkModoHorario.blockSignals(True)
-        if not available:
-            self.chkModoHorario.setChecked(False)
-        self.chkModoHorario.setEnabled(available)
-        self.chkModoHorario.blockSignals(False)
-        self.spinHora.setEnabled(available
-                                 and self.chkModoHorario.isChecked())
-
-    def _on_hourly_mode_toggled(self, checked: bool):
-        """Alterna diario/horario y repinta volúmenes y GEH."""
-        if checked and not self._counts_hourly:
-            self.chkModoHorario.blockSignals(True)
-            self.chkModoHorario.setChecked(False)
-            self.chkModoHorario.blockSignals(False)
-            checked = False
-        self.spinHora.setEnabled(bool(self._counts_hourly) and checked)
-        self._render_volumes()
-
-    def _on_hour_changed(self, _value):
-        """Al cambiar la hora, recalcula el observado y el GEH mostrados."""
-        if self.tblHourly.rowCount() >= int(self.spinHora.value()):
-            self.tblHourly.selectRow(int(self.spinHora.value()) - 1)
-        if self.chkModoHorario.isChecked():
-            self._render_volumes()
-
-    # ------------------------------------------------------- perfil 24 h
-
-    def _output_directories(self) -> list[str]:
-        """Carpetas donde buscar el linkstats/eventos de la corrida."""
-        directories = []
-        for layer in (self._current_layer, self._network_layer):
-            if layer is None:
-                continue
-            directory = linkstats_logic.output_dir_for_source(layer.source())
-            if directory:
-                directories.append(directory)
-        settings_dir = self._settings.value(KEY_RUN_OUTPUT, "", type=str)
-        if settings_dir:
-            directories.append(settings_dir)
-        return directories
-
-    def _load_hourly_profile(self, link_id: str):
-        """Carga el perfil horario del link y lo pinta (o lo oculta)."""
-        self._linkstats_hourly = {}
-        self._linkstats_path = ""
-        self._hourly_kind = ""
-        self._hourly_note = ""
-        source = linkstats_logic.hourly_source(self._output_directories())
-        if not source.path:
-            self._hourly_note = source.note
-            self._render_hourly_table()
-            return
-
-        cache_key = (source.path, link_id)
-        hourly = self._hourly_cache.get(cache_key)
-        if hourly is None:
-            try:
-                hourly = linkstats_logic.link_hourly(source.path, link_id)
-            except Exception as exc:  # noqa: BLE001 - archivo ilegible: aviso
-                QgsMessageLog.logMessage(
-                    f"No se pudo leer el perfil horario ({source.path}): {exc}",
-                    LOG_TAG, Qgis.Warning)
-                self._hourly_note = (
-                    f"no se pudo leer {os.path.basename(source.path)}: {exc}")
-                self._render_hourly_table()
-                return
-            self._hourly_cache[cache_key] = hourly
-        self._linkstats_hourly = hourly
-        self._linkstats_path = source.path
-        self._hourly_kind = source.kind
-        if not hourly:
-            self._hourly_note = (
-                f"el link {link_id} no aparece en "
-                f"{os.path.basename(source.path)}")
-        self._render_hourly_table()
-
-    def _render_hourly_table(self):
-        """Pinta las 24 filas observado/simulado/GEH o esconde el grupo."""
-        rows = linkstats_logic.hourly_rows(
-            self._counts_hourly, self._linkstats_hourly,
-            sample_percentage=self._current_sample_percentage())
-        if not self._linkstats_hourly:
-            self.tblHourly.setRowCount(0)
-            self.lblHourlySource.setText(self._hourly_note or "—")
-            # La nota explica por qué no hay tabla (eventos demasiado grandes,
-            # link ausente…); sin nota, el grupo no ocupa espacio.
-            self.grpHourly.setVisible(bool(self._hourly_note))
-            return
-
-        self.tblHourly.setRowCount(len(rows))
-        for index, row in enumerate(rows):
-            values = (
-                str(row.hour),
-                "—" if row.observed is None else f"{row.observed:.0f}",
-                "—" if row.simulated is None else f"{row.simulated:.0f}",
-                "—" if row.geh is None else f"{row.geh:.2f}",
-            )
-            for column, text in enumerate(values):
-                item = QTableWidgetItem(text)
-                if column:
-                    item.setTextAlignment(ALIGN_RIGHT | ALIGN_VCENTER)
-                if column == 3 and row.geh is not None:
-                    item.setForeground(QColor(self._geh_color(row.geh)))
-                self.tblHourly.setItem(index, column, item)
-
-        observed_total, simulated_total, worst_geh = \
-            linkstats_logic.totals(rows)
-        kind = "eventos" if self._hourly_kind == "events" else "linkstats"
-        parts = [f"{os.path.basename(self._linkstats_path)} ({kind})"]
-        if observed_total is not None:
-            parts.append(f"observado (conteo) = {observed_total:.0f}")
-        if simulated_total is not None:
-            parts.append(f"simulado 24 h = {simulated_total:.0f}")
-        if worst_geh is not None:
-            parts.append(f"peor GEH = {worst_geh:.2f}")
-        self.lblHourlySource.setText(" · ".join(parts))
-        self.grpHourly.setVisible(True)
-
-    @staticmethod
-    def _geh_color(geh: float) -> str:
-        """Color del GEH con los mismos umbrales que el label principal."""
-        if geh < GEH_GOOD:
-            return "#2E7D32"
-        if geh < GEH_ACCEPTABLE:
-            return "#F57F17"
-        return "#C62828"
-
-    # ------------------------------------------------------- velocidad
-
-    def _configure_speed_spin(self):
-        """Rango, decimales y sufijo del control según la unidad activa."""
-        kmh = self._speed_unit == SPEED_UNIT_KMH
-        self.spinFreespeed.blockSignals(True)
-        self.spinFreespeed.setDecimals(1 if kmh else 2)
-        self.spinFreespeed.setMaximum(
-            logic.MAX_SPEED_KMH if kmh
-            else logic.kmh_to_ms(logic.MAX_SPEED_KMH))
-        self.spinFreespeed.setSingleStep(1.0 if kmh else 0.5)
-        self.spinFreespeed.setSuffix(" km/h" if kmh else " m/s")
-        self.spinFreespeed.blockSignals(False)
-
-    def _render_freespeed(self):
-        """Muestra ``_freespeed_ms`` en la unidad activa y el equivalente."""
-        self._configure_speed_spin()
-        self.spinFreespeed.blockSignals(True)
-        if self._freespeed_ms is None:
-            self.spinFreespeed.setValue(0.0)
-        else:
-            self.spinFreespeed.setValue(
-                speed_in_unit(self._freespeed_ms, self._speed_unit))
-        self.spinFreespeed.blockSignals(False)
-        self._speed_display = self.spinFreespeed.value()
-        self._update_speed_secondary()
-
-    def _current_speed_ms(self) -> float | None:
-        """Velocidad del control en m/s sin redondear si no se editó.
-
-        El spinbox muestra km/h con 1 decimal: convertir siempre esa vista
-        alteraría el freespeed original (13.9 m/s → 50.0 km/h → 13.888… m/s).
-        """
-        if not self._freespeed_loaded:
-            return None
-        displayed = self.spinFreespeed.value()
-        if self._speed_display is not None and displayed == self._speed_display:
-            return self._freespeed_ms
-        return speed_to_layer(displayed, self._speed_unit)
-
-    def _update_speed_secondary(self, *_args):
-        """Etiqueta secundaria con el valor en la unidad NO activa."""
-        value_ms = self._current_speed_ms()
-        if value_ms is None:
-            self.lblFreespeedSecondary.setText("—")
-            return
-        if self._speed_unit == SPEED_UNIT_KMH:
-            self.lblFreespeedSecondary.setText(f"= {value_ms:.2f} m/s")
-        else:
-            self.lblFreespeedSecondary.setText(
-                f"= {ms_to_kmh(value_ms):.1f} km/h")
-
-    def _on_speed_unit_toggled(self, checked: bool):
-        """Cambia km/h ↔ m/s conservando la velocidad física."""
-        self._freespeed_ms = self._current_speed_ms()
-        self._speed_unit = SPEED_UNIT_MS if checked else SPEED_UNIT_KMH
-        self._render_freespeed()
 
     # ------------------------------------------------------- validación
 

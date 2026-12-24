@@ -774,7 +774,7 @@ def test_filtro_de_link_id_con_comilla_simple_es_valido(project, qgis_app):
     from qgis.core import (QgsExpression, QgsFeature, QgsFeatureRequest,
                            QgsVectorLayer)
 
-    from qgis2matsim.panel_quick_adjust import _quoted
+    from qgis2matsim.quick_adjust_logic import _quoted
 
     link_id = "BW-0'1"
     assert _quoted(link_id) == "'BW-0''1'"
