@@ -367,11 +367,38 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   conservó el módulo `isochrones_actions` del arranque; el arnés debe
   parchear la factoría vía `inst.__class__._open_isochrone.__globals__`,
   no la de `sys.modules` (el camino feliz y los bordes corrieron contra
-  el módulo vivo de la acción). **Ítem «Isocronas» del orden de deuda
+  el módulo vivo de la acción).   **Ítem «Isocronas» del orden de deuda
   técnica (renombres → bug report → recableo → Camino 2 → Isocronas)
   queda CERRADO de punta a punta.** Suites: `tests/test_isochrones.py` +
   `plugin_tests/test_isochrones_actions.py` 27 passed; sin cambios de
   código ni bump (sigue 0.11.19).
+
+- **Merge de transit — actualización de líneas/rutas/paradas existentes
+  (deuda de publicación cerrada, 2026-12-24, 0.11.20)**:
+  `_merge_transit_entities` y `_merge_stops` (`src/matsimkit/transit_merge.py`)
+  ya actualizan in-place entidades existentes cuando tienen autoría del
+  editor (`attrs_json.route_profile` en `mk_transit_routes`): reconstruye
+  `<transitRoute>` (modo, `routeProfile`, `route`, `departures` incluidas
+  bajas en `mk_departures`), actualiza `name`/`<attributes>` de
+  `<transitLine>` si alguna ruta fue tocada y actualiza atributos
+  conocidos por `mk_stops` (`x`/`y`/`name`/`linkRefId`/`isBlocking`) sin
+  tocar extras XML. Solo aplica si el contenido canónico difiere
+  (`_serialize_elem`), manteniendo idempotencia en re-export; rutas
+  importadas sin `route_profile` siguen intactas (solo añade salidas
+  ausentes). Aviso del editor (`transit_actions.py`) actualizado a «se
+  ACTUALIZA». Tests: `tests/test_transit_from_scratch.py` (3 nuevos:
+  edición + bajas + idempotencia, ruta sin `route_profile` intacta, parada
+  existente), `plugin_tests/test_transit_actions.py`. Suites: núcleo 1086
+  passed, plugin_tests 1153 passed. **Evidencia en vivo (2026-12-24)**:
+  escenario `/tmp/tplive2` importado con `L1`/`R1` originales → edición en
+  QGIS vía `read_transit_inputs` + `TransitPanel` + `write_transit_plan` →
+  `matsimkit export` → `transit_schedule.xml` actualizado (`linea 1 editada`,
+  offsets recalculados `00:00:00`/`00:00:18`/`00:00:36` con
+  `arrivalOffset`, `d1`/`d2` reemplazados por `L1_R1_1..3` sin duplicados);
+  re-export byte-idéntico; `TransitScheduleValidator` (MATSim 2026.0 con
+  red real) → **`Schedule appears valid!`**; simulación corta
+  `useTransit=true` → 3 `TransitDriverStarts`, 9 `VehicleArrivesAtFacility`/
+  `VehicleDepartsAtFacility`, 3 `PersonEntersVehicle`, `stuckAndAbort=0`.
 
 ## Calibración (F4)
 

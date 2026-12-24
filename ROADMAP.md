@@ -42,7 +42,7 @@ Complementos entregados en la misma fase (fuera del plan original): servidor HTT
 ## 🟡 Próximo hito: publicación en el repositorio de QGIS
 
 - [ ] **Publicar el plugin en plugins.qgis.org**: metadata completa (icono, about, homepage, tracker), capturas de pantalla, revisión del repositorio, tags de release alineados con el ZIP de `dist/`.
-- [ ] Deuda técnica restante antes de la publicación: `panel_quick_adjust.py` al límite de ~700 líneas (699); merge de transit no actualiza líneas/rutas **existentes** (solo añade ids ausentes; documentado); deuda menor N5/N6/N8/N9/N11 del dictamen del Hito 2.
+- [ ] Deuda técnica restante antes de la publicación: `panel_quick_adjust.py` al límite de ~700 líneas (699); deuda menor N5/N6/N8/N9/N11 del dictamen del Hito 2. (Resuelto en 0.11.20: merge de transit actualiza líneas/rutas/paradas existentes con autoría del editor).
 - [ ] CI verde estable con `zstandard` declarado en el extra `dev` (tests `.zst` condicionales al backend).
 
 ## 🔵 Eqasim (Proyecto futuro separado)
