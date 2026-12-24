@@ -373,6 +373,19 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   `plugin_tests/test_isochrones_actions.py` 27 passed; sin cambios de
   código ni bump (sigue 0.11.19).
 
+- **Documento de estado del plugin (2026-12-24, docs-only)**:
+  `docs/ESTADO_PLUGIN.md` + `docs/ESTADO_PLUGIN.html` (pandoc) — resumen
+  único de capacidades verificadas por área (import/Round-trip R0/R1/R2,
+  validación SARIF, edición de red/facilities con journal y undo,
+  editor TP con merge de existentes, simulación MATSim + SimWrapper,
+  resultados/calibración GEH-V/C-LOS, análisis — isócronas, cobertura
+  TP, asignación estática F4.4 —, población híbrida, Eqasim, doctor),
+  limitaciones conocidas (sesgo del generador de población sin insumos
+  finos, caveat del JAR shaded sin base EPSG completa para
+  population.xml con CRS, asignación estática v1 entre nodos,
+  residuales del merge de transit, sin GTFS nativo) y pendientes
+  reales con su bloqueo. Enlazado desde `README.md`. Sin bump (no viaja
+  en el ZIP).
 - **Merge de transit — actualización de líneas/rutas/paradas existentes
   (deuda de publicación cerrada, 2026-12-24, 0.11.20)**:
   `_merge_transit_entities` y `_merge_stops` (`src/matsimkit/transit_merge.py`)

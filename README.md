@@ -17,6 +17,12 @@ uv pip install -e ".[dev,fast,accel]"     # con lxml/zstandard/pyproj/scipy/netw
 
 Python ≥ 3.10. Hard deps: solo stdlib (+ pyproj opcional para transformaciones CRS).
 
+## Estado del plugin
+
+Resumen único de qué puede hacer QGIS2MATSim hoy, limitaciones
+conocidas y pendientes: `docs/ESTADO_PLUGIN.md` (versión HTML:
+`docs/ESTADO_PLUGIN.html`).
+
 ## CLI
 
 ```bash

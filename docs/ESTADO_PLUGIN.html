@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>Estado del Plugin QGIS2MATSim (0.11.20)</title>
+  <style>
+    html {
+      color: #1a1a1a;
+      background-color: #fdfdfd;
+    }
+    body {
+      margin: 0 auto;
+      max-width: 36em;
+      padding-left: 50px;
+      padding-right: 50px;
+      padding-top: 50px;
+      padding-bottom: 50px;
+      hyphens: auto;
+      overflow-wrap: break-word;
+      text-rendering: optimizeLegibility;
+      font-kerning: normal;
+    }
+    @media (max-width: 600px) {
+      body {
+        font-size: 0.9em;
+        padding: 12px;
+      }
+      h1 {
+        font-size: 1.8em;
+      }
+    }
+    @media print {
+      html {
+        background-color: white;
+      }
+      body {
+        background-color: transparent;
+        color: black;
+        font-size: 12pt;
+      }
+      p, h2, h3 {
+        orphans: 3;
+        widows: 3;
+      }
+      h2, h3, h4 {
+        page-break-after: avoid;
+      }
+    }
+    p {
+      margin: 1em 0;
+    }
+    a {
+      color: #1a1a1a;
+    }
+    a:visited {
+      color: #1a1a1a;
+    }
+    img {
+      max-width: 100%;
+    }
+    h1, h2, h3, h4, h5, h6 {
+      margin-top: 1.4em;
+    }
+    h5, h6 {
+      font-size: 1em;
+      font-style: italic;
+    }
+    h6 {
+      font-weight: normal;
+    }
+    ol, ul {
+      padding-left: 1.7em;
+      margin-top: 1em;
+    }
+    li > ol, li > ul {
+      margin-top: 0;
+    }
+    blockquote {
+      margin: 1em 0 1em 1.7em;
+      padding-left: 1em;
+      border-left: 2px solid #e6e6e6;
+      color: #606060;
+    }
+    code {
+      font-family: Menlo, Monaco, Consolas, 'Lucida Console', monospace;
+      font-size: 85%;
+      margin: 0;
+      hyphens: manual;
+    }
+    pre {
+      margin: 1em 0;
+      overflow: auto;
+    }
+    pre code {
+      padding: 0;
+      overflow: visible;
+      overflow-wrap: normal;
+    }
+    .sourceCode {
+     background-color: transparent;
+     overflow: visible;
+    }
+    hr {
+      background-color: #1a1a1a;
+      border: none;
+      height: 1px;
+      margin: 1em 0;
+    }
+    table {
+      margin: 1em 0;
+      border-collapse: collapse;
+      width: 100%;
+      overflow-x: auto;
+      display: block;
+      font-variant-numeric: lining-nums tabular-nums;
+    }
+    table caption {
+      margin-bottom: 0.75em;
+    }
+    tbody {
+      margin-top: 0.5em;
+      border-top: 1px solid #1a1a1a;
+      border-bottom: 1px solid #1a1a1a;
+    }
+    th {
+      border-top: 1px solid #1a1a1a;
+      padding: 0.25em 0.5em 0.25em 0.5em;
+    }
+    td {
+      padding: 0.125em 0.5em 0.25em 0.5em;
+    }
+    header {
+      margin-bottom: 4em;
+      text-align: center;
+    }
+    #TOC li {
+      list-style: none;
+    }
+    #TOC ul {
+      padding-left: 1.3em;
+    }
+    #TOC > ul {
+      padding-left: 0;
+    }
+    #TOC a:not(:hover) {
+      text-decoration: none;
+    }
+    code{white-space: pre-wrap;}
+    span.smallcaps{font-variant: small-caps;}
+    div.columns{display: flex; gap: min(4vw, 1.5em);}
+    div.column{flex: auto; overflow-x: auto;}
+    div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+    /* The extra [class] is a hack that increases specificity enough to
+       override a similar rule in reveal.js */
+    ul.task-list[class]{list-style: none;}
+    ul.task-list li input[type="checkbox"] {
+      font-size: inherit;
+      width: 0.8em;
+      margin: 0 0.8em 0.2em -1.6em;
+      vertical-align: middle;
+    }
+    .display.math{display: block; text-align: center; margin: 0.5rem auto;}
+  </style>
+</head>
+<body>
+<header id="title-block-header">
+<h1 class="title">Estado del Plugin QGIS2MATSim (0.11.20)</h1>
+</header>
+<nav id="TOC" role="doc-toc">
+<ul>
+<li><a href="#estado-del-plugin-qgis2matsim-0.11.20"
+id="toc-estado-del-plugin-qgis2matsim-0.11.20">Estado del Plugin
+QGIS2MATSim (<code>0.11.20</code>)</a>
+<ul>
+<li><a href="#resumen-ejecutivo-y-estado-de-release"
+id="toc-resumen-ejecutivo-y-estado-de-release">1. Resumen ejecutivo y
+estado de release</a>
+<ul>
+<li><a href="#qué-viaja-en-el-zip" id="toc-qué-viaja-en-el-zip">Qué
+viaja en el ZIP</a></li>
+</ul></li>
+<li><a href="#qué-puede-hacer-hoy-capacidades-verificadas"
+id="toc-qué-puede-hacer-hoy-capacidades-verificadas">2. Qué puede hacer
+hoy (capacidades verificadas)</a>
+<ul>
+<li><a href="#importación-geopackage-y-round-trip-r0-r1-r2"
+id="toc-importación-geopackage-y-round-trip-r0-r1-r2">2.1 Importación,
+GeoPackage y Round-Trip (R0 / R1 / R2)</a></li>
+<li><a href="#validación-sarif-y-waivers"
+id="toc-validación-sarif-y-waivers">2.2 Validación SARIF y
+Waivers</a></li>
+<li><a href="#edición-gráfica-de-red-y-facilities"
+id="toc-edición-gráfica-de-red-y-facilities">2.3 Edición gráfica de red
+y facilities</a></li>
+<li><a href="#transporte-público-editor-tp"
+id="toc-transporte-público-editor-tp">2.4 Transporte Público (Editor
+TP)</a></li>
+<li><a href="#simulación-matsim-y-simwrapper"
+id="toc-simulación-matsim-y-simwrapper">2.5 Simulación MATSim y
+SimWrapper</a></li>
+<li><a href="#resultados-calibración-y-reportes"
+id="toc-resultados-calibración-y-reportes">2.6 Resultados, Calibración y
+Reportes</a></li>
+<li><a href="#análisis-espacial-y-de-transporte"
+id="toc-análisis-espacial-y-de-transporte">2.7 Análisis espacial y de
+transporte</a></li>
+<li><a href="#población-híbrida-osm-y-ecosistema"
+id="toc-población-híbrida-osm-y-ecosistema">2.8 Población híbrida, OSM y
+Ecosistema</a></li>
+</ul></li>
+<li><a href="#qué-no-puede-hacer-limitaciones-conocidas"
+id="toc-qué-no-puede-hacer-limitaciones-conocidas">3. Qué NO puede hacer
+/ Limitaciones conocidas</a></li>
+<li><a href="#qué-falta-hacer-pendientes-reales"
+id="toc-qué-falta-hacer-pendientes-reales">4. Qué falta hacer
+(pendientes reales)</a></li>
+</ul></li>
+</ul>
+</nav>
+<h1 id="estado-del-plugin-qgis2matsim-0.11.20">Estado del Plugin
+QGIS2MATSim (<code>0.11.20</code>)</h1>
+<p>Documento único de referencia sobre el estado actual de
+<strong>QGIS2MATSim</strong> y su núcleo
+<strong><code>matsimkit</code></strong>: qué puede hacer hoy, qué
+limitaciones conocidas tiene, qué falta por hacer y cuál es el estado de
+release.</p>
+<hr />
+<h2 id="resumen-ejecutivo-y-estado-de-release">1. Resumen ejecutivo y
+estado de release</h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Concepto</th>
+<th>Estado</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>Versión del plugin</strong></td>
+<td><code>0.11.20</code>
+(<code>plugin/qgis2matsim/metadata.txt</code>)</td>
+</tr>
+<tr class="even">
+<td><strong>Versión del núcleo (<code>matsimkit</code>)</strong></td>
+<td><code>0.2.3</code> (<code>pyproject.toml</code>)</td>
+</tr>
+<tr class="odd">
+<td><strong>Compatibilidad</strong></td>
+<td>QGIS ≥ <code>3.28</code> (<code>qgisMaximumVersion=4.99</code>),
+Python ≥ <code>3.10</code></td>
+</tr>
+<tr class="even">
+<td><strong>Suites de tests</strong></td>
+<td>Núcleo <code>tests</code>: <strong>1086 passed, 2 skipped</strong> ·
+Plugin <code>plugin_tests</code>: <strong>1153 passed, 2
+skipped</strong></td>
+</tr>
+<tr class="odd">
+<td><strong>Paquete ZIP</strong></td>
+<td><code>dist/qgis2matsim-0.11.20.zip</code> (131 archivos, verificado
+con <code>package_plugin.py --check</code> y
+<code>verify_plugin_zip.py</code>)</td>
+</tr>
+<tr class="even">
+<td><strong>Publicación (<code>plugins.qgis.org</code> /
+PyPI)</strong></td>
+<td><strong>Aplazada</strong> hasta orden explícita</td>
+</tr>
+</tbody>
+</table>
+<h3 id="qué-viaja-en-el-zip">Qué viaja en el ZIP</h3>
+<ul>
+<li><code>plugin/qgis2matsim/</code> (código PyQGIS, iconos,
+<code>demo_berlin/</code>, <code>metadata.txt</code>, licencias
+GPL-2.0-or-later y <code>LICENSE-MIT-matsimkit.txt</code>).</li>
+<li><code>src/matsimkit/</code> (núcleo Python puro MIT, empaquetado
+dentro del plugin para funcionar sin instalación externa).</li>
+</ul>
+<hr />
+<h2 id="qué-puede-hacer-hoy-capacidades-verificadas">2. Qué puede hacer
+hoy (capacidades verificadas)</h2>
+<h3 id="importación-geopackage-y-round-trip-r0-r1-r2">2.1 Importación,
+GeoPackage y Round-Trip (R0 / R1 / R2)</h3>
+<ul>
+<li><strong>Importar escenarios MATSim</strong>
+(<code>Scenario.load</code>, diálogo «Importar MATSim…» o «Cargar
+escenario de demostración…») a un GeoPackage de sesión
+(<code>mk_nodes</code>, <code>mk_links</code>,
+<code>mk_facilities</code>, <code>mk_stops</code>,
+<code>mk_transit_*</code>, <code>mk_persons</code>,
+<code>mk_plans</code>, <code>mk_activities</code>, <code>mk_legs</code>,
+<code>mk_config_modules</code>, <code>mk_findings</code>,
+<code>mk_journal</code>, <code>mk_scenario_meta</code>).</li>
+<li><strong>Compresión transparente</strong>: lectura/escritura
+<code>.gz</code>, <code>.bz2</code> y <code>.zst</code> (requiere
+<code>zstandard</code>).</li>
+<li><strong>Streaming de población</strong>: archivos
+<code>population.xml</code> &gt;50 MB descomprimidos se procesan persona
+a persona (<code>xmlmini.iter_subtrees</code> +
+<code>readers.population_rows_stream</code>) con pico de memoria <span
+class="math inline"><em>O</em>(lote)</span>, sin construir el árbol
+completo en RAM.</li>
+<li><strong>Round-trip R0/R1/R2</strong>:
+<ul>
+<li><strong>R0</strong>: export sin ediciones = bytes idénticos al
+original (salvo enriquecimiento intencional de
+<code>config.xml</code>).</li>
+<li><strong>R1</strong>: con ediciones, MATSim parsea sin warnings
+nuevos.</li>
+<li><strong>R2</strong>: diff canónico = solo los cambios
+journalizados.</li>
+<li><strong>Guardia CRS-001</strong>: export bloqueado hasta confirmar
+el CRS del escenario.</li>
+</ul></li>
+<li><strong>Modo proyecto persistente</strong>: «Nuevo proyecto…» y
+«Abrir proyecto…» (<code>project.json</code> + GPKG).</li>
+</ul>
+<h3 id="validación-sarif-y-waivers">2.2 Validación SARIF y Waivers</h3>
+<ul>
+<li>Reglas <strong>NET-001..008, FAC-001..005, CFG-001..005,
+GEN-001..002, CRS-001..002, POP-001..007, PT-001..006</strong>.</li>
+<li>Panel de validación con tabla de findings, severidades y
+<strong>waivers</strong> configurables en
+<code>matsimkit.rules.json</code> (compartido con la CLI).</li>
+<li>La validación es informativa (no bloquea export ni simulación, salvo
+CRS-001).</li>
+</ul>
+<h3 id="edición-gráfica-de-red-y-facilities">2.3 Edición gráfica de red
+y facilities</h3>
+<ul>
+<li><strong>Journal completo con Undo / Redo (R0)</strong> y replay al
+exportar:
+<ul>
+<li>Edición de atributos y geometría en <code>mk_links</code>,
+<code>mk_nodes</code> y <strong>facilities</strong> (Camino 2,
+incluyendo múltiples rondas sobre facilities creadas en el
+journal).</li>
+<li>Herramientas en canvas: mover nodo (<code>move_node</code>), añadir
+link bidireccional (<code>add_bidirectional_link</code>), invertir link
+(<code>reverse_link</code>), dividir link atómicamente
+(<code>split_link</code>), <strong>recableo manual de extremos
+(<code>reconnect_link</code>, F5.2)</strong>, edición masiva de
+atributos.</li>
+<li>Autollenado de campos obligatorios y guardia de commit en capas de
+sesión.</li>
+</ul></li>
+<li><strong>Changesets</strong>: guardar variantes de edición y comparar
+escenarios A vs B vía algoritmo de Processing.</li>
+</ul>
+<h3 id="transporte-público-editor-tp">2.4 Transporte Público (Editor
+TP)</h3>
+<ul>
+<li><strong>Dock de Transporte Público</strong>: gestión visual de
+paradas (<code>mk_stops</code>), rutas sobre la red
+(<code>transit_panel.py</code>), perfiles de paradas
+(<code>routeProfile</code> con <code>arrivalOffset</code> en la última
+parada) y bandas de salidas (<code>mk_departures</code>).</li>
+<li><strong>Export y Merge (<code>0.11.20</code>)</strong>:
+<ul>
+<li>Creación de <code>transitSchedule.xml</code> desde cero si el
+proyecto no tenía schedule.</li>
+<li><strong>Actualización de existentes</strong>: rutas con autoría del
+editor (<code>attrs_json.route_profile</code>) se actualizan
+<em>in-place</em> al exportar (modo, <code>routeProfile</code>,
+<code>route</code>, <code>departures</code> incluidas altas, cambios y
+bajas), así como <code>name</code>/<code>&lt;attributes&gt;</code> de la
+<code>transitLine</code> y atributos de <code>mk_stops</code>
+(<code>x</code>/<code>y</code>/<code>name</code>/<code>linkRefId</code>/<code>isBlocking</code>).</li>
+<li>Rutas importadas sin <code>route_profile</code> quedan intactas
+(solo añade salidas ausentes).</li>
+<li>Validado en vivo con <code>TransitScheduleValidator</code> de MATSim
+2026.0 («Schedule appears valid!») y simulación
+<code>useTransit=true</code>.</li>
+</ul></li>
+</ul>
+<h3 id="simulación-matsim-y-simwrapper">2.5 Simulación MATSim y
+SimWrapper</h3>
+<ul>
+<li><strong>Ejecución de simulación</strong> por subproceso
+(<code>QgsTask</code> + <code>QProcess</code>, sin bloquear la GUI) con
+configuración de JVM/JAR/memoria.</li>
+<li><strong>Auto-carga de resultados</strong>:
+<code>output_network.xml</code>, <code>output_links.csv</code>,
+<code>output_trips.xml</code>.</li>
+<li><strong>SimWrapper</strong>: servidor HTTP local de solo lectura
+(puertos <code>8000–8048</code>) y generación de archivos
+<code>viz-*.yaml</code> / dashboard.</li>
+</ul>
+<h3 id="resultados-calibración-y-reportes">2.6 Resultados, Calibración y
+Reportes</h3>
+<ul>
+<li><strong>Conteos y Calibración</strong>: soporte
+<code>counts.xml</code> v1/v2 horario (1..24 y 0..23 sin aplanar) y CSV
+con detección de dialecto (<code>;</code>/<code>,</code> Windows en
+español). Cálculo de <strong>GEH</strong> (horario/diario),
+<strong>hover de GEH</strong> en canvas, escala de muestra
+persistida.</li>
+<li><strong>V/C y LOS A–F (HCM 6th ed.)</strong>: fórmula unificada en
+<code>vc_logic.py</code> (base diaria con <code>k_factor</code>,
+<code>flowCapacityFactor</code>, <code>capperiod</code>,
+<code>sample_scale</code>, o base horaria directa) y simbología en
+<code>symbology.py</code>.</li>
+<li><strong>Ajuste Rápido (Quick Adjust v2)</strong>: edición rápida de
+<code>permlanes</code>/<code>modes</code>, tabla 24 h y enlace con
+calibración.</li>
+<li><strong>Reporte de calibración</strong>: exportación HTML/PDF con
+scatter <span class="math inline"><em>R</em><sup>2</sup></span> /
+%RMSE.</li>
+</ul>
+<h3 id="análisis-espacial-y-de-transporte">2.7 Análisis espacial y de
+transporte</h3>
+<ul>
+<li><strong>Isócronas</strong> (<code>Calcular Isócrona…</code>):
+accesibilidad por modo (<code>car</code>, <code>bike</code>,
+<code>walk</code>) desde nodo origen con corte en minutos
+(<code>5–120</code>); genera capa de puntos alcanzables y polígono
+convexo en memoria (verificado en vivo).</li>
+<li><strong>Cobertura de TP</strong> (<code>Cobertura de TP…</code>):
+población servida por línea y en agregado mediante buffers sobre CRS
+proyectado (<code>pob_servida</code>).</li>
+<li><strong>Asignación estática rápida (F4.4)</strong>
+(<code>Asignación estática…</code>): asignación AoN / BPR+MSA /
+Frank-Wolfe / BFW con <code>aequilibrae</code> lanzado por subproceso en
+venv (<code>matsimkit[assign]</code>), cargando capa «Cargas estáticas»
+(<code>link, vol_car</code>) sin necesidad de correr MATSim.</li>
+</ul>
+<h3 id="población-híbrida-osm-y-ecosistema">2.8 Población híbrida, OSM y
+Ecosistema</h3>
+<ul>
+<li><strong>Generador propio de población híbrida</strong>: flujo H2b →
+H2 → IPU → hogares → H3 → H1 (<code>population.xml.gz</code> +
+<code>population_report.txt</code>), con soporte de matriz OD externa
+(validado en Baviera con 105 Gemeinden y 826.023 edificios).</li>
+<li><strong>Lanzador externo Eqasim</strong>: ejecución de pipeline
+externo (<code>Lanzar pipeline Eqasim (externo)…</code>) independiente
+del flujo propio.</li>
+<li><strong>Asistente de entorno</strong>: <code>matsimkit doctor</code>
+e instalación asistida.</li>
+</ul>
+<hr />
+<h2 id="qué-no-puede-hacer-limitaciones-conocidas">3. Qué NO puede hacer
+/ Limitaciones conocidas</h2>
+<ul>
+<li><strong>Sesgo estructural del generador de población sin datos
+finos</strong>: en el piloto de Baviera (zonas Gemeinde de ~20 km y sin
+matriz OD / modos <code>pt</code>/<code>bike</code>), el modelo
+gravitario produjo 99,8 % <code>car</code> vs 29 % MIV en MiD y mediana
+de 15,4 km vs 7,8 km. El mecanismo de matriz OD externa ya está
+verificado, pero requiere insumos OD y zonificación fina del
+usuario.</li>
+<li><strong>Cadenas de actividad limitadas</strong>: el generador propio
+cubre patrones básicos (p. ej. <code>home-work-home</code>); no
+reemplaza un modelo completo basado en actividades.</li>
+<li><strong>Asignación estática v1 (F4.4)</strong>: asigna demanda entre
+<strong>ids numéricos de nodo</strong> de la red, no entre
+polígonos/zonas TAZ directamente.</li>
+<li><strong>Caveats del JAR de MATSim (shaded vs completo)</strong>:
+<ul>
+<li>Un <code>population.xml</code> con atributo de CRS puede fallar al
+importarse/ejecutarse con un JAR <em>shaded</em> sin base EPSG completa;
+el JAR oficial de MATSim con GeoTools EPSG completo lo resuelve.</li>
+</ul></li>
+<li><strong>Residuales del merge de transit
+(<code>0.11.20</code>)</strong>:
+<ul>
+<li>Los <code>&lt;attributes&gt;</code> XML de una ruta importada que no
+están representados en el GPKG se pierden si esa ruta se edita
+posteriormente en el panel.</li>
+<li>Un <code>Scenario.export</code> manual <strong>sin</strong> conexión
+GPKG (<code>conn=None</code>) no fusiona las tablas de transit del
+GPKG.</li>
+</ul></li>
+<li><strong>Sin soporte GTFS nativo</strong>: no importa feeds GTFS
+directamente a <code>transitSchedule.xml</code> (requiere conversión
+previa o edición manual en el panel).</li>
+<li><strong>Deuda técnica menor de código</strong>:
+<code>panel_quick_adjust.py</code> está en el límite de ~700 líneas
+(699); ítems menores N5/N6/N8/N9/N11 del dictamen del Hito 2.</li>
+</ul>
+<hr />
+<h2 id="qué-falta-hacer-pendientes-reales">4. Qué falta hacer
+(pendientes reales)</h2>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Ítem</th>
+<th>Estado / Bloqueo</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><strong>Publicación en <code>plugins.qgis.org</code> y
+PyPI</strong></td>
+<td><strong>Aplazada</strong> hasta orden explícita del usuario</td>
+</tr>
+<tr class="even">
+<td><strong>Re-corrida piloto Baviera con Pendlerstatistik
+2022</strong></td>
+<td><strong>Bloqueada por datos</strong>: los assets están en Windows
+(<code>C:\Cesar\…\bavaria_validation\</code>), no en el entorno Linux
+actual</td>
+</tr>
+<tr class="odd">
+<td><strong>Ítems de deuda menor (<code>panel_quick_adjust.py</code>
+split, N5/N6/N8/N9/N11)</strong></td>
+<td>Pendiente antes de publicación</td>
+</tr>
+<tr class="even">
+<td><strong>CI con <code>zstandard</code> en extra
+<code>dev</code></strong></td>
+<td>Documentado en <code>ROADMAP.md</code> (tests <code>.zst</code>
+condicionales al backend)</td>
+</tr>
+<tr class="odd">
+<td><strong>Soporte GTFS real</strong></td>
+<td>Pendiente (no implementado)</td>
+</tr>
+<tr class="even">
+<td><strong>Evaluación ActivitySim / integración avanzada
+aequilibrae</strong></td>
+<td>Pendiente de evaluación</td>
+</tr>
+<tr class="odd">
+<td><strong>Integración SUMO</strong></td>
+<td>Largo plazo</td>
+</tr>
+<tr class="even">
+<td><strong>Ítems 1.8 / 2.5 / 3.6 / 6.2</strong></td>
+<td>Pendientes de informe externo</td>
+</tr>
+</tbody>
+</table>
+</body>
+</html>
