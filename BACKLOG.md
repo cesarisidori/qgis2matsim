@@ -334,6 +334,45 @@ del roadmap. Lo que aquí no está y es funcionalidad deseada, está en
   merge de sesión): un `Scenario.export` manual SIN conexión no fusiona el
   transit del GPKG (contrato documentado).
 
+- **Isócronas — verificación en vivo (cierre del orden de deuda técnica,
+  2026-12-24)**: pasada en vivo vía MCP (QGIS 3.44.7, GPKG demo Berlín
+  `berlin_demo.gpkg`, 23 links, plugin del perfil sincronizado a 0.11.19;
+  `isochrones_actions.py` era ya idéntico entre perfil y repo). Camino
+  feliz: acción de menú «Calcular Isócrona…» disparada por la QAction real
+  con clic nativo en OK del diálogo (origen «2», 15 min, car) → capas
+  «Isócrona (2, 15 min, car): nodos» (12 features: 2=0.0 s, vecinos 360.0,
+  12=540.0, 13=899.9) y «Isócrona (2, 15 min, car)» (polígono convexo,
+  nodo=2, minutos=15, modo=car, EPSG:32230, área 118.5e6 m²). Contraste
+  independiente con el núcleo puro
+  (`matsimkit.isochrones.isochrone_reachable` sobre el mismo insumo del
+  GPKG, fuera del arnés): dict de tiempos IDÉNTICO al de la capa en vivo.
+  Bordos verificados en vivo: origen «999» (fuera de la red) → mensaje
+  crítico «El nodo de origen «999» no existe en «MATSim nodes»
+  (mk_nodes): elige un id de la lista.» y cero capas creadas; Cancelar →
+  `result=0` (rejected) y cero capas; origen vacío → el diálogo NO cierra
+  (OK con errorLabel «Selecciona el nodo de origen.»); proyecto sin capas
+  de sesión (mk_* removidas) → mensaje crítico «No encontré capas de la
+  red MATSim…» SIN abrir el diálogo y con restauración correcta; modo
+  walk 5 min desde «2» (1,1 m/s ⇒ solo el origen alcanzable) → warning
+  «menos de 3 nodos alcanzables… solo se creó la capa de puntos, sin
+  polígono» (capa de puntos sí creada). Validación pura adicional:
+  `validate_fields` rechaza t=0/4/121, modo inválido y origen vacío con
+  mensajes accionables; núcleo con `max_seconds=0` devuelve solo el
+  origen (`{'2': 0.0}`) y lanza `IsochroneError` accionable para origen
+  desconocido y modo inválido. **Journal/undo: NO aplica** — las
+  isócronas no abren sesión de edición ni tocan el GPKG: solo crean capas
+  de memoria (puntos + polígono) y el proyecto queda sin cambios de datos
+  (verificado: cero features añadidos a mk_*). Nota del arnés (no es del
+  plugin): tras recargar módulos del plugin en la sesión viva, la QAction
+  conservó el módulo `isochrones_actions` del arranque; el arnés debe
+  parchear la factoría vía `inst.__class__._open_isochrone.__globals__`,
+  no la de `sys.modules` (el camino feliz y los bordes corrieron contra
+  el módulo vivo de la acción). **Ítem «Isocronas» del orden de deuda
+  técnica (renombres → bug report → recableo → Camino 2 → Isocronas)
+  queda CERRADO de punta a punta.** Suites: `tests/test_isochrones.py` +
+  `plugin_tests/test_isochrones_actions.py` 27 passed; sin cambios de
+  código ni bump (sigue 0.11.19).
+
 ## Calibración (F4)
 
 - **Conteos v2 multi-modo (COMPLETADO en 0.10.16)**: cada grupo `volumes`
